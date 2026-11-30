@@ -22,7 +22,6 @@ import time
 import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import OccupancyGrid
-from std_msgs.msg import Bool
 from rclpy.node import Node
 from rclpy.time import Time
 
@@ -105,11 +104,6 @@ class NavCmdRelay(Node):
         self.declare_parameter("lateral_scale", 3.0)
         self.declare_parameter("publish_rate_hz", 20.0)
         self.declare_parameter("enable_motion", False)
-        self.declare_parameter("patrol_gate_enable", True)
-        self.patrol_gate_enable = bool(self.get_parameter('patrol_gate_enable').value)
-        self._patrol_permit = False
-        self._patrol_seen = -math.inf
-        self.create_subscription(Bool, 'patrol/motion_permit', self.on_patrol_permit, 1)
         self.declare_parameter("power_service", "set_ctrl_src")
         self.declare_parameter("power_value", 1)
         self.declare_parameter("power_retry_period_sec", 2.0)
@@ -389,16 +383,8 @@ class NavCmdRelay(Node):
         return out
 
     # ------------------------------------------------------------------ timer
-    def on_patrol_permit(self, message):
-        self._patrol_permit = message.data is True
-        self._patrol_seen = time.monotonic()
-
     def on_timer(self) -> None:
         now = time.monotonic()
-        # Independent of Nav2 goals: a crashed supervisor cannot leave motion enabled.
-        if self.patrol_gate_enable and (not self._patrol_permit or now-self._patrol_seen > .3):
-            self.publisher.publish(Twist())
-            return
         self.request_power(now)
 
         # An escape command outranks the relayed velocity: during a stuck

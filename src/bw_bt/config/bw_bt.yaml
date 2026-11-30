@@ -2,11 +2,8 @@
 nav_domain_id: 42
 # 容器中未设置 ROS_DOMAIN_ID 时使用默认域 0；控制订阅和状态发布都在此域。
 server_domain_id: 0
-robot_sn: BW_REPLACE_WITH_DEVICE_SN
-state_file: /var/lib/bw_bt/patrol.json
-map_snapshot_root: /srv/bw/maps
-# 发布快照后填入其 snapshot_id，防止旧地图坐标用于新地图。
-route_snapshot_id: ''
+# 默认由 launch 调用 bw_utils.sn_utils.get_robot_sn()；测试可显式覆盖。
+robot_sn: ''
 navigate_action: /navigate_to_pose
 
 # 先取消高层任务，再取消仍在执行的底层任务。填写 Nav2 实际启用的 action。
@@ -16,10 +13,13 @@ execution_actions: [/compute_path_to_pose, /compute_path_through_poses, /smooth_
 robot_base_frame: base_footprint
 map_topic: /map
 diagnostics_topic: /alignment_status
-odom_topic: /nav2_odom
-# 必填：实际地图上的 [x (m), y (m), yaw (rad)]。空值防止未配置目标时启动。
+# 实际地图上的 [x (m), y (m), yaw (rad)]；未配置的目标不会发送。
 patrol_a: null
 patrol_b: null
+standby: null
+# 与 Nav2 goal checker 的到达阈值一致，用于确认待机状态。
+standby_xy_tolerance: 0.10
+standby_yaw_tolerance: 0.20
 
 tick_hz: 20.0
 status_hz: 5.0

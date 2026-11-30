@@ -1,32 +1,31 @@
-# bw_bt：宿主巡检执行与跨域遥测
+# bw_bt：宿主导航巡逻
 
-宿主机运行现有 Nav2 和定位，`bw_bt` 是唯一的巡检执行器。容器 `bw_task_agent` 通过版本化 JSON topic 下发启停、接收回执与位姿，读取宿主只读地图快照上传云端。已移除布尔开关、返回待机点与 `nav_to_server` 依赖。
+`bw_bt` 在宿主运行，通过 Docker 域接收巡逻启停、持续发布位姿与状态，通过导航域调用 Nav2。只使用下列两个跨域业务话题，类型均为 `std_msgs/msg/String`，JSON 位于 `data`：
 
-完整构建、快照发布、Docker挂载、配置及验收说明见同级应用仓库 [HOST_NAVIGATION.md](../../../bw_teleoperate_ws/src/bw_task_agent/HOST_NAVIGATION.md)。
+| 话题 | 方向 | JSON |
+|---|---|---|
+| `/<SN>/patrol/navigation/command` | Docker → 宿主 | `{"action":"start"}` 或 `{"action":"stop"}`；拒绝额外字段。 |
+| `/<SN>/navigation/state` | 宿主 → Docker | `{"x":1.25,"y":-0.8,"orientation":[0,0,0,1],"status":"navigating"}`。 |
 
-## 配置
+位姿来自 `map → robot_base_frame` 的实时 TF，坐标单位为米，`orientation` 顺序为 `[qx,qy,qz,qw]`。TF 或定位诊断无效时，三项位姿字段全部为 `null`。状态取 `navigating`（巡检中）、`to_standby`（取消旧任务／前往待机）、`standby`（位姿确认在待机点）或 `error`（异常或尚未导航且不在待机点）。不单独发布命令回执，不收租约，不发送地图字段。
 
-- 复制 `config/bw_bt.yaml`，填写实际 `robot_sn`、导航域与容器域号、状态文件和地图快照目录。
-- `patrol_a/b` 是 `map` 坐标系 `[x米,y米,yaw弧度]`，并填写 `route_snapshot_id`。地图或路线不完整时仍可上报诊断，启动巡检明确失败。
-- 取消列表只填实际启用的Nav2 action，缺少服务不会跳过；停止等待取消终态及新鲜里程计确认静止。
-- `map_topic` 默认 `/map`，`odom_topic` 默认 `/nav2_odom`，定位诊断默认 `/alignment_status`。
+- 节点启动不会派发目标。`start` 从 A 点开始循环巡检；重复 `start` 不重启当前巡检。`stop` 先取消已有任务并确认终态，再去待机点；重复 `stop` 不重复派发待机目标。前往待机时收到 `start`，先取消待机目标，再重新从 A 开始。
+- 无有效 TF 或定位诊断、目标不在本地 `/map` 自由区域等条件下不派发目标；运行中失效时取消当前导航，不自动恢复。巡检及待机不读取云端地图绑定或地图快照文件。文件快照发布器仍可独立运行。
+
+## 配置与启动
+
+复制 `config/bw_bt.yaml`，填写 `patrol_a`、`patrol_b` 与 `standby`（`map` 坐标系下的 `[x米,y米,yaw弧度]`），并核对 Nav2 action 列表和域号。`standby_xy_tolerance`、`standby_yaw_tolerance` 应与 Nav2 goal checker 一致。Docker 域默认 `0`，导航域默认 `42`。两端应使用同一 SN；`robot_sn` 默认留空，由 launch 调用 `bw_utils.sn_utils.get_robot_sn()`，在测试环境可通过 YAML 显式覆盖。直接调用 `bw_bt_node` 时须提供有 `robot_sn` 的 YAML，或在文件路径后传入 SN。
 
 ```bash
 source /opt/ros/humble/setup.bash
 colcon build --packages-up-to bw_bt
 source install/setup.bash
-ros2 run bw_bt publish_map_snapshot.py --source /etc/bw/map_sources.json --root /srv/bw/maps
-# 从同一release加载Nav2/定位，确认完成后以同一来源加--activate发布active指针。
 ros2 launch bw_bt bw_bt.launch.py config:=/etc/bw/bw_bt.yaml
 ```
 
-跨域 topic 均为 `std_msgs/String`，固定SN命名空间：`/<SN>/patrol/navigation/{command,result,lease}`、`/<SN>/navigation/state`。启停请求具有命令、队列、身份、轮次及代次；宿主落盘后执行，重复启动不重置目标，截止与租约独立兜底。停止不移动到待机点。
-
-默认导航速度relay要求导航域 `/<SN>/patrol/motion_permit` 的20Hz Bool许可；宿主退出或许可超过0.3秒时输出零速。宿主重启仅停止，不自动恢复巡检。保持 `patrol_gate_enable:=true`；独立手动Nav2实验才关闭它。
-
 ```bash
-colcon test --packages-select bw_bt bw_fastlio_nav2 --event-handlers console_direct+
+colcon test --packages-select bw_bt --event-handlers console_direct+
 colcon test-result --verbose
 ```
 
-协议gtest覆盖持久去重、进程重启、旧代次和控制租约；ROS2联测使用两个DDS域、真实宿主节点及虚拟Nav2 action，验证重复启动、确认静止、租约与定位过期。Windows开发机不具备ROS2编译环境，应在Ubuntu/ROS2 Humble完成此验证后部署。
+联测使用两个 DDS 域、虚拟 Nav2 action 以及本地 TF、诊断和栅格地图。无地图快照文件或云端服务参与。

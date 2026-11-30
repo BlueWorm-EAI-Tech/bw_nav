@@ -9,7 +9,6 @@ find_package(nav2_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(nlohmann_json REQUIRED)
-find_package(OpenSSL REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -25,7 +24,7 @@ endif()
 ament_target_dependencies(bw_bt_node
   action_msgs ament_index_cpp behaviortree_cpp_v3 nav2_msgs nav_msgs diagnostic_msgs
   rclcpp rclcpp_action std_msgs tf2 tf2_ros yaml_cpp_vendor)
-target_link_libraries(bw_bt_node nlohmann_json::nlohmann_json OpenSSL::Crypto)
+target_link_libraries(bw_bt_node nlohmann_json::nlohmann_json)
 
 install(TARGETS bw_bt_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
