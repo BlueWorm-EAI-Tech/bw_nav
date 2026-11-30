@@ -1,0 +1,15 @@
+<root main_tree_to_execute="PatrolSupervisor">
+  <BehaviorTree ID="PatrolSupervisor">
+    <ReactiveSequence>
+      <HasCommand/>
+      <CancelPreviousTasks/>
+      <ReactiveFallback>
+        <ReactiveSequence>
+          <PatrolRequested/>
+          <PatrolBetweenPoints/>
+        </ReactiveSequence>
+        <GoToStandby/>
+      </ReactiveFallback>
+    </ReactiveSequence>
+  </BehaviorTree>
+</root>
