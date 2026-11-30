@@ -842,6 +842,7 @@ def _launch_setup(context):
         emulate_tty=True,
         parameters=[{
             "enable_motion": _as_bool(context, "enable_motion"),
+            "patrol_gate_enable": _as_bool(context, "patrol_gate_enable"),
             "input_topic": "/cmd_vel",
             "output_topic": "Teleop/cmd_vel",
             "power_service": "set_ctrl_src",
@@ -1150,6 +1151,8 @@ def generate_launch_description():
         DeclareLaunchArgument("protocol_version", default_value="v3"),
         DeclareLaunchArgument("mantis_protocol_version", default_value="v3"),
         DeclareLaunchArgument("port_name", default_value="/dev/ttyACM0"),
+        DeclareLaunchArgument("patrol_gate_enable", default_value="true",
+            description="Require fresh bw_bt motion permit; disable only for independent manual Nav2 tests"),
         # USB CDC ignores the UART baud, but 4 Mbps is the highest standard
         # termios value that can carry a 254-byte V2 frame within a 1 ms cycle.
         DeclareLaunchArgument("baud_rate", default_value="4000000"),

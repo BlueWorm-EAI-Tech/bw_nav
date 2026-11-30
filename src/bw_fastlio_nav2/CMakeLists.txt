@@ -167,6 +167,7 @@ install(FILES
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(patrol_motion_gate test/test_patrol_motion_gate.py)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_pytest_test(test_nav_motion test/test_nav_motion.py)
   ament_add_gtest(test_planning_zone_layer test/test_planning_zone_layer.cpp)

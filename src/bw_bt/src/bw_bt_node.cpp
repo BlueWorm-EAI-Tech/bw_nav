@@ -1,154 +1,98 @@
+#include "host_telemetry.hpp"
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <action_msgs/srv/cancel_goal.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <behaviortree_cpp_v3/bt_factory.h>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
-#include <nav_to_server/msg/nav_to_server.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/bool.hpp>
-#include <tf2/time.h>
-#include <tf2_ros/buffer.h>
-#include <tf2_ros/transform_listener.h>
 #include <yaml-cpp/yaml.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
-#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
-namespace
-{
+namespace {
 using BTStatus = BT::NodeStatus;
 using Navigate = nav2_msgs::action::NavigateToPose;
 using GoalHandle = rclcpp_action::ClientGoalHandle<Navigate>;
 using GoalStatus = action_msgs::msg::GoalStatus;
 using StatusArray = action_msgs::msg::GoalStatusArray;
 using Cancel = action_msgs::srv::CancelGoal;
-using Report = nav_to_server::msg::NavToServer;
 using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
 using Duration = Clock::duration;
 using Pose = std::array<double, 3>;
 using UUID = std::array<uint8_t, 16>;
+using Json = bw_bt::Json;
+using String = std_msgs::msg::String;
 
-struct Config
-{
-  explicit Config(const std::string & file)
-  {
-    const auto yaml = YAML::LoadFile(file);
-    nav_domain_id = yaml["nav_domain_id"].as<int>();
-    server_domain_id = yaml["server_domain_id"].as<int>();
-    if (nav_domain_id < 0 || nav_domain_id > 232 || server_domain_id < 0 ||
-      server_domain_id > 232 || nav_domain_id == server_domain_id)
-    {
-      throw std::invalid_argument("Domain IDs must be distinct and between 0 and 232");
-    }
-    command_topic = yaml["command_topic"].as<std::string>();
-    status_topic = yaml["status_topic"].as<std::string>();
-    navigate_action = yaml["navigate_action"].as<std::string>();
-    global_frame = yaml["global_frame"].as<std::string>();
-    robot_base_frame = yaml["robot_base_frame"].as<std::string>();
-    mission_actions = yaml["mission_actions"].as<std::vector<std::string>>();
-    execution_actions = yaml["execution_actions"].as<std::vector<std::string>>();
-    for (const auto & name : {command_topic, status_topic, navigate_action}) {
-      check_absolute_name(name);
-    }
+struct Config {
+  explicit Config(const std::string & file) {
+    auto y=YAML::LoadFile(file);
+    nav_domain_id=y["nav_domain_id"].as<int>();
+    server_domain_id=y["server_domain_id"].as<int>();
+    if (nav_domain_id<0 || nav_domain_id>232 || server_domain_id<0 || server_domain_id>232 || nav_domain_id==server_domain_id)
+      throw std::invalid_argument("ROS domain IDs must be distinct and in 0..232");
+    robot_sn=y["robot_sn"].as<std::string>();
+    if (!std::regex_match(robot_sn,std::regex("[A-Za-z0-9_]+"))) throw std::invalid_argument("Configure robot_sn");
+    auto prefix="/"+robot_sn;
+    command_topic=prefix+"/patrol/navigation/command";
+    result_topic=prefix+"/patrol/navigation/result";
+    lease_topic=prefix+"/patrol/navigation/lease";
+    status_topic=prefix+"/navigation/state";
+    state_file=y["state_file"].as<std::string>();
+    snapshot_root=y["map_snapshot_root"].as<std::string>();
+    route_snapshot_id=y["route_snapshot_id"].as<std::string>("");
+    if (!std::filesystem::path(state_file).is_absolute() || !std::filesystem::path(snapshot_root).is_absolute())
+      throw std::invalid_argument("State and map snapshot paths must be absolute");
+    navigate_action=y["navigate_action"].as<std::string>();
+    robot_base_frame=y["robot_base_frame"].as<std::string>();
+    map_topic=y["map_topic"].as<std::string>();
+    diagnostics_topic=y["diagnostics_topic"].as<std::string>();
+    odom_topic=y["odom_topic"].as<std::string>();
+    mission_actions=y["mission_actions"].as<std::vector<std::string>>();
+    execution_actions=y["execution_actions"].as<std::vector<std::string>>();
     std::set<std::string> actions;
-    for (const auto & group : {mission_actions, execution_actions}) {
-      for (const auto & action : group) {
-        check_absolute_name(action);
-        if (!actions.insert(action).second) {
-          throw std::invalid_argument("Duplicate action in cancellation lists: " + action);
-        }
+    for (const auto & group:{mission_actions,execution_actions}) for (const auto & a:group) {
+      if (a.size()<2 || a.front()!='/' || !actions.insert(a).second) throw std::invalid_argument("Invalid/duplicate cancel action");
+    }
+    if (std::find(mission_actions.begin(),mission_actions.end(),navigate_action)==mission_actions.end())
+      throw std::invalid_argument("mission_actions must contain navigate_action");
+    for (int i=0;i<2;++i) {
+      auto v=y[i==0?"patrol_a":"patrol_b"];
+      patrol[i].fill(std::numeric_limits<double>::quiet_NaN());
+      if (v && !v.IsNull()) {
+        if (!v.IsSequence() || v.size()!=3) throw std::invalid_argument("Patrol pose must be [x,y,yaw]");
+        for (int j=0;j<3;++j) patrol[i][j]=v[j].as<double>();
       }
     }
-    if (actions.count(navigate_action) == 0 ||
-      std::find(mission_actions.begin(), mission_actions.end(), navigate_action) ==
-      mission_actions.end())
-    {
-      throw std::invalid_argument("mission_actions must include navigate_action");
-    }
-    if (global_frame.empty() || robot_base_frame.empty() || global_frame == robot_base_frame ||
-      global_frame.front() == '/' || robot_base_frame.front() == '/')
-    {
-      throw std::invalid_argument("TF frame names must be distinct, nonempty and have no leading /");
-    }
-    patrol = {read_pose(yaml, "patrol_a"), read_pose(yaml, "patrol_b")};
-    standby = read_pose(yaml, "standby");
-    if (patrol[0][0] == patrol[1][0] && patrol[0][1] == patrol[1][1]) {
-      throw std::invalid_argument("patrol_a and patrol_b must have different positions");
-    }
-    tick_period = period(yaml, "tick_hz");
-    status_period = period(yaml, "status_hz");
-    action_timeout = seconds(positive(yaml, "action_timeout_sec", 86400.0));
-    retry = seconds(positive(yaml, "retry_sec", 86400.0));
-    pose_max_age_sec = positive(yaml, "pose_max_age_sec", 86400.0);
-    use_sim_time = yaml["use_sim_time"].as<bool>();
-    command_transient_local = yaml["command_transient_local"].as<bool>();
+    tick_period=seconds(1./positive(y,"tick_hz"));status_period=seconds(1./positive(y,"status_hz"));
+    action_timeout=seconds(positive(y,"action_timeout_sec"));retry=seconds(positive(y,"retry_sec"));
+    pose_max_age_sec=positive(y,"pose_max_age_sec");use_sim_time=y["use_sim_time"].as<bool>();
   }
-
-  int nav_domain_id, server_domain_id;
-  std::string command_topic, status_topic, navigate_action, global_frame, robot_base_frame;
-  std::vector<std::string> mission_actions, execution_actions;
-  std::array<Pose, 2> patrol;
-  Pose standby;
-  Duration tick_period, status_period, action_timeout, retry;
-  double pose_max_age_sec;
-  bool use_sim_time, command_transient_local;
-
-private:
-  static void check_absolute_name(const std::string & name)
-  {
-    if (name.size() < 2 || name.front() != '/' || name.back() == '/') {
-      throw std::invalid_argument("Expected an absolute ROS topic or action name: " + name);
-    }
-  }
-
-  static Pose read_pose(const YAML::Node & yaml, const char * key)
-  {
-    const auto node = yaml[key];
-    if (!node.IsSequence() || node.size() != 3) {
-      throw std::invalid_argument(std::string(key) + " must be configured as [x, y, yaw]");
-    }
-    Pose pose{};
-    for (std::size_t i = 0; i < pose.size(); ++i) {
-      pose[i] = node[i].as<double>();
-      if (!std::isfinite(pose[i])) {
-        throw std::invalid_argument(std::string(key) + " contains a non-finite value");
-      }
-    }
-    return pose;
-  }
-
-  static double positive(const YAML::Node & yaml, const char * key, double max)
-  {
-    const auto value = yaml[key].as<double>();
-    if (!std::isfinite(value) || value < 0.001 || value > max) {
-      throw std::invalid_argument(std::string(key) + " is out of range");
-    }
-    return value;
-  }
-
-  static Duration seconds(double sec)
-  {
-    return std::chrono::duration_cast<Duration>(std::chrono::duration<double>(sec));
-  }
-
-  static Duration period(const YAML::Node & yaml, const char * key)
-  {
-    return seconds(1.0 / positive(yaml, key, 1000.0));
+  int nav_domain_id,server_domain_id;
+  std::string robot_sn,command_topic,result_topic,lease_topic,status_topic,state_file,snapshot_root,route_snapshot_id;
+  std::string navigate_action,robot_base_frame,map_topic,diagnostics_topic,odom_topic;
+  std::vector<std::string> mission_actions,execution_actions;
+  std::array<Pose,2> patrol;
+  Duration tick_period,status_period,action_timeout,retry;
+  double pose_max_age_sec;bool use_sim_time;
+  static Duration seconds(double x) {return std::chrono::duration_cast<Duration>(std::chrono::duration<double>(x));}
+  static double positive(const YAML::Node & y,const char * key) {
+    double x=y[key].as<double>();
+    if (!std::isfinite(x) || x<.001 || x>86400) throw std::invalid_argument(key);
+    return x;
   }
 };
 
@@ -261,288 +205,134 @@ private:
   std::function<BTStatus()> step_;
 };
 
-class Supervisor
-{
+class Supervisor {
 public:
-  Supervisor(Config cfg, rclcpp::Node::SharedPtr nav, const rclcpp::Node::SharedPtr & server,
+  Supervisor(Config cfg,rclcpp::Node::SharedPtr nav,const rclcpp::Node::SharedPtr & server,
     rclcpp::executors::SingleThreadedExecutor & server_executor)
-  : cfg_(std::move(cfg)), nav_(std::move(nav)), logger_(nav_->get_logger()),
-    tf_buffer_(nav_->get_clock()), tf_listener_(tf_buffer_, nav_, false)
-  {
-    action_ = rclcpp_action::create_client<Navigate>(nav_, cfg_.navigate_action);
-    for (const auto & name : cfg_.mission_actions) {
-      mission_.push_back(std::make_unique<CancelEndpoint>(*nav_, name));
-    }
-    for (const auto & name : cfg_.execution_actions) {
-      execution_.push_back(std::make_unique<CancelEndpoint>(*nav_, name));
-    }
-    status_pub_ = server->create_publisher<Report>(cfg_.status_topic, rclcpp::QoS(1).reliable());
-    auto command_qos = rclcpp::QoS(1).reliable();
-    if (cfg_.command_transient_local) {
-      command_qos.transient_local();
-    }
-    command_sub_ = server->create_subscription<std_msgs::msg::Bool>(
-      cfg_.command_topic, command_qos,
-      [this](std_msgs::msg::Bool::ConstSharedPtr msg) {on_command(msg->data);});
-
+  : cfg_(std::move(cfg)),nav_(std::move(nav)),
+    telemetry_(nav_,cfg_.snapshot_root,cfg_.robot_sn,cfg_.robot_base_frame,cfg_.pose_max_age_sec,
+      cfg_.map_topic,cfg_.diagnostics_topic,cfg_.odom_topic) {
+    result_pub_=server->create_publisher<String>(cfg_.result_topic,10);
+    status_pub_=server->create_publisher<String>(cfg_.status_topic,1);
+    protocol_=std::make_unique<bw_bt::PatrolProtocol>(cfg_.state_file,[this](const Json & j) {
+      String m;m.data=j.dump();result_pub_->publish(m);
+    });
+    action_=rclcpp_action::create_client<Navigate>(nav_,cfg_.navigate_action);
+    permit_pub_=nav_->create_publisher<std_msgs::msg::Bool>("/"+cfg_.robot_sn+"/patrol/motion_permit",1);
+    for (const auto & name:cfg_.mission_actions) mission_.push_back(std::make_unique<CancelEndpoint>(*nav_,name));
+    for (const auto & name:cfg_.execution_actions) execution_.push_back(std::make_unique<CancelEndpoint>(*nav_,name));
+    command_sub_=server->create_subscription<String>(cfg_.command_topic,10,[this](String::ConstSharedPtr m) {
+      try {
+        if (m->data.size()>16384) return;
+        auto c=Json::parse(m->data);telemetry_.update();
+        auto before=protocol_->request();
+        protocol_->command(c,telemetry_.start_error(cfg_.route_snapshot_id,cfg_.patrol));
+        if (c.value("action",std::string())=="start" && protocol_->phase()=="starting" && before!=protocol_->request()) {
+          patrol_index_=0;goal_state_=GoalState::idle;
+          // Clear any external Nav2 goal before starting this round.
+          begin_cancel();
+        }
+      } catch (const std::exception & e) {RCLCPP_WARN(nav_->get_logger(),"Invalid patrol command: %s",e.what());}
+    });
+    lease_sub_=server->create_subscription<String>(cfg_.lease_topic,10,[this](String::ConstSharedPtr m) {
+      try {if (m->data.size()<=16384) protocol_->lease(Json::parse(m->data));}
+      catch (const std::exception & e) {RCLCPP_WARN(nav_->get_logger(),"Invalid patrol lease: %s",e.what());}
+    });
     BT::BehaviorTreeFactory factory;
-    factory.registerSimpleCondition("HasCommand", [this](BT::TreeNode &) {
-      return desired_patrol_ ? BTStatus::SUCCESS : BTStatus::FAILURE;
+    factory.registerSimpleCondition("PatrolRequested",[this](BT::TreeNode &) {
+      return protocol_->wants_patrol()?BTStatus::SUCCESS:BTStatus::FAILURE;
     });
-    factory.registerSimpleCondition("PatrolRequested", [this](BT::TreeNode &) {
-      return desired_patrol_.value_or(false) ? BTStatus::SUCCESS : BTStatus::FAILURE;
-    });
-    const auto register_action = [&factory](const std::string & id,
-        std::function<BTStatus()> step) {
-        factory.registerBuilder(
-          {BT::NodeType::ACTION, id, PollAction::providedPorts(), ""},
-          [step = std::move(step)](const std::string & name, const BT::NodeConfiguration & cfg) {
-            return std::make_unique<PollAction>(name, cfg, step);
-          });
-      };
-    register_action("CancelPreviousTasks", [this]() {return cancel_previous_tasks();});
-    register_action("PatrolBetweenPoints", [this]() {return navigate(true);});
-    register_action("GoToStandby", [this]() {return navigate(false);});
-    tree_ = factory.createTreeFromFile(
-      ament_index_cpp::get_package_share_directory("bw_bt") + "/behavior_trees/patrol.xml");
-    tick_timer_ = nav_->create_wall_timer(cfg_.tick_period, [this, &server_executor]() {
-      // Drain ready Docker-domain callbacks before ticking the tree. Both
-      // executors run on this thread, so command and Nav2 callbacks share state safely.
-      server_executor.spin_some();
-      update_pose();
+    auto leaf=[&factory](const std::string & id,std::function<BTStatus()> step) {
+      factory.registerBuilder({BT::NodeType::ACTION,id,PollAction::providedPorts(),""},
+        [step](const std::string & name,const BT::NodeConfiguration & c) {return std::make_unique<PollAction>(name,c,step);});
+    };
+    leaf("PatrolBetweenPoints",[this](){return patrol();});
+    leaf("StopNavigation",[this](){return stop();});
+    tree_=factory.createTreeFromFile(ament_index_cpp::get_package_share_directory("bw_bt")+"/behavior_trees/patrol.xml");
+    tick_timer_=nav_->create_wall_timer(cfg_.tick_period,[this,&server_executor]() {
+      server_executor.spin_some();telemetry_.update();protocol_->tick();
+      if (protocol_->phase()=="running" && !telemetry_.valid()) protocol_->stop("地图或定位失效");
+      std_msgs::msg::Bool permit;
+      permit.data=protocol_->phase()=="running" && protocol_->allowed() && telemetry_.valid() &&
+        !cancelling_ && goal_state_==GoalState::active;
+      permit_pub_->publish(permit);
       tree_.tickRoot();
     });
-    status_timer_ = nav_->create_wall_timer(cfg_.status_period, [this]() {publish_status();});
-    RCLCPP_INFO(logger_, "Nav2 domain %d; Docker domain %d: subscribe %s, publish %s",
-      cfg_.nav_domain_id, cfg_.server_domain_id, cfg_.command_topic.c_str(),
-      cfg_.status_topic.c_str());
+    status_timer_=nav_->create_wall_timer(cfg_.status_period,[this]() {
+      String m;m.data=telemetry_.report(boot_,++sequence_,protocol_->navigation()).dump();status_pub_->publish(m);
+    });
   }
-
 private:
-  enum class GoalState {idle, sending, active, succeeded, failed};
-  enum class CancelPhase {none, mission, execution};
-  using Endpoints = std::vector<std::unique_ptr<CancelEndpoint>>;
-
-  bool own_goal_pending() const
-  {
-    return goal_state_ == GoalState::sending || goal_state_ == GoalState::active;
+  enum class GoalState {idle,sending,active,succeeded,failed};
+  using Endpoints=std::vector<std::unique_ptr<CancelEndpoint>>;
+  bool own_goal_pending() const {return goal_state_==GoalState::sending || goal_state_==GoalState::active;}
+  void begin_cancel() {
+    if (cancelling_) return;
+    cancelling_=true;
+    for (auto & e:mission_) e->reset();
+    for (auto & e:execution_) e->reset();
   }
-
-  void on_command(bool patrol)
-  {
-    if (desired_patrol_ && *desired_patrol_ == patrol) {
-      return;
-    }
-    const bool first_command = !desired_patrol_;
-    desired_patrol_ = patrol;
-    patrol_index_ = 0;
-    at_standby_ = false;
-    retry_after_ = Time{};
-    fault_ = false;
-    if (!first_command || !patrol) {
-      begin_cancel();
-    }
-    RCLCPP_INFO(logger_, "Requested mode: %s", patrol ? "patrol" : "standby");
+  bool cancel() {
+    bool complete=true;
+    for (auto & e:mission_) if (!e->step(Clock::now(),cfg_.action_timeout,cfg_.retry)) complete=false;
+    if (!complete || own_goal_pending()) return false;
+    for (auto & e:execution_) if (!e->step(Clock::now(),cfg_.action_timeout,cfg_.retry)) complete=false;
+    if (!complete) return false;
+    cancelling_=false;goal_state_=GoalState::idle;return true;
   }
-
-  void begin_cancel()
-  {
-    if (phase_ != CancelPhase::none) {
-      return;
-    }
-    restart_mission_cancel();
-    cancel_deadline_ = Clock::now() + cfg_.action_timeout;
+  BTStatus stop() {
+    if (!protocol_->needs_stop()) return BTStatus::SUCCESS;
+    begin_cancel();
+    if (cancel() && telemetry_.stationary()) protocol_->stopped();
+    return protocol_->needs_stop()?BTStatus::RUNNING:BTStatus::SUCCESS;
   }
-
-  void restart_mission_cancel()
-  {
-    phase_ = CancelPhase::mission;
-    for (auto & endpoint : mission_) {
-      endpoint->reset();
-    }
-    for (auto & endpoint : execution_) {
-      endpoint->reset();
-    }
-  }
-
-  BTStatus cancel_previous_tasks()
-  {
-    if (phase_ == CancelPhase::none) {
-      return BTStatus::SUCCESS;
-    }
-    const auto now = Clock::now();
-    const auto & group = phase_ == CancelPhase::mission ? mission_ : execution_;
-    bool complete = true;
-    for (const auto & endpoint : group) {
-      if (!endpoint->step(now, cfg_.action_timeout, cfg_.retry)) {
-        if (now >= cancel_deadline_) {
-          RCLCPP_WARN_THROTTLE(logger_, steady_log_clock_, 3000,
-            "Waiting for cancellation to complete on %s", endpoint->name().c_str());
-        }
-        complete = false;
-      }
-    }
-    if (!complete || own_goal_pending()) {
-      if (now >= cancel_deadline_) {
-        fault_ = true;
-        if (own_goal_pending()) {
-          RCLCPP_WARN_THROTTLE(logger_, steady_log_clock_, 3000,
-            "Still waiting for the outstanding NavigateToPose goal response/result");
-        }
-      }
+  BTStatus patrol() {
+    if (cancelling_ && !cancel()) return BTStatus::RUNNING;
+    if (!protocol_->allowed()) return BTStatus::RUNNING;
+    const auto error=telemetry_.start_error(cfg_.route_snapshot_id,cfg_.patrol);
+    if (!error.empty()) {protocol_->stop(error);return BTStatus::RUNNING;}
+    if (goal_state_==GoalState::sending) {
+      if (Clock::now()>=goal_deadline_) protocol_->stop("等待Nav2接受目标超时");
       return BTStatus::RUNNING;
     }
-    if (phase_ == CancelPhase::mission) {
-      phase_ = CancelPhase::execution;
-      cancel_deadline_ = now + cfg_.action_timeout;
+    if (goal_state_==GoalState::active) {
+      if (!action_->action_server_is_ready()) protocol_->stop("Nav2服务失联");
       return BTStatus::RUNNING;
     }
-    phase_ = CancelPhase::none;
-    goal_state_ = GoalState::idle;
-    fault_ = false;
-    return BTStatus::SUCCESS;
+    if (goal_state_==GoalState::failed) {protocol_->stop("Nav2导航失败");return BTStatus::RUNNING;}
+    if (goal_state_==GoalState::succeeded) {patrol_index_=1-patrol_index_;goal_state_=GoalState::idle;}
+    if (!action_->action_server_is_ready()) {protocol_->stop("Nav2服务不可用");return BTStatus::RUNNING;}
+    send_goal(cfg_.patrol[patrol_index_]);return BTStatus::RUNNING;
   }
-
-  BTStatus navigate(bool patrol)
-  {
-    const auto now = Clock::now();
-    switch (goal_state_) {
-      case GoalState::sending:
-        if (now >= goal_response_deadline_) {
-          fault_ = true;
-          RCLCPP_WARN(logger_, "Timed out waiting for NavigateToPose goal acceptance; cancelling");
-          begin_cancel();
-        }
-        return BTStatus::RUNNING;
-      case GoalState::active:
-        if (!action_->action_server_is_ready()) {
-          fault_ = true;
-          begin_cancel();
-        }
-        return BTStatus::RUNNING;
-      case GoalState::succeeded:
-        goal_state_ = GoalState::idle;
-        if (patrol) {
-          patrol_index_ = 1 - patrol_index_;
-        } else {
-          at_standby_ = true;
-        }
-        break;
-      case GoalState::failed:
-        goal_state_ = GoalState::idle;
-        fault_ = true;
-        retry_after_ = now + cfg_.retry;
-        RCLCPP_WARN(logger_, "NavigateToPose failed; will retry the same destination");
-        return BTStatus::RUNNING;
-      case GoalState::idle:
-        break;
-    }
-    if (!patrol && at_standby_) {
-      return BTStatus::SUCCESS;
-    }
-    if (now < retry_after_ || !pose_valid_) {
-      return BTStatus::RUNNING;
-    }
-    if (!action_->action_server_is_ready()) {
-      fault_ = true;
-      RCLCPP_WARN_THROTTLE(logger_, steady_log_clock_, 3000,
-        "Waiting for NavigateToPose action server: %s", cfg_.navigate_action.c_str());
-      return BTStatus::RUNNING;
-    }
-    send_goal(patrol ? cfg_.patrol[patrol_index_] : cfg_.standby);
-    return BTStatus::RUNNING;
-  }
-
-  void send_goal(const Pose & pose)
-  {
-    Navigate::Goal goal;
-    goal.pose.header.frame_id = cfg_.global_frame;
-    goal.pose.header.stamp = nav_->now();
-    goal.pose.pose.position.x = pose[0];
-    goal.pose.pose.position.y = pose[1];
-    goal.pose.pose.orientation.z = std::sin(pose[2] / 2.0);
-    goal.pose.pose.orientation.w = std::cos(pose[2] / 2.0);
+  void send_goal(const Pose & p) {
+    Navigate::Goal goal;goal.pose.header.frame_id="map";goal.pose.header.stamp=nav_->now();
+    goal.pose.pose.position.x=p[0];goal.pose.pose.position.y=p[1];
+    goal.pose.pose.orientation.z=std::sin(p[2]/2.);goal.pose.pose.orientation.w=std::cos(p[2]/2.);
     rclcpp_action::Client<Navigate>::SendGoalOptions options;
-    options.goal_response_callback = [this](GoalHandle::SharedPtr handle) {
-        goal_state_ = handle ? GoalState::active : GoalState::failed;
-        if (handle && phase_ != CancelPhase::none) {
-          // The first cancel-all may have been processed before this goal was accepted.
-          restart_mission_cancel();
-        }
-      };
-    options.result_callback = [this](const GoalHandle::WrappedResult & result) {
-        goal_state_ = result.code == rclcpp_action::ResultCode::SUCCEEDED ?
-          GoalState::succeeded : GoalState::failed;
-      };
-    goal_state_ = GoalState::sending;
-    goal_response_deadline_ = Clock::now() + cfg_.action_timeout;
-    fault_ = false;
-    action_->async_send_goal(goal, options);
-  }
-
-  void update_pose()
-  {
-    pose_valid_ = false;
-    try {
-      const auto tf = tf_buffer_.lookupTransform(cfg_.global_frame, cfg_.robot_base_frame,
-          tf2::TimePointZero);
-      const auto & p = tf.transform.translation;
-      const auto & q = tf.transform.rotation;
-      const rclcpp::Time stamp(tf.header.stamp, nav_->get_clock()->get_clock_type());
-      // TF static transforms have a zero timestamp and do not expire.
-      if (stamp.nanoseconds() != 0 && std::abs((nav_->now() - stamp).seconds()) >
-        cfg_.pose_max_age_sec)
-      {
-        RCLCPP_WARN_THROTTLE(logger_, steady_log_clock_, 3000, "Robot pose TF is stale");
-        return;
+    options.goal_response_callback=[this](GoalHandle::SharedPtr h) {
+      goal_state_=h?GoalState::active:GoalState::failed;
+      if (h && protocol_->wants_patrol() && !cancelling_) protocol_->started();
+      if (h && (cancelling_ || !protocol_->wants_patrol())) {
+        cancelling_=false;begin_cancel(); // cancel-all may precede a late acceptance
       }
-      if (!(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(q.x) &&
-        std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w)))
-      {
-        return;
-      }
-      report_.x = p.x;
-      report_.y = p.y;
-      report_.orientation = q;
-      pose_valid_ = true;
-    } catch (const tf2::TransformException & ex) {
-      RCLCPP_WARN_THROTTLE(logger_, steady_log_clock_, 3000, "Pose unavailable: %s", ex.what());
-    }
+    };
+    options.result_callback=[this](const GoalHandle::WrappedResult & r) {
+      goal_state_=r.code==rclcpp_action::ResultCode::SUCCEEDED?GoalState::succeeded:GoalState::failed;
+    };
+    goal_state_=GoalState::sending;goal_deadline_=Clock::now()+cfg_.action_timeout;
+    action_->async_send_goal(goal,options);
   }
-
-  void publish_status()
-  {
-    if (!desired_patrol_ || !pose_valid_ || fault_) {
-      report_.status = "error";
-    } else if (*desired_patrol_) {
-      report_.status = "navigating";
-    } else {
-      report_.status = at_standby_ ? "standby" : "to_standby";
-    }
-    status_pub_->publish(report_);
-  }
-
-  Config cfg_;
-  rclcpp::Node::SharedPtr nav_;
-  rclcpp::Logger logger_;
-  rclcpp::Clock steady_log_clock_{RCL_STEADY_TIME};
-  tf2_ros::Buffer tf_buffer_;
-  tf2_ros::TransformListener tf_listener_;
-  rclcpp_action::Client<Navigate>::SharedPtr action_;
-  Endpoints mission_, execution_;
-  rclcpp::Publisher<Report>::SharedPtr status_pub_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr command_sub_;
-  rclcpp::TimerBase::SharedPtr tick_timer_, status_timer_;
-  BT::Tree tree_;
-  Report report_;
-  std::optional<bool> desired_patrol_;
-  GoalState goal_state_{GoalState::idle};
-  CancelPhase phase_{CancelPhase::none};
-  Time retry_after_{}, goal_response_deadline_{}, cancel_deadline_{};
-  std::size_t patrol_index_{0};
-  bool at_standby_{false}, pose_valid_{false}, fault_{false};
+  Config cfg_;rclcpp::Node::SharedPtr nav_;bw_bt::HostTelemetry telemetry_;
+  std::unique_ptr<bw_bt::PatrolProtocol> protocol_;
+  rclcpp_action::Client<Navigate>::SharedPtr action_;Endpoints mission_,execution_;
+  rclcpp::Publisher<String>::SharedPtr result_pub_,status_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr permit_pub_;
+  rclcpp::Subscription<String>::SharedPtr command_sub_,lease_sub_;
+  rclcpp::TimerBase::SharedPtr tick_timer_,status_timer_;BT::Tree tree_;
+  GoalState goal_state_{GoalState::idle};bool cancelling_{false};
+  Time goal_deadline_{};size_t patrol_index_{0};std::string boot_=bw_bt::new_uuid();uint64_t sequence_{0};
 };
-}  // namespace
+} // namespace
 
 int main(int argc, char ** argv)
 {
