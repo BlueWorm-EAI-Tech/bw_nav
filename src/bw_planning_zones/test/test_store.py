@@ -59,6 +59,23 @@ def test_revision_and_delete(map_spec):
     assert not any(store.snapshot.mask)
 
 
+def test_legacy_cost_is_migrated_on_save(map_spec):
+    data = dict(version=1, revision=3, frame_id='map', cost=252, map=map_spec.metadata,
+                zones=[dict(id='legacy', name='Legacy', enabled=True,
+                            vertices=[[-1, -2], [0, -2], [0, -1]])])
+    map_spec.config_path.write_text(yaml.safe_dump(data))
+
+    store = Store(map_spec)
+    assert store.snapshot.revision == 3
+    assert store.snapshot.zones[0].id == 'legacy'
+    assert 100 in store.snapshot.mask
+    assert yaml.safe_load(map_spec.config_path.read_text())['cost'] == 252
+
+    store.mutate('set_enabled', map_spec.id, 3, zone_id='legacy', enabled=False)
+    assert yaml.safe_load(map_spec.config_path.read_text())['cost'] == 254
+    assert Store(map_spec).snapshot == store.snapshot
+
+
 def test_bad_geometry_and_wrong_map_do_not_write(map_spec):
     store = Store(map_spec)
     bad = Zone('bad', '', True, ((-1, -2), (0, -1), (0, -2), (-1, -1)))

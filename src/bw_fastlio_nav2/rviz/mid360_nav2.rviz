@@ -230,7 +230,7 @@ Visualization Manager:
           Value: true
         - Class: rviz_default_plugins/MarkerArray
           Enabled: true
-          Name: 禁行区（规划避让）
+          Name: 禁行区（全局规划硬障碍）
           Namespaces: {}
           Topic:
             Depth: 1

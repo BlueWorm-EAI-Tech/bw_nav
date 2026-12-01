@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import time
 
+from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from lifecycle_msgs.srv import ChangeState
@@ -17,7 +18,7 @@ from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 import yaml
 
 
-def test_global_planner_detours_and_accepts_start_inside_zone(tmp_path, monkeypatch):
+def test_global_planner_treats_zones_as_lethal_obstacles(tmp_path, monkeypatch):
     width, height = 80, 40
     domain = 190 + os.getpid() % 20
     monkeypatch.setenv('ROS_LOCALHOST_ONLY', '1')
@@ -102,51 +103,56 @@ def test_global_planner_detours_and_accepts_start_inside_zone(tmp_path, monkeypa
             costmap = node.create_client(GetCostmap, '/global_costmap/get_costmap')
             wait(costmap.service_is_ready)
 
-            def wait_for_cost(expected):
+            def wait_for_cost(expected, *, x=40, y=20):
                 until = time.monotonic() + 4
                 while True:
-                    actual = result(costmap.call_async(GetCostmap.Request())).map.data
-                    if len(actual) == width * height and actual[20 * width + 40] == expected:
+                    cells = result(costmap.call_async(GetCostmap.Request())).map.data
+                    actual = cells[y * width + x] if len(cells) == width * height else None
+                    if actual == expected:
                         return
-                    assert time.monotonic() < until, log.read_text()
+                    assert time.monotonic() < until, (
+                        f'Cell {(x, y)}: expected {expected}, got {actual}\n{log.read_text()}')
 
-            wait_for_cost(252)
+            wait_for_cost(254)
             wait(lambda: node.count_publishers('/unsmoothed_plan') > 0)
 
             planner = ActionClient(node, ComputePathToPose, '/compute_path_to_pose')
             wait(planner.server_is_ready)
 
-            def plan(start):
+            def plan(start, goal_xy=(7.65, 2.05), status=GoalStatus.STATUS_SUCCEEDED):
                 raw_plans.clear()
-                goal = ComputePathToPose.Goal(start=pose(*start), goal=pose(7.65, 2.05),
+                goal = ComputePathToPose.Goal(start=pose(*start), goal=pose(*goal_xy),
                                              planner_id='GridBased', use_start=True)
                 handle = result(planner.send_goal_async(goal))
                 assert handle.accepted, log.read_text()
-                planned = result(handle.get_result_async()).result.path.poses
+                response = result(handle.get_result_async())
+                assert response.status == status, log.read_text()
+                planned = response.result.path.poses
+                if status == GoalStatus.STATUS_ABORTED:
+                    assert not planned, log.read_text()
+                    return
                 assert planned, log.read_text()
                 wait(lambda: bool(raw_plans))
                 return ([p.pose.position for p in planned],
                         [p.pose.position for p in raw_plans[0].poses])
 
-            inside, _ = plan((6.05, 2.05))
-            assert 1.5 <= inside[0].x < 6.5 and inside[-1].x > 6.5
             outside, raw_outside = plan((0.35, 2.05))
-            assert not any(1.5 <= p.x < 6.5 and 1.0 <= p.y < 3.0 for p in raw_outside)
-            # The production smoother may skim the first row of a traversable zone.
-            # At its midpoint the returned route still avoids the interior core.
-            middle = min(outside, key=lambda p: abs(p.x - 4.0))
-            assert not 1.1 <= middle.y <= 2.9
+            assert abs(outside[-1].x - 7.65) < 1e-5
+            for route in (outside, raw_outside):
+                assert not any(1.5 <= p.x < 6.5 and 1.0 <= p.y < 3.0 for p in route)
+            plan((6.05, 2.05), status=GoalStatus.STATUS_ABORTED)
+            plan((0.35, 2.05), goal_xy=(4.05, 2.05), status=GoalStatus.STATUS_ABORTED)
+
+            # A map-spanning zone cannot be bypassed to reach the far-side goal.
+            publish_zone(35, 45, 0, height)
+            # Wait for a cell that was free in the previous mask to become lethal.
+            wait_for_cost(254, x=40, y=5)
+            plan((0.35, 2.05), status=GoalStatus.STATUS_ABORTED)
 
             publish_zone(0, 0)
             wait_for_cost(0)
             cleared, _ = plan((0.35, 2.05))
             assert all(abs(p.y - 2.05) < 1e-5 for p in cleared)
-
-            # A zone spanning the map cannot be bypassed, but is still traversable.
-            publish_zone(35, 45, 0, height)
-            wait_for_cost(252)
-            traversed, _ = plan((0.35, 2.05))
-            assert traversed[-1].x > 4.5
         finally:
             if process:
                 process.terminate()

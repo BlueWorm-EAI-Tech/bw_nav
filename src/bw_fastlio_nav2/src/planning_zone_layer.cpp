@@ -78,7 +78,8 @@ public:
       current_ = false;
       return;
     }
-    constexpr unsigned char zone_cost = nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE - 1;
+    // Preserve NO_INFORMATION; the global planner already disallows unknown cells.
+    constexpr unsigned char zone_cost = nav2_costmap_2d::LETHAL_OBSTACLE;
     auto * costs = grid.getCharMap();
     for (int j = y0; j < y1; ++j) {
       size_t i = grid.getIndex(x0, j);

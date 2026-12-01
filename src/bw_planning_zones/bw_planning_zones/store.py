@@ -10,6 +10,10 @@ import yaml
 from .geometry import Zone, rasterize, triangles
 
 
+ZONE_COST = 254
+LEGACY_ZONE_COST = 252
+
+
 class ZoneError(ValueError):
     def __init__(self, code, message):
         self.code = code
@@ -53,7 +57,8 @@ class Store:
                 return self.prepare(0, ())
             raise
         if (not isinstance(data, dict) or data.get('version') != 1 or
-                data.get('frame_id') != 'map' or data.get('cost') != 252):
+                data.get('frame_id') != 'map' or
+                data.get('cost') not in (LEGACY_ZONE_COST, ZONE_COST)):
             raise ZoneError('INVALID_ARGUMENT', 'Invalid planning zone file format')
         meta = data.get('map')
         if not isinstance(meta, dict) or any(meta.get(k) != v for k, v in self.spec.metadata.items()):
@@ -68,7 +73,7 @@ class Store:
         return self.prepare(data.get('revision', 0), zones)
 
     def _write(self, snapshot):
-        data = dict(version=1, revision=snapshot.revision, frame_id='map', cost=252,
+        data = dict(version=1, revision=snapshot.revision, frame_id='map', cost=ZONE_COST,
                     map=dict(self.spec.metadata, yaml=self.spec.path.name),
                     zones=[asdict(z) for z in snapshot.zones])
         tmp = None

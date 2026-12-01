@@ -3,6 +3,7 @@
 #include <chrono>
 #include <thread>
 
+#include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/layer.hpp"
 #include "nav2_util/lifecycle_node.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
@@ -62,18 +63,20 @@ TEST(PlanningZoneLayer, ReplacesMaskWithoutClearingEnvironment)
       return false;
     };
   pub->publish(mask);
-  ASSERT_TRUE(wait_for(252));
-  EXPECT_EQ(map.getCostmap()->getCost(1, 0), 253);
+  ASSERT_TRUE(wait_for(nav2_costmap_2d::LETHAL_OBSTACLE));
+  EXPECT_EQ(map.getCostmap()->getCost(1, 0), 254);
   EXPECT_EQ(map.getCostmap()->getCost(2, 0), 254);
   EXPECT_EQ(map.getCostmap()->getCost(3, 0), 255);
-  EXPECT_EQ(map.getCostmap()->getCost(4, 0), 252);
+  EXPECT_EQ(map.getCostmap()->getCost(4, 0), 254);
   EXPECT_EQ(map.getCostmap()->getCost(5, 0), 0);
 
   layer->reset();
-  ASSERT_TRUE(wait_for(252));
+  ASSERT_TRUE(wait_for(nav2_costmap_2d::LETHAL_OBSTACLE));
   mask.data.assign(12, 0);
   pub->publish(mask);
   ASSERT_TRUE(wait_for(0));
+  EXPECT_EQ(map.getCostmap()->getCost(1, 0), 253);
+  EXPECT_EQ(map.getCostmap()->getCost(3, 0), 255);
   EXPECT_EQ(map.getCostmap()->getCost(4, 0), 179);
   EXPECT_EQ(map.getCostmap()->getCost(2, 0), 254);
 }
