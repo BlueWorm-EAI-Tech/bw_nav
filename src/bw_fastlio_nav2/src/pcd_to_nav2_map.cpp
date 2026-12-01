@@ -1,4 +1,5 @@
 #include "bw_fastlio_nav2/csf_ground_segmentation.hpp"
+#include "bw_fastlio_nav2/keyframe_pose_file.hpp"
 
 #include <pcl/io/pcd_io.h>
 
@@ -294,25 +295,7 @@ int main(int argc, char **argv) {
     }
     std::vector<std::array<double, 2>> seeds;
     if (!options.poses.empty()) {
-      std::ifstream poses(options.poses);
-      if (!poses) throw std::runtime_error("Cannot open " + options.poses);
-      std::string line;
-      while (std::getline(poses, line)) {
-        std::istringstream stream(line);
-        double values[12];
-        bool ok = true;
-        for (double &value : values) {
-          if (!(stream >> value)) {
-            ok = false;
-            break;
-          }
-        }
-        if (!ok) continue;
-        seeds.push_back({values[3], values[7]});
-      }
-      if (seeds.empty()) {
-        throw std::runtime_error("No poses parsed from " + options.poses);
-      }
+      seeds = bw_fastlio_nav2::read_keyframe_xy(options.poses);
     }
     grid_config.free_seeds = seeds;
     if (grid_config.free_mode == bw_fastlio_nav2::FreeMode::kRaycast &&

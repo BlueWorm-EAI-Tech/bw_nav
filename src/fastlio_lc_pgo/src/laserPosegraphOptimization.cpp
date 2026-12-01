@@ -9,6 +9,7 @@
  * Ported from roscpp/tf to rclcpp/tf2. The GTSAM/PCL/ScanContext logic itself is
  * unchanged from the original - only the ROS I/O layer was translated.
  */
+#include <algorithm>
 #include <fstream>
 #include <filesystem>
 #include <sstream>
@@ -23,6 +24,14 @@
 #include <iostream>
 #include <string>
 #include <optional>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
+#include <locale>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+#include <unistd.h>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -258,11 +267,73 @@ bool saveOptimizedVerticesKITTIformat(gtsam::Values _estimates, std::string _fil
     return stream.good();
 }
 
-// PCL's PCD writer throws pcl::IOException when the target file cannot be
-// opened (missing directory, permissions, full disk, a directory removed while
-// the node is running). Uncaught, that throw terminates the whole mapping node,
-// so every PCD write goes through this guard: log once per failing path and
-// keep mapping instead of aborting.
+// Batch trajectories carry original graph keys; the live KITTI writers above
+// intentionally stay headerless and keep their existing 12-column format.
+static void saveBatchPoses(const gtsam::Values &estimates, const std::string &path)
+{
+    std::ostringstream stream;
+    stream.exceptions(std::ios::badbit | std::ios::failbit);
+    stream.imbue(std::locale::classic());
+    stream << "# keyframe_id r11 r12 r13 tx r21 r22 r23 ty r31 r32 r33 tz\n"
+           << std::dec << std::setprecision(std::numeric_limits<double>::max_digits10);
+    bool hasPose = false;
+    for (const auto &keyValue : estimates) {
+        const auto *p = dynamic_cast<const gtsam::GenericValue<gtsam::Pose3> *>(&keyValue.value);
+        if (!p) continue;
+
+        const auto r = p->value().rotation().matrix();
+        const auto t = p->value().translation();
+        if (!r.allFinite() || !t.allFinite()) {
+            throw std::runtime_error("non-finite batch pose for key " + std::to_string(keyValue.key));
+        }
+        stream << keyValue.key;
+        for (int row = 0; row < 3; ++row) {
+            stream << ' ' << r(row, 0) << ' ' << r(row, 1) << ' ' << r(row, 2) << ' ' << t(row);
+        }
+        stream << '\n';
+        hasPose = true;
+    }
+    if (!hasPose) {
+        throw std::runtime_error("batch estimate contains no Pose3 values");
+    }
+
+    const std::string data = stream.str();
+    std::string temp = path + ".tmp.XXXXXX";
+    const int fd = ::mkstemp(temp.data());
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "create temporary batch pose file");
+    }
+
+    // A sibling temporary file keeps rename atomic, and checking write, sync
+    // and close before rename leaves any previous complete export intact.
+    bool fdOpen = true;
+    try {
+        for (std::size_t offset = 0; offset < data.size();) {
+            const std::size_t chunk = std::min(data.size() - offset, std::size_t{1 << 20});
+            const ssize_t n = ::write(fd, data.data() + offset, chunk);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                throw std::system_error(n < 0 ? errno : EIO, std::generic_category(), "write batch poses");
+            }
+            offset += static_cast<std::size_t>(n);
+        }
+        if (::fsync(fd) != 0) {
+            throw std::system_error(errno, std::generic_category(), "sync batch pose file");
+        }
+        fdOpen = false;  // On Linux close releases the fd even if it reports an error.
+        if (::close(fd) != 0) {
+            throw std::system_error(errno, std::generic_category(), "close batch pose file");
+        }
+        std::filesystem::rename(temp, path);
+    } catch (...) {
+        if (fdOpen) ::close(fd);
+        ::unlink(temp.c_str());
+        throw;
+    }
+}
+
+// PCL's PCD writer can throw or return a nonzero status when writing fails.
+// Guard both so mapping continues and the batch service does not report success.
 bool savePcdSafe(const std::string &path, const pcl::PointCloud<PointType> &cloud)
 {
     try {
@@ -270,10 +341,13 @@ bool savePcdSafe(const std::string &path, const pcl::PointCloud<PointType> &clou
         if (!parent.empty()) {
             std::filesystem::create_directories(parent);
         }
-        pcl::io::savePCDFileBinary(path, cloud);
+        const int result = pcl::io::savePCDFileBinary(path, cloud);
+        if (result != 0) {
+            throw std::runtime_error("PCD writer returned " + std::to_string(result));
+        }
         return true;
     } catch (const std::exception &e) {
-        static std::string last_failed_path;
+        static thread_local std::string last_failed_path;
         if (last_failed_path != path) {
             last_failed_path = path;
             RCLCPP_ERROR(g_node->get_logger(),
@@ -1014,83 +1088,114 @@ void pubMap(void)
 // via the /pgo_batch_optimize service once a session is done. process_isam()
 // only ever runs iSAM2's incremental update (good enough given data seen so
 // far); ISAM2 internally retains every factor it has been given, so
-// getFactorsUnsafe() hands back the complete NonlinearFactorGraph built over
-// the whole run, which a batch Levenberg-Marquardt solve can then optimize
-// as a single global problem instead of walking through it causally.
-// Writes optimized_poses_batch.txt (does not touch the live
-// optimized_poses.txt) and rebuilds+saves a map from the batch poses.
+// getFactorsUnsafe() hands back the submitted factors. Include the pending
+// factors and initial values in the same snapshot so a batch Levenberg-
+// Marquardt solve can cover the whole registered graph without updating iSAM2.
+// Writes optimized_poses_batch.txt with explicit keys (does not touch the
+// live optimized_poses.txt) and rebuilds+saves a map from the batch poses.
 void batchOptimizeHandler(
     const std::shared_ptr<std_srvs::srv::Trigger::Request> /*request*/,
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
-    mtxPosegraph.lock();
-    gtsam::NonlinearFactorGraph fullGraph = isam->getFactorsUnsafe();
-    gtsam::Values initial = isam->calculateEstimate();
-    mtxPosegraph.unlock();
+    const std::string posesPath = save_directory + "optimized_poses_batch.txt";
+    const std::string mapPath = save_directory + "map_batch.pcd";
+    bool posesSaved = false;
+    try {
+        gtsam::NonlinearFactorGraph fullGraph;
+        gtsam::Values initial;
+        {
+            std::lock_guard<std::mutex> lock(mtxPosegraph);
+            fullGraph = isam->getFactorsUnsafe();
+            initial = isam->calculateEstimate();
+            fullGraph.push_back(gtSAMgraph.begin(), gtSAMgraph.end());
+            // process_isam submits and clears both pending containers under
+            // this lock. A pending initial value must be for a new key.
+            for (const auto &keyValue : std::as_const(initialEstimate)) {
+                if (initial.exists(keyValue.key)) {
+                    throw std::runtime_error("pending initial value duplicates iSAM2 key " +
+                                             std::to_string(keyValue.key));
+                }
+                initial.insert(keyValue.key, keyValue.value);
+            }
+        }
+        if (fullGraph.empty() || initial.empty()) {
+            throw std::runtime_error("pose graph is empty, nothing to optimize");
+        }
 
-    if (fullGraph.empty() || initial.empty()) {
+        const double initialError = fullGraph.error(initial);
+        gtsam::LevenbergMarquardtParams params;
+        params.setVerbosityLM("SUMMARY");
+        params.setMaxIterations(100);
+        gtsam::LevenbergMarquardtOptimizer optimizer(fullGraph, initial, params);
+        const gtsam::Values batchEstimate = optimizer.optimize();
+        const double finalError = fullGraph.error(batchEstimate);
+
+        // The session directory can disappear while the node is running.
+        std::filesystem::create_directories(save_directory);
+        saveBatchPoses(batchEstimate, posesPath);
+        posesSaved = true;
+
+        pcl::PointCloud<PointType>::Ptr batchMap(new pcl::PointCloud<PointType>());
+        std::size_t mapped = 0;
+        std::size_t missingClouds = 0;
+        {
+            std::lock_guard<std::mutex> lock(mKF);
+            // Keyframe clouds are indexed by the original numeric key. Do not
+            // use the number of estimates as a bound on those sparse keys.
+            for (const auto &keyValue : batchEstimate) {
+                const auto *p = dynamic_cast<const gtsam::GenericValue<gtsam::Pose3> *>(&keyValue.value);
+                if (!p) continue;
+
+                const gtsam::Key key = keyValue.key;
+                if (key >= keyframeLaserClouds.size() || !keyframeLaserClouds[key] ||
+                    keyframeLaserClouds[key]->empty()) {
+                    ++missingClouds;
+                    continue;
+                }
+                const auto &pose = p->value();
+                Pose6D p6{};
+                p6.x = pose.translation().x();
+                p6.y = pose.translation().y();
+                p6.z = pose.translation().z();
+                p6.roll = pose.rotation().roll();
+                p6.pitch = pose.rotation().pitch();
+                p6.yaw = pose.rotation().yaw();
+                *batchMap += *local2global(keyframeLaserClouds[key], p6);
+                ++mapped;
+            }
+        }
+        if (batchMap->empty()) {
+            throw std::runtime_error(mapPath + ": no batch pose has a nonempty keyframe cloud");
+        }
+
+        pcl::VoxelGrid<PointType> batchFilter; // private: see g_mapVizFilterSize
+        batchFilter.setLeafSize(g_mapVizFilterSize, g_mapVizFilterSize, g_mapVizFilterSize);
+        batchFilter.setInputCloud(batchMap);
+        batchFilter.filter(*batchMap);
+        if (!savePcdSafe(mapPath, *batchMap)) {
+            throw std::runtime_error("could not write " + mapPath);
+        }
+
+        std::ostringstream msg;
+        msg << "Batch LM re-optimization done over " << (mapped + missingClouds) << " keyframes. "
+            << "Graph error " << initialError << " -> " << finalError << ". "
+            << "Poses: " << posesPath << ", map (" << mapped << " keyframes): " << mapPath;
+        if (missingClouds != 0) {
+            msg << " (WARNING: no nonempty keyframe cloud for " << missingClouds << " pose(s); skipped in map)";
+        }
+        response->success = true;
+        response->message = msg.str();
+        if (missingClouds != 0) {
+            RCLCPP_WARN(g_node->get_logger(), "%s", response->message.c_str());
+        } else {
+            RCLCPP_INFO(g_node->get_logger(), "%s", response->message.c_str());
+        }
+    } catch (const std::exception &e) {
         response->success = false;
-        response->message = "Pose graph is empty, nothing to optimize.";
-        return;
+        response->message = "Batch optimization/export failed: " + std::string(e.what()) +
+            (posesSaved ? "; batch poses were saved to " : "; batch poses were not updated at ") + posesPath;
+        RCLCPP_WARN(g_node->get_logger(), "%s", response->message.c_str());
     }
-
-    double initialError = fullGraph.error(initial);
-
-    gtsam::LevenbergMarquardtParams params;
-    params.setVerbosityLM("SUMMARY");
-    params.setMaxIterations(100);
-    gtsam::LevenbergMarquardtOptimizer optimizer(fullGraph, initial, params);
-    gtsam::Values batchEstimate = optimizer.optimize();
-
-    double finalError = fullGraph.error(batchEstimate);
-
-    // The session directory can disappear while the node is running (it lives on
-    // a removable/remote filesystem or is cleaned up manually); recreate it before
-    // the writers below, which throw or silently fail on a missing directory.
-    std::error_code dir_ec;
-    std::filesystem::create_directories(save_directory, dir_ec);
-
-    bool posesSaved = saveOptimizedVerticesKITTIformat(batchEstimate, save_directory + "optimized_poses_batch.txt");
-
-    pcl::PointCloud<PointType>::Ptr batchMap(new pcl::PointCloud<PointType>());
-    mKF.lock();
-    int n = std::min(int(batchEstimate.size()), int(keyframeLaserClouds.size()));
-    for (int node_idx = 0; node_idx < n; node_idx++) {
-        const gtsam::Pose3& pose = batchEstimate.at<gtsam::Pose3>(node_idx);
-        Pose6D p6;
-        p6.x = pose.translation().x();
-        p6.y = pose.translation().y();
-        p6.z = pose.translation().z();
-        p6.roll = pose.rotation().roll();
-        p6.pitch = pose.rotation().pitch();
-        p6.yaw = pose.rotation().yaw();
-        p6.seq = node_idx;
-        *batchMap += *local2global(keyframeLaserClouds[node_idx], p6);
-    }
-    mKF.unlock();
-
-    pcl::VoxelGrid<PointType> batchFilter; // private: see g_mapVizFilterSize
-    batchFilter.setLeafSize(g_mapVizFilterSize, g_mapVizFilterSize, g_mapVizFilterSize);
-    batchFilter.setInputCloud(batchMap);
-    batchFilter.filter(*batchMap);
-    if (!savePcdSafe(save_directory + "map_batch.pcd", *batchMap)) {
-        response->success = false;
-        response->message = "Batch optimization finished over " + std::to_string(n)
-            + " keyframes, but map_batch.pcd could not be written to " + save_directory;
-        return;
-    }
-
-    std::ostringstream msg;
-    msg << "Batch LM re-optimization done over " << n << " keyframes. "
-        << "Graph error " << initialError << " -> " << finalError << ". "
-        << "Poses: " << save_directory << "optimized_poses_batch.txt, "
-        << "map: " << save_directory << "map_batch.pcd";
-    if (!posesSaved) {
-        msg << " (WARNING: optimized_poses_batch.txt could not be written)";
-    }
-    response->success = true;
-    response->message = msg.str();
-    RCLCPP_INFO(g_node->get_logger(), "%s", msg.str().c_str());
 }
 
 void process_viz_map(void)

@@ -20,6 +20,7 @@
 #include <Eigen/Eigenvalues>
 
 #include "bw_fastlio_nav2/freedom_mask.hpp"
+#include "bw_fastlio_nav2/keyframe_pose_file.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -29,10 +30,10 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <unordered_set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -226,63 +227,47 @@ Config parse_args(int argc, char **argv) {
   return config;
 }
 
-Eigen::Isometry3d parse_rigid_transform(std::istream &stream,
-                                         const std::string &description) {
+Eigen::Isometry3d checked_transform(const bw_fastlio_nav2::KeyframePoseRow &row,
+                                    const std::filesystem::path &path) {
   Eigen::Isometry3d transform = Eigen::Isometry3d::Identity();
-  for (int row = 0; row < 3; ++row) {
-    for (int col = 0; col < 4; ++col) {
-      if (!(stream >> transform.matrix()(row, col))) {
-        throw std::runtime_error("expected 12 numeric values in " + description);
-      }
-    }
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 4; ++j) transform.matrix()(i, j) = row.matrix[4 * i + j];
   }
-  std::string extra;
-  if (stream >> extra || stream.bad() || !transform.matrix().allFinite() ||
-      !(transform.linear().transpose() * transform.linear())
+  if (!(transform.linear().transpose() * transform.linear())
            .isApprox(Eigen::Matrix3d::Identity(), 1e-4) ||
-      std::abs(transform.linear().determinant() - 1.0) > 1e-4) {
-    throw std::runtime_error("invalid rigid 3x4 transform in " + description);
+      std::abs(transform.linear().determinant() - 1.0) > 1e-4 ||
+      !transform.matrix().cast<float>().allFinite()) {
+    throw std::runtime_error("invalid rigid 3x4 transform in " + path.string() +
+                             ":" + std::to_string(row.line));
   }
   return transform;
 }
 
-std::vector<Eigen::Matrix4f> load_poses(
-    const std::filesystem::path &path, std::vector<Eigen::Isometry3d> &replay_poses) {
-  std::ifstream input(path);
-  if (!input) throw std::runtime_error("cannot open pose file: " + path.string());
-
-  std::vector<Eigen::Matrix4f> poses;
-  std::string line;
-  while (std::getline(input, line)) {
-    if (line.empty()) continue;
-    std::istringstream stream(line);
-    Eigen::Matrix4f pose = Eigen::Matrix4f::Identity();
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 4; ++column) {
-        if (!(stream >> pose(row, column))) {
-          throw std::runtime_error("invalid 3x4 pose line in " + path.string());
-        }
-      }
-    }
-    // Retain the original decimal precision for the FreeDOM endpoints;
-    // leave the production float transform and centroids unchanged.
-    std::istringstream exact_stream(line);
-    replay_poses.push_back(parse_rigid_transform(exact_stream,
-        path.string() + " pose " + std::to_string(poses.size())));
-    poses.push_back(pose);
-  }
-  if (input.bad()) throw std::runtime_error("failed reading pose file: " + path.string());
-  if (poses.empty()) throw std::runtime_error("pose file is empty: " + path.string());
-  return poses;
-}
-
 std::filesystem::path scan_path(
-    const std::filesystem::path &directory, std::size_t index) {
+    const std::filesystem::path &directory, std::uint64_t id) {
   std::ostringstream name;
   name.width(6);
   name.fill('0');
-  name << index << ".pcd";
+  name << id << ".pcd";
   return directory / name.str();
+}
+
+struct MatchedScan {
+  std::filesystem::path path;
+  Eigen::Matrix4f pose;
+};
+
+bool load_scan(const std::filesystem::path &path, Cloud &scan) {
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(path, error) || error ||
+      std::filesystem::file_size(path, error) == 0 || error) {
+    return false;
+  }
+  try {
+    return pcl::io::loadPCDFile<Point>(path.string(), scan) == 0 && !scan.empty();
+  } catch (const pcl::IOException &) {
+    return false;
+  }
 }
 
 Eigen::Isometry3d mid360_body_from_lidar() {
@@ -292,32 +277,47 @@ Eigen::Isometry3d mid360_body_from_lidar() {
   return transform;
 }
 
-void replay_freedom(bw_fastlio_nav2::FreedomMask &mask, const Config &config,
-                    const std::vector<Eigen::Isometry3d> &poses) {
-  // Reject a live directory with a different scan count (including trailing
-  // frames). Require every canonical ID below when loading the scans.
-  std::size_t scan_count = 0;
+std::vector<MatchedScan> replay_freedom(bw_fastlio_nav2::FreedomMask &mask,
+                                        const Config &config) {
+  const auto poses = bw_fastlio_nav2::read_keyframe_poses(config.poses_path);
+  std::unordered_set<std::string> unposed_scans;
   for (const auto &entry : std::filesystem::directory_iterator(config.scans_directory)) {
     const auto stem = entry.path().stem().string();
     if (entry.path().extension() == ".pcd" && !stem.empty() &&
-        stem.find_first_not_of("0123456789") == std::string::npos) {
-      ++scan_count;
+        stem.find_first_not_of("0123456789") == std::string::npos &&
+        entry.is_regular_file()) {
+      unposed_scans.insert(entry.path().filename().string());
     }
   }
-  if (scan_count != poses.size()) {
-    throw std::runtime_error("FreeDOM requires matching scan/pose counts: " +
-        std::to_string(scan_count) + " scans, " + std::to_string(poses.size()) + " poses");
-  }
-  for (std::size_t i = 0; i < poses.size(); ++i) {
-    const auto path = scan_path(config.scans_directory, i);
+
+  // The parser sorts indexed rows by ID. Replay and both rebuild passes use
+  // exactly the same matched set; a missing pair never shifts later matches.
+  std::vector<MatchedScan> matches;
+  matches.reserve(poses.rows.size());
+  std::size_t unusable = 0;
+  for (const auto &row : poses.rows) {
+    auto path = scan_path(config.scans_directory, row.id);
+    unposed_scans.erase(path.filename().string());
+    const auto pose = checked_transform(row, config.poses_path);
     Cloud scan;
-    if (!std::filesystem::is_regular_file(path) ||
-        pcl::io::loadPCDFile<Point>(path.string(), scan) != 0 || scan.empty()) {
-      throw std::runtime_error("missing, unreadable or empty FreeDOM scan: " + path.string());
+    if (!load_scan(path, scan)) {
+      const auto message = "missing, unreadable or empty FreeDOM scan: " + path.string();
+      if (!poses.indexed) throw std::runtime_error(message);
+      if (++unusable <= 10) std::cerr << "Warning: skipping " << message << '\n';
+      continue;
     }
-    mask.integrate(scan, poses[i]);
+    mask.integrate(scan, pose);
+    matches.push_back({std::move(path), pose.matrix().cast<float>()});
   }
+  if (matches.empty()) throw std::runtime_error("No usable scan/pose pairs for FreeDOM");
   mask.finalize();
+  if (!unposed_scans.empty() || unusable) {
+    std::cerr << "Warning: FreeDOM matched " << matches.size() << "/" << poses.rows.size()
+              << " batch poses; skipped " << unposed_scans.size()
+              << " numbered scans without batch poses and " << unusable
+              << " batch poses without a readable scan.\n";
+  }
+  return matches;
 }
 
 void save_freedom_map(const std::filesystem::path &path, const Cloud &output) {
@@ -461,31 +461,23 @@ std::unordered_map<VoxelKey, Eigen::Vector3d, VoxelKeyHash> estimate_normals(
 int main(int argc, char **argv) {
   try {
     const Config config = parse_args(argc, argv);
-    std::vector<Eigen::Isometry3d> replay_poses;
-    const auto poses = load_poses(config.poses_path, replay_poses);
-    const int thread_count = resolve_threads(config, poses.size());
+    const auto started = std::chrono::steady_clock::now();
+    bw_fastlio_nav2::FreedomMask freedom(mid360_body_from_lidar());
+    const auto matches = replay_freedom(freedom, config);
+    const int thread_count = resolve_threads(config, matches.size());
     const double max_range_squared = config.max_range * config.max_range;
     const std::size_t worker_count = static_cast<std::size_t>(thread_count);
-    const auto started = std::chrono::steady_clock::now();
-    std::mutex warn_mutex;
-    bw_fastlio_nav2::FreedomMask freedom(mid360_body_from_lidar());
-    replay_freedom(freedom, config, replay_poses);
 
     // ---- pass A: height clip + surface normals ------------------------------
     std::vector<std::unordered_map<VoxelKey, NormalCell, VoxelKeyHash>> normal_parts(
         worker_count);
     std::vector<Counters> pass_a(worker_count);
-    parallel_over_scans(poses.size(), worker_count,
+    parallel_over_scans(matches.size(), worker_count,
                         [&](std::size_t scan_index, std::size_t worker) {
-      const auto path = scan_path(config.scans_directory, scan_index);
-      if (!std::filesystem::is_regular_file(path)) {
-        std::lock_guard<std::mutex> lock(warn_mutex);
-        std::cerr << "Warning: missing scan " << path << '\n';
-        return;
-      }
+      const auto &path = matches[scan_index].path;
       Cloud scan;
-      if (pcl::io::loadPCDFile<Point>(path.string(), scan) != 0) {
-        throw std::runtime_error("failed to load scan: " + path.string());
+      if (!load_scan(path, scan)) {
+        throw std::runtime_error("matched scan became unreadable: " + path.string());
       }
       auto &counters = pass_a[worker];
       ++counters.scans;
@@ -494,7 +486,7 @@ int main(int argc, char **argv) {
       for (const auto &point : scan) {
         Eigen::Vector3d world;
         const Reject reject =
-            project_point(point, poses[scan_index], config.z_min, config.z_max,
+            project_point(point, matches[scan_index].pose, config.z_min, config.z_max,
                           max_range_squared, world);
         if (reject != Reject::kNone) {
           account_reject(counters, reject);
@@ -536,19 +528,18 @@ int main(int argc, char **argv) {
     std::vector<std::unordered_map<VoxelKey, VoxelStats, VoxelKeyHash>> voxel_parts(
         worker_count);
     std::vector<Counters> pass_b(worker_count);
-    parallel_over_scans(poses.size(), worker_count,
+    parallel_over_scans(matches.size(), worker_count,
                         [&](std::size_t scan_index, std::size_t worker) {
-      const auto path = scan_path(config.scans_directory, scan_index);
-      if (!std::filesystem::is_regular_file(path)) return;  // warn in pass A
+      const auto &path = matches[scan_index].path;
       Cloud scan;
-      if (pcl::io::loadPCDFile<Point>(path.string(), scan) != 0) {
-        throw std::runtime_error("failed to load scan: " + path.string());
+      if (!load_scan(path, scan)) {
+        throw std::runtime_error("matched scan became unreadable: " + path.string());
       }
       auto &counters = pass_b[worker];
       ++counters.scans;
       counters.points += scan.size();
       auto &grid = voxel_parts[worker];
-      const Eigen::Matrix4f &pose = poses[scan_index];
+      const Eigen::Matrix4f &pose = matches[scan_index].pose;
       const Eigen::Vector3d origin = pose.block<3, 1>(0, 3).cast<double>();
       const int scan_id = static_cast<int>(scan_index);
       for (const auto &point : scan) {
@@ -613,7 +604,7 @@ int main(int argc, char **argv) {
     voxel_parts.clear();
 
     // ---- emit ---------------------------------------------------------------
-    if (pass_a_total.scans != poses.size() || pass_b_total.scans != poses.size()) {
+    if (pass_a_total.scans != matches.size() || pass_b_total.scans != matches.size()) {
       throw std::runtime_error("scans disappeared during FreeDOM reconstruction");
     }
     Cloud output;
@@ -656,13 +647,13 @@ int main(int argc, char **argv) {
       std::filesystem::create_directories(config.output_path.parent_path());
     }
     save_freedom_map(config.output_path, output);
-    std::cout << "FreeDOM: replayed " << replay_poses.size() << " keyframes, removed "
+    std::cout << "FreeDOM: replayed " << matches.size() << " keyframes, removed "
               << dropped_dynamic << " output voxels\n";
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
     std::cout << "PGO consistency map\n"
-              << "  scans            " << pass_b_total.scans << "/" << poses.size()
+              << "  scans            " << pass_b_total.scans << "/" << matches.size()
               << '\n'
               << "  input_points     " << pass_b_total.points << '\n'
               << "  dropped_nonfinite " << pass_b_total.dropped_non_finite << '\n'

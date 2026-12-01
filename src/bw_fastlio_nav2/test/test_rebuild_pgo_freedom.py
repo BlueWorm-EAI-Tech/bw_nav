@@ -153,14 +153,65 @@ def test_default_rebuild_preserves_static_scene(rebuild, tmp_path):
     assert "removed 0 output voxels" in log
 
 
+def test_freedom_uses_all_batch_poses_with_trailing_scans(rebuild, tmp_path):
+    scene = _make_scene(tmp_path / "snapshot", moving=True)
+    reference, _ = _successful_map(rebuild, scene, tmp_path / "reference.pcd")
+    # An extra scan has no valid batch pose. Its contents must not be read.
+    tail = scene / "Scans" / "000016.pcd"
+    tail.write_bytes(b"unposed scan")
+    output = tmp_path / "filtered.pcd"
+    result = _run(rebuild, scene, output)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "matched 16/16 batch poses; skipped 1 numbered scans" in result.stderr
+    assert "16/16" in result.stdout
+    assert _read_map(output) == reference
+    assert tail.read_bytes() == b"unposed scan"
+
+
+def test_indexed_rebuild_uses_all_pairs_despite_gaps_and_row_order(rebuild, tmp_path):
+    scene = _make_scene(tmp_path / "legacy", moving=True)
+    reference, _ = _successful_map(rebuild, scene, tmp_path / "reference.pcd")
+    indexed = tmp_path / "indexed"
+    scans = indexed / "Scans"
+    scans.mkdir(parents=True)
+    source_rows = (scene / "optimized_poses_batch.txt").read_text().splitlines()
+    rows = []
+    for index, row in enumerate(source_rows):
+        keyframe_id = 10 + 2 * index
+        (scans / f"{keyframe_id:06d}.pcd").write_bytes(
+            (scene / "Scans" / f"{index:06d}.pcd").read_bytes()
+        )
+        rows.append(f"{keyframe_id} {row}")
+    # A scan with no pose must not be loaded; a pose with no scan must not
+    # prevent later valid pairs from taking part in FreeDOM or reconstruction.
+    (scans / "000015.pcd").write_bytes(b"unposed scan")
+    rows.append(f"17 {source_rows[0]}")
+    # An empty PCD is also an unusable pair, not a reason to drop valid IDs.
+    (scans / "000019.pcd").touch()
+    rows.append(f"19 {source_rows[0]}")
+    (indexed / "optimized_poses_batch.txt").write_text(
+        "# keyframe_id r11 r12 r13 tx r21 r22 r23 ty r31 r32 r33 tz\n"
+        + "\n".join(reversed(rows)) + "\n"
+    )
+    output = tmp_path / "indexed.pcd"
+    result = _run(rebuild, indexed, output)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "FreeDOM: replayed 16 keyframes" in result.stdout
+    assert "matched 16/18 batch poses; skipped 1 numbered scans" in result.stderr
+    assert "and 2 batch poses without a readable scan" in result.stderr
+    assert _read_map(output) == reference
+
+
 @pytest.mark.parametrize(
     ("problem", "diagnostic"),
     [
         ("invalid-pose", "invalid rigid 3x4 transform"),
+        ("blank-pose", "invalid 3x4 pose row 2"),
+        ("duplicate-id", "duplicate keyframe ID 2"),
+        ("no-pairs", "No usable scan/pose pairs"),
         ("removed-option", "unknown argument: --freedom-extrinsic"),
         ("wrong-resolution", "--voxel-size 0.05"),
-        ("missing-scan", "matching scan/pose counts"),
-        ("extra-scan", "matching scan/pose counts"),
+        ("missing-scan", "000001.pcd"),
         ("wrong-scan-id", "000001.pcd"),
     ],
 )
@@ -175,7 +226,12 @@ def test_freedom_rejects_bad_inputs_without_writing(rebuild, tmp_path, problem, 
     pose = "1 0 0 0 0 1 0 0 0 0 1 0\n"
     if problem == "invalid-pose":
         pose = "2 0 0 0 0 1 0 0 0 0 1 0\n"
-    (tmp_path / "optimized_poses_batch.txt").write_text(pose * 3, encoding="ascii")
+    pose_text = pose + ("\n" if problem == "blank-pose" else "") + pose * 2
+    if problem == "duplicate-id":
+        pose_text = f"2 {pose}2 {pose}"
+    if problem == "no-pairs":
+        pose_text = f"12 {pose}"
+    (tmp_path / "optimized_poses_batch.txt").write_text(pose_text, encoding="ascii")
     extra_args = ()
     if problem == "wrong-resolution":
         extra_args = ("--voxel-size", "0.10")
@@ -183,7 +239,7 @@ def test_freedom_rejects_bad_inputs_without_writing(rebuild, tmp_path, problem, 
         extra_args = ("--freedom-extrinsic", "extrinsic.txt")
     if problem in ("missing-scan", "wrong-scan-id"):
         (scans / "000001.pcd").unlink()
-    if problem in ("extra-scan", "wrong-scan-id"):
+    if problem == "wrong-scan-id":
         _write_pcd(scans / "000003.pcd", points)
 
     output = tmp_path / "map.pcd"
