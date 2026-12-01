@@ -2277,7 +2277,7 @@ configure_dds() {
   printf '\n'
   printf '    1) fastdds      rmw_fastrtps_cpp（ROS 2 Humble 默认）\n'
   printf '    2) cyclonedds   rmw_cyclonedds_cpp\n'
-  ans="$(ask '选择 DDS [1/2，默认 1]: ' 1)"
+  ans="$(ask '选择 DDS [1/2，默认 2]: ' 2)"
 
   case "$ans" in
     2|cyclone*|Cyclone*|cyc*|Cyc*)
@@ -2285,8 +2285,8 @@ configure_dds() {
     1|fast*|Fast*)
       label=fastdds; rmw=rmw_fastrtps_cpp; pkg=ros-humble-rmw-fastrtps-cpp ;;
     *)
-      warn "无法识别「${ans}」，默认使用 fastdds"
-      label=fastdds; rmw=rmw_fastrtps_cpp; pkg=ros-humble-rmw-fastrtps-cpp ;;
+      warn "无法识别「${ans}」，默认使用 cyclonedds"
+      label=cyclonedds; rmw=rmw_cyclonedds_cpp; pkg=ros-humble-rmw-cyclonedds-cpp ;;
   esac
 
   if pkg_installed "$pkg"; then
