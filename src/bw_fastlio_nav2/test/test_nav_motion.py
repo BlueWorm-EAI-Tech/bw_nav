@@ -754,28 +754,18 @@ def test_navigation_launch_relays_the_smoothed_command():
     assert '"self_filter_max_y": 0.35' in source
 
 
-def test_navigation_default_tree_never_moves_the_base():
+def test_navigation_default_tree_preserves_motion_recovery():
     launch_source = (
         PACKAGE_DIR / "launch" / "mid360_nav2_localization.launch.py"
     ).read_text()
     assert "navigate_to_pose_forward_only.xml" in launch_source
-    # The default tree must not be the legacy one that backs the base up.
     assert "navigate_to_pose_obstacle_recovery.xml" not in launch_source
-    assert '"enable_obstacle_escape": False' in launch_source
 
     active_tree = PACKAGE_DIR / "behavior_trees" / "navigate_to_pose_forward_only.xml"
-    active_text = active_tree.read_text()
-    tags = {element.tag for element in ET.parse(active_tree).iter()}
-    # A blocked path must never turn into a reverse or an in-place rotation.
-    assert "BackUp" not in tags
-    assert "Spin" not in tags
-    assert "Wait" in tags
-    assert 'wait_duration="3"' in active_text
-    assert "ClearEntireCostmap" in tags
-    assert "PipelineSequence" in tags
-    assert "RateController" in tags
-    assert "ComputePathToPose" in tags
-    assert "FollowPath" in tags
+    recovery = ET.parse(active_tree).find(".//RoundRobin")
+    assert [child.tag for child in recovery] == ["Sequence", "Sequence", "Spin", "Wait"]
+    assert [child.tag for child in recovery[0]] == ["ClearEntireCostmap", "ClearEntireCostmap"]
+    assert [child.tag for child in recovery[1]] == ["BackUp", "Spin"]
 
     behavior_plugins = yaml.safe_load(
         (PACKAGE_DIR / "config" / "nav2_omni.yaml").read_text()
@@ -933,18 +923,25 @@ def test_urdf_footprint_cache_hits_and_invalidates(tmp_path, monkeypatch):
     assert urdf_footprint.compute_polygon(urdf, log=silent)["cached"] is False
 
 
-def test_waypoint_tree_uses_the_actual_robot_base_frame():
-    tree = ET.parse(
-        PACKAGE_DIR
-        / "behavior_trees"
-        / "navigate_through_poses_forward_only.xml"
-    )
-    remove_passed_goals = next(
-        element for element in tree.iter() if element.tag == "RemovePassedGoals"
-    )
+@pytest.mark.parametrize("mode, planning_tag, goal_key", [
+    ("to_pose", "ComputePathToPose", "goal"),
+    ("through_poses", "ComputePathThroughPoses", "goals"),
+])
+def test_default_tree_plans_on_demand(mode, planning_tag, goal_key):
+    tree = ET.parse(PACKAGE_DIR / "behavior_trees" / f"navigate_{mode}_forward_only.xml")
+    navigate = tree.find(".//NavigateWithValidPath")
+    assert navigate.attrib[goal_key] == f"{{{goal_key}}}"
+    assert navigate.attrib["global_frame"] == "map"
+    assert navigate.attrib["robot_base_frame"] == "base_footprint"
+    assert len(navigate) == 2
+    assert navigate[0].find(f".//{planning_tag}").attrib["path"] == navigate.attrib["path"]
+    assert navigate[1].find(".//FollowPath").attrib["path"] == navigate.attrib["path"]
+    assert tree.find(".//RateController") is None
 
-    assert remove_passed_goals.attrib["global_frame"] == "map"
-    assert remove_passed_goals.attrib["robot_base_frame"] == "base_footprint"
+    config = yaml.safe_load((PACKAGE_DIR / "config" / "nav2_omni.yaml").read_text())
+    assert "bw_navigate_with_valid_path_bt_node" in config["bt_navigator"]["ros__parameters"]["plugin_lib_names"]
+    allow_unknown = config["planner_server"]["ros__parameters"]["GridBased"]["allow_unknown"]
+    assert navigate.attrib["allow_unknown"] == str(allow_unknown).lower()
 
 
 def test_rviz_visualizes_transient_local_waypoints():

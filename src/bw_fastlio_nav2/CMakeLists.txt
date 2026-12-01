@@ -22,6 +22,18 @@ find_package(PCL REQUIRED COMPONENTS common io filters search kdtree)
 find_package(Eigen3 REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs photo)
 find_package(Threads REQUIRED)
+find_package(behaviortree_cpp_v3 REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav2_msgs REQUIRED)
+find_package(nav2_util REQUIRED)
+find_package(tf2_ros REQUIRED)
+
+add_library(bw_navigate_with_valid_path_bt_node SHARED src/navigate_with_valid_path.cpp)
+target_compile_definitions(bw_navigate_with_valid_path_bt_node PRIVATE BT_PLUGIN_EXPORT)
+ament_target_dependencies(bw_navigate_with_valid_path_bt_node
+  behaviortree_cpp_v3 geometry_msgs nav2_costmap_2d nav2_msgs nav2_util nav_msgs rclcpp tf2_ros)
+target_compile_options(bw_navigate_with_valid_path_bt_node PRIVATE -Wall -Wextra -Wpedantic)
+install(TARGETS bw_navigate_with_valid_path_bt_node LIBRARY DESTINATION lib)
 
 add_library(bw_planning_zone_layer SHARED src/planning_zone_layer.cpp)
 ament_target_dependencies(bw_planning_zone_layer rclcpp nav_msgs nav2_costmap_2d pluginlib)
@@ -169,6 +181,14 @@ if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_pytest_test(test_nav_motion test/test_nav_motion.py)
+  ament_add_gtest(test_on_demand_replanning test/test_on_demand_replanning.cpp)
+  ament_target_dependencies(test_on_demand_replanning
+    behaviortree_cpp_v3 geometry_msgs nav2_costmap_2d nav2_msgs nav_msgs rclcpp tf2_ros)
+  target_compile_definitions(test_on_demand_replanning PRIVATE
+    TEST_BT_PLUGIN="$<TARGET_FILE:bw_navigate_with_valid_path_bt_node>")
+  add_dependencies(test_on_demand_replanning bw_navigate_with_valid_path_bt_node)
+  set_tests_properties(test_on_demand_replanning PROPERTIES
+    ENVIRONMENT "ROS_DOMAIN_ID=184;ROS_LOCALHOST_ONLY=1")
   ament_add_gtest(test_planning_zone_layer test/test_planning_zone_layer.cpp)
   ament_target_dependencies(test_planning_zone_layer rclcpp nav_msgs nav2_costmap_2d pluginlib)
   add_dependencies(test_planning_zone_layer bw_planning_zone_layer)

@@ -182,6 +182,16 @@ not itself proof of better NDT pose accuracy.
 
 ## Localization and Nav2
 
+The default single-goal and multi-goal behavior trees reuse the current global
+path. They check the untraversed centerline against `global_costmap/costmap_raw`
+at 4 Hz (the default full costmap is published at 2 Hz). A lethal cell (254),
+an inscribed obstacle (253), an unknown cell (255, when `allow_unknown` is
+false), or a route that leaves the map invalidates the path. Soft inflation
+costs (0–252) do not. A new goal or a controller failure that enters navigation
+recovery also requires a fresh plan. Waypoint pruning alone does not trigger a
+new plan. For custom Nav2 YAML, include `bw_navigate_with_valid_path_bt_node`
+in `bt_navigator.plugin_lib_names` and keep global costmap publishing enabled.
+
 Stop `mid360_pgo_mapping.launch.py` before starting localization. Mapping and
 navigation each start CPU-intensive point-cloud components and must not run at
 the same time on the robot IPC.

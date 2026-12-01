@@ -1,40 +1,27 @@
-<!-- Replan at 1 Hz. Recovery order after a failure: clear costmaps, back off 0.60 m,
-     small 0.35 rad turn, then a 1.57 rad spin, then wait. -->
+<!-- Replan only when the current route cannot be reused. Recovery order after
+     a failure: clear costmaps, back off, try a small turn then a larger spin, wait. -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="20" name="NavigateRecovery">
-      <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="1.0">
-          <Sequence name="ComputeAndSmooth">
-            <RecoveryNode number_of_retries="1" name="ComputePathToPose">
-              <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-              <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
-            </RecoveryNode>
-            <!-- SmacPlanner2D is 8-connected: it emits 45/90 degree kinks with
-                 an effective turn radius of 0.16-0.18 m, i.e. 4-5x tighter than
-                 vx_max/wz_max can drive (0.3/0.4 = 0.75 m). MPPI cannot follow
-                 a kink, so it cuts the chord through it, and the cheapest chord
-                 goes through the inside of the corner. Round the kinks before
-                 they reach the controller. -->
-            <!-- Smoothing is a refinement, not a prerequisite. SimpleSmoother
-                 returns false on a timeout, on the iteration limit, or when the
-                 refined path would collide; a false here fails the whole
-                 PipelineSequence and aborts the navigation, and the failure
-                 carries no information the controller needs. Fall through to
-                 the raw planner path instead: worst case it drives an unsmoothed
-                 kink, which is where we started. -->
-            <Fallback name="SmoothPathOrRaw">
-              <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother"
-                          max_smoothing_duration="3.0" check_for_collisions="true"/>
-              <Wait name="SkipSmoothing" wait_duration="0.01"/>
-            </Fallback>
-          </Sequence>
-        </RateController>
+      <NavigateWithValidPath goal="{goal}" path="{path}" global_frame="map" robot_base_frame="base_footprint"
+                             allow_unknown="false">
+        <Sequence name="ComputeAndSmooth">
+          <RecoveryNode number_of_retries="1" name="ComputePathToPose">
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
+          </RecoveryNode>
+          <!-- Round the SmacPlanner2D corners, but keep the raw path if smoothing fails. -->
+          <Fallback name="SmoothPathOrRaw">
+            <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother"
+                        max_smoothing_duration="3.0" check_for_collisions="true"/>
+            <Wait name="SkipSmoothing" wait_duration="0.01"/>
+          </Fallback>
+        </Sequence>
         <RecoveryNode number_of_retries="1" name="FollowPath">
           <FollowPath path="{path}" controller_id="FollowPath"/>
           <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
         </RecoveryNode>
-      </PipelineSequence>
+      </NavigateWithValidPath>
       <ReactiveFallback name="RecoveryFallback">
         <GoalUpdated/>
         <RoundRobin name="ForwardVisibleRecoveryActions">

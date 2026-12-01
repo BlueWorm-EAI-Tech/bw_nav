@@ -18,7 +18,11 @@
   <depend>libopencv-dev</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
-  <exec_depend>geometry_msgs</exec_depend>
+  <depend>geometry_msgs</depend>
+  <depend>behaviortree_cpp_v3</depend>
+  <depend>nav2_msgs</depend>
+  <depend>nav2_util</depend>
+  <depend>tf2_ros</depend>
   <exec_depend>diagnostic_msgs</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>bw_serial</exec_depend>
@@ -37,13 +41,11 @@
   <exec_depend>nav2_common</exec_depend>
   <exec_depend>spatio_temporal_voxel_layer</exec_depend>
   <exec_depend>lidar_localization_ros2</exec_depend>
-  <exec_depend>tf2_ros</exec_depend>
   <exec_depend>rviz2</exec_depend>
 
   <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>lifecycle_msgs</test_depend>
-  <test_depend>nav2_msgs</test_depend>
   <test_depend>nav2_planner</test_depend>
   <test_depend>python3-yaml</test_depend>
 

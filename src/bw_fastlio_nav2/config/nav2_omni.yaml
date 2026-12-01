@@ -352,8 +352,9 @@ bt_navigator:
     # the running package. The value below is only used when nav2_bringup is
     # started directly with this file, so edit it if the workspace moves.
     default_nav_to_pose_bt_xml: /home/lanchong/nav/src/bw_fastlio_nav2/behavior_trees/navigate_to_pose_forward_only.xml
-    default_nav_through_poses_bt_xml: /opt/ros/humble/share/nav2_bt_navigator/behavior_trees/navigate_through_poses_w_replanning_and_recovery.xml
+    default_nav_through_poses_bt_xml: /home/lanchong/nav/src/bw_fastlio_nav2/behavior_trees/navigate_through_poses_forward_only.xml
     plugin_lib_names:
+      - bw_navigate_with_valid_path_bt_node
       - nav2_compute_path_to_pose_action_bt_node
       - nav2_compute_path_through_poses_action_bt_node
       - nav2_smooth_path_action_bt_node
@@ -420,7 +421,7 @@ global_costmap:
       # 烘进 footprint 字符串，RewrittenYaml 会同时注入两套 costmap，local 的
       # 碰撞判定也会跟着变大（之前 padding 0.03 导致 MPPI/BackUp 全报
       # Collision Ahead 就是这个原因）。
-      # 副作用：窄于 0.662 m 的通道不可规划；1 Hz 重规划时 Smac 的起点检查
+      # 副作用：窄于 0.662 m 的通道不可规划；重规划时 Smac 的起点检查
       # 要求当前格 cost < 253（离墙 > 0.331 m）；SmoothPath 的全局 footprint
       # 碰撞检查更严（BT 里是 Fallback，失败会退回原始路径，不会 abort）。
       footprint_padding: 0.15
