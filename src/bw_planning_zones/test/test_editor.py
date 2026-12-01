@@ -4,14 +4,15 @@ import tkinter as tk
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageColor
 
 pytestmark = pytest.mark.skipif(not os.getenv('DISPLAY'), reason='Tk needs an X11 display')
 rclpy = pytest.importorskip('rclpy')
 pytest.importorskip('bw_interface.srv._replace_planning_zones')
 
-from bw_planning_zones.editor import Editor
+from bw_planning_zones.editor import Editor, MapExportDialog, PointCoordinatesDialog
 from bw_planning_zones.geometry import Zone
+from bw_planning_zones.map_export import ORIGIN_COLOR, POINT_COLOR, ZONE_COLOR, map_pixel
 from bw_planning_zones.server import zone_msg
 from bw_planning_zones.store import Store
 from bw_interface.msg import PlanningZoneState
@@ -71,6 +72,62 @@ def test_editor_draws_moves_and_saves(gui):
     gui.save_offline()
     assert not gui.dirty
     assert Store(gui.store.spec).snapshot.zones == tuple(gui.zones)
+
+
+def test_export_from_toolbar_includes_draft_and_both_point_sources(gui, tmp_path, monkeypatch):
+    path = tmp_path / 'export.png'
+    gui.edit([ZONE])
+    gui.scale, gui.u, gui.v = 2.5, -50, 70
+    monkeypatch.setattr('tkinter.filedialog.asksaveasfilename', lambda **_: str(path))
+    monkeypatch.setattr('tkinter.messagebox.showerror', lambda *args, **_: pytest.fail(str(args)))
+
+    def enter_coordinates():
+        dialog = next(w for w in gui.root.winfo_children() if isinstance(w, PointCoordinatesDialog))
+        dialog.coordinates.insert('1.0', '3, 2')
+        dialog.newline(None)
+        dialog.coordinates.insert('insert', '3, 1')
+        dialog.ok()
+
+    gui.new()
+    assert gui.export_button.instate(['disabled'])
+    assert gui.place_button.instate(['disabled'])
+    gui.cancel()
+    assert gui.export_button.instate(['!disabled'])
+
+    gui.place_button.invoke()
+    gui.canvas.event_generate('<Button-1>', x=0, y=30)  # Outside the image.
+    assert not gui.markers
+    selected = gui.selected
+    click = event(gui, (1.5, 0.75))  # Inside the zone, but does not select or edit it.
+    gui.canvas.event_generate('<Button-1>', x=click.x, y=click.y)
+    assert len(gui.markers) == 1 and gui.selected == selected and not gui.drag
+    clicked_point = gui.markers[0]
+    gui.cancel()  # Esc exits point mode without dropping any markers.
+    assert not gui.placing_markers.get()
+
+    gui.root.after(0, enter_coordinates)
+    gui.coordinates_button.invoke()
+    assert gui.markers == [clicked_point, (3, 2), (3, 1)]
+    assert len(gui.canvas.find_withtag('export-marker')) == 3
+    gui.remove_marker_button.invoke()
+    assert gui.markers == [clicked_point, (3, 2)]
+
+    def confirm_export():
+        next(w for w in gui.root.winfo_children() if isinstance(w, MapExportDialog)).ok()
+
+    gui.fit()  # A viewport change must not move the exported markers.
+    gui.root.after(0, confirm_export)
+    gui.export_button.invoke()
+    with Image.open(path) as image:
+        spec = gui.store.spec
+        assert image.format == 'PNG' and image.size == (80, 60)
+        for point, color in [((0, 0), ORIGIN_COLOR), ((1.85, 1.5), ZONE_COLOR),
+                             (clicked_point, POINT_COLOR), ((3, 2), POINT_COLOR), ((3, 1), '#fefefe')]:
+            assert image.getpixel(map_pixel(spec, point)) == ImageColor.getrgb(color)
+    assert path.with_suffix('.yaml').exists()
+    assert gui.dirty and not gui.store.path.exists()
+    gui.clear_markers_button.invoke()
+    assert not gui.markers and not gui.canvas.find_withtag('export-marker')
 
 
 @pytest.mark.parametrize('interaction', ['drag', 'rename'])
