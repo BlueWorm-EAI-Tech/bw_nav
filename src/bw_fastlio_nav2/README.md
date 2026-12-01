@@ -123,14 +123,26 @@ terrain to keep floor residue out of the permanent map. Objects below that
 height are still handled online by Patchwork++, whose dynamic threshold remains
 `0.10 m`.
 
-### FreeDOM cleanup for both NDT and PGM on `pgm_freedom_test`
+### FreeDOM cleanup for both NDT and PGM
 
-On this test branch, `rebuild_pgo_consistent_map` always runs FreeDOM at the
-existing 5 cm output resolution. The rebuild command needs no extra flag or
-extrinsic file. Use a frozen snapshot: scan `000000.pcd` corresponds to the
-first optimized pose row, and every subsequent numeric scan must match its
-pose row. This branch assumes stock MID360 scans in the FAST-LIO IMU/body
-frame and uses the fixed LiDAR-to-IMU calibration from
+`rebuild_pgo_consistent_map` always runs FreeDOM at the existing 5 cm output
+resolution, with no extra flag or extrinsic file. New batch pose exports put
+`keyframe_id` before each row-major 3×4 transform in `optimized_poses_batch.txt`.
+For example, ID `125` corresponds to `Scans/000125.pcd`. The rebuild uses all
+readable matching pairs in increasing ID order, even after gaps. It reports
+unpaired scans and poses without changing the archive. Export a new batch
+snapshot after capture stops if you need later scans with no batch pose yet.
+
+Legacy 12-column pose files still use implicit, consecutive IDs starting at
+zero. They can ignore trailing unposed scans, but missing paired scan files or
+blank pose rows are rejected. Such files cannot identify a silently deleted
+middle pose row. Use the indexed export for sparse captures. Duplicate IDs and
+malformed pose rows are rejected in either input mode as applicable. The PGM
+projector and map tuner read both formats; they use the available pose rows as
+trajectory seeds.
+
+The rebuild assumes stock MID360 scans in the FAST-LIO IMU/body frame and uses
+the fixed LiDAR-to-IMU calibration from
 `FAST_LIO/config/mid360.yaml` (identity rotation, translation
 `[-0.011, -0.02329, 0.04412]` m). Do not use captures with a different
 body-to-LiDAR calibration for this test. Replay happens in pose order from
