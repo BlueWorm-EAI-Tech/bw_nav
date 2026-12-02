@@ -28,6 +28,7 @@
   <exec_depend>bw_serial</exec_depend>
   <exec_depend>bw_utils</exec_depend>
   <exec_depend>bw_planning_zones</exec_depend>
+  <exec_depend>bw_minco_navigation</exec_depend>
 
   <exec_depend>fast_lio</exec_depend>
   <exec_depend>fastlio_lc_pgo</exec_depend>

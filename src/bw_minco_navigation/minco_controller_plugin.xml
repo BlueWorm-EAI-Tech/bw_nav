@@ -1,0 +1,7 @@
+<library path="bw_minco_controller">
+  <class name="bw_minco_navigation/MincoController"
+         type="bw_minco_navigation::MincoController"
+         base_class_type="nav2_core::Controller">
+    <description>Token-gated MINCO worker bridge with local costmap collision checks.</description>
+  </class>
+</library>

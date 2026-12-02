@@ -149,6 +149,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | 参数 | 说明 |
 | --- | --- |
 | `enable_motion` | 是否允许底盘运动 |
+| `controller_mode` | `rpp`（默认，原行为）或 `minco`（MINCO + MPC；重启导航后切换） |
 | `protocol_version` | 底盘协议版本，当前为 `v3` |
 | `robot_version` | 机器人版本，当前为 `2.0` |
 | `mantis_protocol_version` | 单底盘为 `v3_chassis`，整机为 `v3` |
@@ -157,6 +158,14 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `serial_frequency` | 串口通信频率 `1000` |
 | `start_serial` | 是否启动 `mantis_comm_node`，默认 `true`；串口节点已由其它 launch 启动，或只跑定位/Nav2 时设为 `false` |
 | `rviz` | 是否启动 RViz |
+
+### V6 实车：RPP / MINCO 切换
+
+沿用当前能运行的实车 launch 命令，地图、机器人序列号、串口等参数不变，只把 `controller_mode:=rpp` 换成 `controller_mode:=minco`。省略该参数仍走原 RPP。切换前取消目标并停稳，退出旧 launch 后再启动，不在任务执行中切换。
+
+- `minco` 复用已有 Nav2 规划器、路径平滑器、定位与行为树，使用其路径生成有时间的 MINCO 曲线，由差速 MPC 跟踪。MINCO 跟踪器上限为 `0.20 m/s`、`0.55 rad/s`，只输出前进与转向；速度仍由 Nav2 经原 velocity smoother 和底盘 relay 下发。MINCO 模式不启动独立 `escape_node`；既有 Nav2 恢复动作仍会运行，跟踪器的速度上限不约束这些独立动作。
+- 首次启动先保留默认 `enable_motion:=false`，确认定位就绪、`/controller_server` 已激活，且 `ros2 param get /controller_server FollowPath.plugin` 显示 `bw_minco_navigation/MincoController`。确认后只在空旷场地沿用原来的运动使能参数启动，发同起点、同终点、带一个缓弯的短目标；用平常的 RViz 或 `./points`，不需要另起仿真或测试节点。
+- 实车首轮保留现有到点容差与底盘标定，不套用仿真的 5 cm / 5°。记录 Nav2 结果、是否有停车或恢复，以及 `/nav2_odom` 的实际速度；若规划拒绝、轨迹偏差过大或恢复反复触发，取消目标、停稳并用 `controller_mode:=rpp` 重启。首轮保持急停可用；本次接入未做实车验收。
 
 ### 6. 点位记录与导航
 

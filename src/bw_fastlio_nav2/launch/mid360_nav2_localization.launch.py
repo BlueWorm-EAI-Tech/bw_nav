@@ -249,6 +249,12 @@ def _launch_setup(context):
             "navigate_through_poses_forward_only.xml",
         ),
     }
+    use_minco = LaunchConfiguration("controller_mode").perform(context) == "minco"
+    if use_minco:
+        # Humble's full dotted key targets this plugin, not other plugin leaves.
+        rewrites["controller_server.ros__parameters.FollowPath.plugin"] = (
+            "bw_minco_navigation/MincoController"
+        )
     # One string feeds both costmaps: RewrittenYaml walks every leaf key, so
     # global_costmap and local_costmap pick up the same outline.
     footprint = _costmap_footprint(context)
@@ -787,6 +793,26 @@ def _launch_setup(context):
         }],
     )
 
+    navigation_actions = [navigation, collision_monitor, collision_lifecycle]
+    if use_minco:
+        navigation_actions.insert(0, Node(
+            package="bw_minco_navigation",
+            executable="minco_nav2_worker",
+            name="minco_nav2_worker",
+            output="screen",
+            parameters=[{
+                "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                "frame_id": "camera_init",
+                "base_frame_id": "base_footprint",
+                "odom_topic": "/nav2_odom",
+                "dt": 0.10,
+                "max_speed": 0.20,
+                "max_yaw_rate": 0.55,
+                "max_accel": 0.45,
+                "max_yaw_accel": 1.0,
+            }],
+        ))
+
     def start_navigation_after_localization(event, launch_context):
         if launch_context.is_shutdown:
             return []
@@ -796,7 +822,7 @@ def _launch_setup(context):
                 f"(exit code {event.returncode})"
             )
             return []
-        return [navigation, collision_monitor, collision_lifecycle]
+        return navigation_actions
 
     navigation_startup_handler = RegisterEventHandler(
         OnProcessExit(
@@ -1019,7 +1045,8 @@ def _launch_setup(context):
         planar_odom,
         serial,
         cmd_relay,
-        escape_node,
+        # Do not let independent escape commands bypass MINCO's limits/checks.
+        *([] if use_minco else [escape_node]),
         navigation_startup_handler,
         *startup_actions,
     ]
@@ -1063,6 +1090,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "nav2_params",
             default_value=os.path.join(package_share, "config", "nav2_omni.yaml"),
+        ),
+        DeclareLaunchArgument(
+            "controller_mode",
+            default_value="rpp",
+            choices=["rpp", "minco"],
+            description="Keep the configured RPP controller or select experimental MINCO.",
         ),
         DeclareLaunchArgument(
             "pose_state_path",

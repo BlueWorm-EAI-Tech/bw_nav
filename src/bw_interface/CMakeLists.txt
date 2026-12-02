@@ -31,6 +31,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RobotCommand.msg"
   "msg/PlanningZone.msg"
   "msg/PlanningZoneState.msg"
+  "msg/TimedTrajectoryPoint.msg"
+  "msg/TimedTrajectory.msg"
 
   "srv/StartRecord.srv"
   "srv/PauseRecord.srv"
