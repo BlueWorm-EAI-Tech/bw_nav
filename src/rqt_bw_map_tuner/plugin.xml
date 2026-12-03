@@ -1,0 +1,17 @@
+<library path="src">
+  <class name="MapTuner" type="rqt_bw_map_tuner.map_tuner_plugin.MapTuner" base_class_type="rqt_gui_py::Plugin">
+    <description>
+      动态调整三维一致性点云转 PGM 的参数并实时预览栅格结果。
+    </description>
+    <qtgui>
+      <group>
+        <label>BW Tools</label>
+        <icon type="theme">applications-system</icon>
+        <statustip>BW 导航工具</statustip>
+      </group>
+      <label>Map Tuner</label>
+      <icon type="theme">applications-graphics</icon>
+      <statustip>PCD 一致性地图 → PGM 的动态参数面板</statustip>
+    </qtgui>
+  </class>
+</library>

@@ -166,6 +166,9 @@ if(BUILD_TESTING)
   ament_add_pytest_test(v3_control_flag
     test/test_v3_control_flag.py
   )
+  ament_add_pytest_test(v3_latched_arm_command
+    test/test_v3_latched_arm_command.py
+  )
   ament_add_pytest_test(v3_chassis_accel
     test/test_v3_chassis_accel.py
   )

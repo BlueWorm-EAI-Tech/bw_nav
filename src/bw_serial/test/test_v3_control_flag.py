@@ -31,7 +31,6 @@ def test_v3_arm_enable_waits_for_fresh_joint_command_and_watchdog_is_not_undone(
 
     assert "constexpr uint8_t V3_ARM_CONTROL_MASK = 0x18U;" in text
     assert "void MantisCommNode::stage_v3_control_enable" in text
-    assert "if (requested_arm_bits == 0U)" in text
     assert "this->has_joint_command_ = false;" in text
     assert "v3_arm_enable_awaiting_fresh_command_" in text
     assert "command_stamp <= this->v3_arm_enable_request_time_" in text

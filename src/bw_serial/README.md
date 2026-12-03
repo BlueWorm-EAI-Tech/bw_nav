@@ -187,6 +187,13 @@ bw_serial/
 
 > 自动切换到底盘形态后，`joint_states_fdb_V3` 只包含 `pelvis_joint`、`odom_x_joint`、`odom_y_joint`、`chassis_omega_joint` 和 `robot_heading_joint` 五个字段；滑台目标范围为 `900~1500 mm`，默认目标为 `1200 mm`。
 
+`latch_arm_command` 默认 `false`，V3 关节流超过 `joint_command_timeout_sec` 后关闭双臂使能。
+固定姿态导航可设为 `true`：收到 `set_ctrl_src=1` 后先等待一次完整、新鲜的 14 关节目标，
+再用串口实时反馈的关节角预填 100 ms，首个使能帧使用当前实测角度；
+保持 250 ms 后，以每关节最高 0.15 rad/s 的目标变化速度过渡到配置姿态。
+没有新鲜关节反馈时保持未使能。到达目标后继续保持，无需上游反复发布；
+显式关闭使能和紧急状态仍生效，重新使能仍需新目标。该参数不改变底盘速度超时保护。
+
 ### 7.2 异步接收逻辑
 节点使用 `async_receive_message` 在独立线程中处理串口输入，通过查找帧头尾并校验 CRC 的方式确保解析出的 `MantisFeedback_t` 数据包准确无误。
 

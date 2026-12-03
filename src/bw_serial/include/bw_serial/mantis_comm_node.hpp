@@ -30,6 +30,7 @@
 #include <mutex>
 #include <chrono>
 #include <atomic>
+#include <array>
 
 namespace bw_serial
 {
@@ -93,6 +94,7 @@ private:
     void log_rx_v3_frame(const MantisFeedbackV3_t & feedback);
     void log_rx_v3_chassis_frame(const MantisFeedbackV3Chassis_t & feedback);
     void stage_v3_control_enable(uint8_t requested_flag);
+    MantisCommandV3_t v3_command_for_transmit(double dt_sec);
     void start_pelvis_startup_initialization();
     PelvisJogOutput update_pelvis_command_output(double dt_sec);
     void update_latest_pelvis_feedback();
@@ -173,11 +175,18 @@ private:
     std::chrono::steady_clock::time_point last_joint_receive_time_{};
     bool has_joint_command_{false};
     double joint_command_timeout_sec_{0.2};
+    bool latch_arm_command_{false};
     uint8_t requested_v3_control_flag_{0};
     bool v3_arm_enable_awaiting_fresh_command_{false};
     rclcpp::Time v3_arm_enable_request_time_{0, 0, RCL_ROS_TIME};
     bool v3_arm_enable_precharge_active_{false};
     std::chrono::steady_clock::time_point v3_arm_enable_precharge_deadline_{};
+    enum class V3HoldStartup { Inactive, Preload, Settle, Approach };
+    V3HoldStartup v3_hold_startup_{V3HoldStartup::Inactive};
+    std::chrono::steady_clock::time_point v3_hold_phase_deadline_{};
+    std::chrono::steady_clock::time_point v3_arm_feedback_time_{};
+    std::array<float, 14> v3_arm_feedback_positions_{};
+    std::array<float, 14> v3_hold_output_positions_{};
     bool arm_watchdog_tripped_{false};
     // 底盘速度指令看门狗：nav2 停止发布 cmd_vel 后必须主动清零，否则底盘会保持最后速度
     ChassisCommandWatchdog chassis_cmd_vel_watchdog_{0.25};

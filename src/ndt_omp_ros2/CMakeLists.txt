@@ -15,7 +15,10 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(PCL 1.12 REQUIRED)
+# Only the alignment library and PCD viewer are used. QUIET omits PCL's
+# optional capture-backend notices (e.g. pcap); REQUIRED still rejects missing
+# components needed by these targets.
+find_package(PCL 1.12 QUIET REQUIRED COMPONENTS common filters registration io visualization)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 ###########

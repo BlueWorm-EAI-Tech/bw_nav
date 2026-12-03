@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.8)
 project(fastlio_lc_pgo)
 
+if(POLICY CMP0074)
+  cmake_policy(SET CMP0074 NEW)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -72,5 +76,15 @@ install(
   DIRECTORY launch rviz
   DESTINATION share/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_pgo_pipeline test/test_pgo_pipeline.py
+    TIMEOUT 90
+    ENV "PGO_EXECUTABLE=$<TARGET_FILE:pgo_node>"
+        "ROS_DOMAIN_ID=87" "ROS_LOCALHOST_ONLY=1"
+        "RMW_IMPLEMENTATION=rmw_fastrtps_cpp"
+  )
+endif()
 
 ament_package()

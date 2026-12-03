@@ -2,30 +2,23 @@
 
 Two maps, on purpose:
 
-  mid360_pgo_csf -- the navigation map.  Obstacle cells under the robot's
-      swept footprint are cleared first (the trajectory proves the chassis was
-      there, so returns there are CSF residue, dynamic objects or self
-      returns), then free space is ray-cast from the trajectory, obstacle
-      returns are grouped into solid clusters (a 0.10 m disk closing),
-      isolated blobs below 20 cells are removed, a 4 m geodesic cap around the
-      path is applied, wall-enclosed rooms are kept as unreachable free
-      islands, and every remaining free/unknown boundary is sealed with a
-      wall.  The planner sees a closed world it cannot cut corners in.
+  mid360_pgo_csf -- the navigation map. Free space is ray-cast from the
+      trajectory, isolated obstacle blobs below 20 cells are removed, and a
+      4 m geodesic cap around the path is applied. Obstacle clustering,
+      trajectory obstacle clearing, free-island preservation with doorway
+      sealing, and free/unknown boundary sealing are disabled by default.
 
   mid360_pgo_bbs -- the map the global (BBS) relocaliser scores scans against.
       The raw, thin obstacle layer and no sealing: sealed cells are invented
       walls up to several metres away from any real return, and BBS only reads
       the occupied layer, so they would pull scan endpoints towards places that
-      do not exist.  Clustering is nav-only for the same reason: the BBS
-      distance field wants the exact returns, not merged blobs.
+      do not exist. The BBS distance field uses the measured returns.
 
 Wall bridging is off on purpose.  The 1D closing connects any two obstacle
 cells within 2*length along four fixed directions; on dense recordings the
 walls are already continuous, so it mostly chains unrelated clutter dots into
 long thin synthetic walls (and smears obstacle blobs) instead of repairing real
-gaps.  Neither map uses it; the nav map instead groups each object cluster with
-a disk closing, which by construction only fills gaps narrower than 2*radius and
-cannot draw long lines between separate objects.
+gaps. Neither map uses wall bridging or obstacle clustering.
 
 Both runs share the CSF / projection parameters that were tuned on
 maps/pgo_session/map_consistent.pcd.
@@ -47,6 +40,11 @@ from launch.conditions import IfCondition
 from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration
 from launch.actions import ExecuteProcess
+
+_SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+from map_pipeline_guard import require_reconstruction_current
 
 # Ground segmentation / projection parameters, tuned on map_consistent.pcd.
 COMMON = [
@@ -75,25 +73,18 @@ COMMON = [
 ]
 
 NAV_ONLY = [
-    # Join the returns of one object (chair legs, desk clutter) into a solid
-    # blob, then drop the leftover specks that are only a few cells across.
-    # 20 cells sits in the size gap of this recording: after clustering the
-    # leftovers top out at 19 cells, and a floor of 10 still kept a handful of
-    # 10-16 cell specks (several inside free space or across a doorway).  The
-    # next component is 23 cells with 42 returns 0.18-0.60 m high.  Small
-    # blobs in unknown space cannot affect planning either -- unknown is
-    # impassable in nav2_omni.yaml.
-    "--obstacle-cluster-radius", "0.10",
+    # Keep measured obstacle shapes; retain the existing component filter.
+    "--obstacle-cluster-radius", "0.0",
     "--min-obstacle-component-cells", "20",
     "--free-radius", "0.4",
     "--free-mode", "raycast",
     "--free-max-range", "40",
     "--free-max-offset", "4",
-    "--free-islands", "enclosed",
-    "--free-island-wall-ratio", "0.4",
-    "--free-island-max-area", "25",
+    # Enclosed islands add occupied doorway cells independently of seal-mode.
+    # Leave space beyond the geodesic cap unknown instead of inventing walls.
+    "--free-islands", "off",
     "--min-free-component-cells", "100",
-    "--seal-mode", "free",
+    "--seal-mode", "off",
 ]
 
 # Only walls matter for BBS; the free layer is irrelevant there, so keep it
@@ -150,8 +141,8 @@ def _carve_radius(context):
     calls the robot radius, so deriving it from the same model keeps the map
     and the costmap from disagreeing about how wide the robot is.
 
-    carve_trajectory_radius: negative (default) derives it from the URDF,
-    0 disables the step, a positive value overrides the model in metres.
+    carve_trajectory_radius: 0 (default) disables the step, negative derives
+    it from the URDF, a positive value overrides the model in metres.
     """
     override = float(
         LaunchConfiguration("carve_trajectory_radius").perform(context))
@@ -185,6 +176,7 @@ def _launch(context):
     for label, path in (("pcd_map", pcd_map), ("poses", poses)):
         if not path.is_file():
             raise RuntimeError(f"{label} does not exist: {path}")
+    require_reconstruction_current(pcd_map, poses)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     nav_prefix = str(output_dir / "mid360_pgo_csf")
@@ -239,7 +231,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "carve_trajectory_radius",
-            default_value="-1.0",
+            default_value="0.0",
             description=(
                 "Metres cleared around the trajectory. Negative derives the "
                 "footprint's inscribed radius from robot_urdf (the same "

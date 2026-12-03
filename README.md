@@ -9,7 +9,6 @@
 - 三维点云到 Nav2 二维栅格（PGM）生成
 - 基于 Nav2 的定位、路径规划与自主导航
 - 命名点位记录与一键导航
-- [多边形禁行区](src/bw_planning_zones/README.md)：独立 GUI 和 ROS 服务编辑，全局规划硬障碍，RViz 红色填充
 
 ## 环境要求
 
@@ -29,21 +28,30 @@ cd ~/nav
 `install.sh` 会依次完成：
 
 1. 检查并安装 apt / Python / 第三方依赖
-2. 发现雷达与主机 IP（可选择经 SDK 修改雷达 IP），写入 Livox 配置
+2. 发现雷达与主机 IP，写入 Livox 配置
 3. 发现底盘串口并写入 udev 规则
 4. 执行 `colcon build` 编译工作空间
 5. 可选配置 DDS（fastdds / cyclonedds）
 
-`install.sh` 会显式使用 `Release` 和 `-DBUILD_TESTING=OFF`，跳过测试目标。
-手动运行 `colcon build` 时，如需与安装脚本保持一致，请显式传入这两个参数。
-需要构建测试时，显式开启：
+> 使用 bash 时，下文所有 `source install/setup.zsh` 请替换为 `source install/setup.bash`。
+
+### 迁移到另一台电脑
+
+目标电脑同样使用 Ubuntu 22.04，并先安装 ROS 2 Humble。复制整个目录后，
+在新目录执行 `./install.sh`，由脚本重新检查依赖、配置本机雷达和串口并编译。
+需要先单独验证编译时，执行：
 
 ```bash
-MAKEFLAGS=-j3 colcon build --parallel-workers 1 \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+./install.sh --build-only
 ```
 
-> 使用 bash 时，下文所有 `source install/setup.zsh` 请替换为 `source install/setup.bash`。
+脚本检测工作空间路径、机器、架构和编译工具链。发现变化或旧缓存没有环境记录时，
+会把 `build/`、`install/`、旧 `log/` 和 `.pytest_cache/` 移至 `.build-backups/`
+后重新生成，保留本次安装日志；源码、地图和点位保留。同机需要强制清理时，
+可执行 `./install.sh --build-only --clean`。
+编译过程独立加载系统 Humble 环境，不继承终端中旧工作空间的 ROS 路径。
+迁移后先完成安装编译，再执行 `source install/setup.bash` 或 `source install/setup.zsh`。
+网络地址、USB 串口规则以及系统依赖需要在每台电脑上重新配置，不能仅靠复制目录生效。
 
 ## 操作流程
 
@@ -66,6 +74,10 @@ ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
 - 闭环处缓慢通过，避免急转
 - 结束时让机器人静止
 
+PGO 现在按 FAST-LIO 的相同时间戳严格配对点云和里程计，丢帧时丢弃两侧无法匹配的消息，
+避免错配。回环 ICP 的最大对应距离默认从 150 m 收紧为 3 m，可通过建图启动参数
+`icp_max_correspondence_distance:=3.0` 调整；实际回环能否通过仍需在新采集时确认。
+
 ### 2. 执行全局 PGO
 
 保持终端 1 继续运行，另开终端 2：
@@ -78,6 +90,10 @@ ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
 ```
 
 确认返回 `success: true` 后，回到终端 1 按 `Ctrl+C` 停止建图。
+
+服务会先处理已收到的匹配点云和待处理回环，将新增约束纳入图，再固定快照执行全局优化。
+返回信息包含关键帧数量及时间戳无法匹配的消息丢弃数量；位姿和地图任一保存失败都会返回
+`success: false`。等待返回期间保持机器人静止。
 
 ### 3. 重建一致性三维地图
 
@@ -93,6 +109,18 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
   --min-observations 2 \
   --max-range 60
 ```
+
+第三步默认在每帧自己的 body 坐标中剔除车体回波：X `[-0.50, 0.17]`、
+Y `[-0.35, 0.35]`、Z `[-0.25, 0.25]` m，再变换到地图坐标融合。
+旧关键帧也可通过重新执行第三、四步清理；原始 `Scans/` 不变。
+新采集的点云同时使用 `src/FAST_LIO/config/mid360.yaml` 中
+`publish.self_filter_en` 和 `publish.self_min_*` / `self_max_*` 过滤车体，
+该过滤也会在 FAST-LIO 内部降采样、配准和地图更新前执行；
+修改这些配置后需要重启 FAST-LIO。更换车体或雷达安装位置时应同步调整两处范围。
+缺少任意位姿对应的关键帧时，重建会直接报错并保留原地图。
+确认第三步输出 `Wrote: ...map_consistent.pcd` 后再执行第四步。
+新生成全局 PGO 后，第三、四步必须重新执行，使定位的三维地图与显示、全局搜索使用的
+二维地图来自同一批数据。默认流程会检查输出文件是否过期，发现旧地图时直接报错。
 
 ### 4. 生成 Nav2 二维栅格
 
@@ -149,6 +177,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | 参数 | 说明 |
 | --- | --- |
 | `enable_motion` | 是否允许底盘运动 |
+| `arm_hold_enabled` | 整机 V3 导航默认 `true`；配合 `enable_motion:=true` 持续保持双臂姿态，单底盘模式不生效 |
 | `protocol_version` | 底盘协议版本，当前为 `v3` |
 | `robot_version` | 机器人版本，当前为 `2.0` |
 | `mantis_protocol_version` | 单底盘为 `v3_chassis`，整机为 `v3` |
@@ -157,6 +186,20 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `serial_frequency` | 串口通信频率 `1000` |
 | `start_serial` | 是否启动 `mantis_comm_node`，默认 `true`；串口节点已由其它 launch 启动，或只跑定位/Nav2 时设为 `false` |
 | `rviz` | 是否启动 RViz |
+| `fastdds_builtin_transports` | 点云链路默认 `DEFAULT`，启用共享内存及 UDP；可沿用环境变量 `FASTDDS_BUILTIN_TRANSPORTS`，或显式设为 `UDPv4` 排查问题。Nav2 进程保持 UDP，避免生命周期服务偶发卡住 |
+
+RViz 的 RobotModel 使用 `/nav_robot/robot_description`，导航模型的关节状态使用
+`/nav_robot/joint_states`，避免与另外启动的整机模型混用；TF 仍使用 `/tf`、`/tf_static`。
+
+整机导航提交使能请求后，只发送一次固定的 14 关节目标。串口节点收到目标才上电，
+使能的第一帧就带上目标角度和速度限制，随后锁存并持续下发，
+等待目标、移动和到达后均保持这组下垂姿态。导航的串口节点会设置 `latch_arm_command=true`；
+若使用 `start_serial:=false`，外部串口节点也需设置该参数。普通控制模式仍保留关节指令超时保护。
+导航使能沿用已在本机验证的 `set_ctrl_src=1`，保持姿态不会额外添加控制位；
+本机添加双臂控制位后出现过左臂失去支撑力，恢复 `1` 后恢复正常。
+目标角度在 `src/bw_fastlio_nav2/config/navigation_arm_hold.yaml`，单位 rad；
+`arm_velocity_limit_rad_s` 默认 `0.3`，限制向目标姿态运动的关节速度。
+修改后重启导航生效，可用 `arm_hold_enabled:=false` 关闭。
 
 ### 6. 点位记录与导航
 
@@ -168,6 +211,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 ```
 
 - 每次前往点位前，会先取消 Nav2 上正在执行的所有导航目标
+- 规划或跟踪失败时默认停车等待 2 秒，再用同一目标重新规划。`./points` 默认等待结果，按 `Ctrl+C` 取消；需要总体时限可用 `./points --timeout 600 厨房`
 - 点位保存在 `maps/points.json`
 - 导航结果只写入 `log/points.log`
 

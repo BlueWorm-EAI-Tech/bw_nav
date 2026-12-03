@@ -1,31 +1,26 @@
-<!-- Multi-goal equivalent of the forward-visible recovery tree. -->
+<!-- Prune only the working list; the final check uses the original requested pose. -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode number_of_retries="5" name="NavigateRecovery">
-      <NavigateWithValidPath goals="{goals}" path="{path}" global_frame="map" robot_base_frame="base_footprint"
-                             waypoint_radius="0.7" allow_unknown="false">
-        <RecoveryNode number_of_retries="1" name="ComputePathThroughPoses">
-          <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>
-          <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
-        </RecoveryNode>
-        <RecoveryNode number_of_retries="1" name="FollowPath">
+    <SettleAndRetry goals="{goals}" remaining_goals="{remaining_goals}"
+                    xy_tolerance="0.10" yaw_tolerance="0.17453292519943295">
+      <RecoveryNode number_of_retries="1" name="NavigateOrStepAside">
+        <PipelineSequence name="NavigateWithReplanning">
+          <RateController hz="0.333">
+            <ReactiveSequence>
+              <RemovePassedGoals input_goals="{remaining_goals}" output_goals="{remaining_goals}" radius="0.7"
+                                 global_frame="map" robot_base_frame="base_footprint"/>
+              <ComputePathThroughPoses goals="{remaining_goals}" path="{path}" planner_id="GridBased"/>
+            </ReactiveSequence>
+          </RateController>
           <FollowPath path="{path}" controller_id="FollowPath"/>
-          <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
-        </RecoveryNode>
-      </NavigateWithValidPath>
-      <ReactiveFallback name="RecoveryFallback">
-        <GoalUpdated/>
-        <RoundRobin name="ForwardVisibleRecoveryActions">
-          <Sequence name="ClearingActions">
-            <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
-          </Sequence>
-          <!-- Do not use a fixed +Z recovery spin. The bridge alignment shaper
-               already takes the shortest signed heading correction from the
-               current path, so a fixed spin direction can fight the controller. -->
-          <Wait wait_duration="3"/>
-        </RoundRobin>
-      </ReactiveFallback>
-    </RecoveryNode>
+        </PipelineSequence>
+        <Sequence name="CheckedStepAside">
+          <Wait wait_duration="1.0"/>
+          <DriveOnHeading server_name="/obstacle_step_aside" dist_to_travel="0.15"
+                          speed="0.14" time_allowance="2.5"/>
+          <Wait wait_duration="1.0"/>
+        </Sequence>
+      </RecoveryNode>
+    </SettleAndRetry>
   </BehaviorTree>
 </root>

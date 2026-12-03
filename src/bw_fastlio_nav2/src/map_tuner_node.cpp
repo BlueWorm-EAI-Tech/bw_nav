@@ -10,7 +10,6 @@
 // pcd_to_nav2_map produces for the same parameters.
 
 #include "bw_fastlio_nav2/csf_ground_segmentation.hpp"
-#include "bw_fastlio_nav2/keyframe_pose_file.hpp"
 
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <pcl/io/pcd_io.h>
@@ -189,7 +188,7 @@ std::string effective_poses_file(const MapTunerConfig &config) {
   return find_pose_file(config.input_path);
 }
 
-// Use the same indexed or legacy trajectory parser as the offline projector.
+// One 3x4 row-major matrix per line; the translation column seeds the flood.
 bool load_pose_seeds(const std::string &path,
                      std::vector<std::array<double, 2>> &seeds,
                      std::string &error) {
@@ -197,10 +196,33 @@ bool load_pose_seeds(const std::string &path,
   if (path.empty()) {
     return true;
   }
-  try {
-    seeds = read_keyframe_xy(path);
-  } catch (const std::runtime_error &e) {
-    error = "poses_file: " + std::string(e.what());
+  std::ifstream file(path);
+  if (!file) {
+    error = "poses_file: 无法打开 " + path;
+    return false;
+  }
+  std::string line;
+  std::size_t line_number = 0;
+  while (std::getline(file, line)) {
+    ++line_number;
+    std::istringstream stream(line);
+    double values[12] = {0.0};
+    bool complete = true;
+    for (double &value : values) {
+      if (!(stream >> value)) {
+        complete = false;
+        break;
+      }
+    }
+    if (!complete) {
+      error = "poses_file: 第 " + std::to_string(line_number) +
+              " 行不是 12 个数字（3x4 行主序）";
+      return false;
+    }
+    seeds.push_back({values[3], values[7]});
+  }
+  if (seeds.empty()) {
+    error = "poses_file: " + path + " 里没有位姿";
     return false;
   }
   return true;

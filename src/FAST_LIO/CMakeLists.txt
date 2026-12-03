@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.8)
 project(fast_lio)
 
+if(POLICY CMP0074)
+  cmake_policy(SET CMP0074 NEW)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -18,21 +22,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -pthread -std=c++0x -std=c++17 -fexceptions")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-message("Current CPU archtecture: ${CMAKE_SYSTEM_PROCESSOR}")
+message(STATUS "Current CPU architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
   include(ProcessorCount)
   ProcessorCount(N)
-  message("Processer number:  ${N}")
+  message(STATUS "Processor count: ${N}")
 
   if(N GREATER 4)
     add_definitions(-DMP_EN)
     add_definitions(-DMP_PROC_NUM=3)
-    message("core for MP: 3")
+    message(STATUS "core for MP: 3")
   elseif(N GREATER 3)
     add_definitions(-DMP_EN)
     add_definitions(-DMP_PROC_NUM=2)
-    message("core for MP: 2")
+    message(STATUS "core for MP: 2")
   else()
     add_definitions(-DMP_PROC_NUM=1)
   endif()
@@ -80,7 +84,7 @@ set(dependencies
 find_package(Eigen3 REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io)
 
-message(Eigen: ${EIGEN3_INCLUDE_DIR})
+message(STATUS "Eigen: ${EIGEN3_INCLUDE_DIR}")
 message(STATUS "PCL: ${PCL_INCLUDE_DIRS}")
 
 set(msg_files
@@ -124,5 +128,12 @@ install(
   DIRECTORY config launch rviz
   DESTINATION share/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_published_cloud test/test_published_cloud.cpp)
+  target_include_directories(test_published_cloud PRIVATE include ${PCL_INCLUDE_DIRS})
+  target_link_libraries(test_published_cloud ${PCL_LIBRARIES} Eigen3::Eigen)
+endif()
 
 ament_package()

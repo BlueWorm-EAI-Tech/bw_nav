@@ -1,7 +1,0 @@
-{
-  "navigation": "/opt/bw_nav/maps/nav2/pgm_v2/mid360_pgo_csf.pgm",
-  "navigation_yaml": "/opt/bw_nav/maps/nav2/pgm_v2/mid360_pgo_csf.yaml",
-  "relocalization": "/opt/bw_nav/maps/nav2/pgm_v2/mid360_pgo_bbs.pgm",
-  "relocalization_yaml": "/opt/bw_nav/maps/nav2/pgm_v2/mid360_pgo_bbs.yaml",
-  "cloud": "/opt/bw_nav/maps/pgo_session/map_consistent.pcd"
-}

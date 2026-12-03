@@ -18,6 +18,19 @@ namespace
 {
 constexpr uint8_t V3_ARM_CONTROL_MASK = 0x18U;
 constexpr auto V3_ARM_ENABLE_PRECHARGE_DURATION = std::chrono::milliseconds(10);
+constexpr auto V3_HOLD_FEEDBACK_MAX_AGE = std::chrono::milliseconds(100);
+constexpr auto V3_HOLD_PRELOAD_DURATION = std::chrono::milliseconds(100);
+constexpr auto V3_HOLD_SETTLE_DURATION = std::chrono::milliseconds(250);
+constexpr float V3_HOLD_APPROACH_SPEED = 0.15F;  // rad/s
+
+template<typename Frame>
+constexpr std::array<float Frame::*, 14> V3_ARM_POSITION_FIELDS = {
+    &Frame::left_joint_pos_0, &Frame::left_joint_pos_1, &Frame::left_joint_pos_2,
+    &Frame::left_joint_pos_3, &Frame::left_joint_pos_4, &Frame::left_joint_pos_5,
+    &Frame::left_joint_pos_6, &Frame::right_joint_pos_0, &Frame::right_joint_pos_1,
+    &Frame::right_joint_pos_2, &Frame::right_joint_pos_3, &Frame::right_joint_pos_4,
+    &Frame::right_joint_pos_5, &Frame::right_joint_pos_6,
+};
 // Some standalone chassis firmwares only answer while they receive a
 // consecutive stream of 0x21 frames. Keep each probe shape in its own phase
 // instead of alternating frame types on every tick.
@@ -57,6 +70,16 @@ std::string format_v3_command(const MantisCommandV3_t & command)
         command.right_joint_pos_0, command.right_joint_pos_1, command.right_joint_pos_2,
         command.right_joint_pos_3, command.right_joint_pos_4, command.right_joint_pos_5,
         command.right_joint_pos_6, command.right_joint_pos_7};
+    const float left_max_vel[8] = {
+        command.left_joint_max_vel_0, command.left_joint_max_vel_1,
+        command.left_joint_max_vel_2, command.left_joint_max_vel_3,
+        command.left_joint_max_vel_4, command.left_joint_max_vel_5,
+        command.left_joint_max_vel_6, command.left_joint_max_vel_7};
+    const float right_max_vel[8] = {
+        command.right_joint_max_vel_0, command.right_joint_max_vel_1,
+        command.right_joint_max_vel_2, command.right_joint_max_vel_3,
+        command.right_joint_max_vel_4, command.right_joint_max_vel_5,
+        command.right_joint_max_vel_6, command.right_joint_max_vel_7};
 
     std::ostringstream stream;
     stream << std::fixed << std::setprecision(3)
@@ -68,7 +91,9 @@ std::string format_v3_command(const MantisCommandV3_t & command)
            << " waist=" << command.waist_pos
            << " head=(" << command.head_yaw_pos << ", " << command.head_pitch_pos << ")"
            << " left=[" << join_floats(left_pos, 8) << "]"
-           << " right=[" << join_floats(right_pos, 8) << "]";
+           << " right=[" << join_floats(right_pos, 8) << "]"
+           << " left_max_vel=[" << join_floats(left_max_vel, 8) << "]"
+           << " right_max_vel=[" << join_floats(right_max_vel, 8) << "]";
     return stream.str();
 }
 
@@ -283,6 +308,7 @@ namespace bw_serial
         this->declare_parameter("right_gripper_invert", false);
         this->declare_parameter("gripper_command_scale", 1.0);
         this->declare_parameter("joint_command_timeout_sec", 0.2);
+        this->declare_parameter("latch_arm_command", false);
         this->declare_parameter("chassis_cmd_vel_timeout_sec", 0.25);
         this->declare_parameter("serial_tx_debug_enabled", false);
         this->declare_parameter("serial_frame_log_enabled", false);
@@ -312,6 +338,7 @@ namespace bw_serial
         this->get_parameter("right_gripper_invert", this->right_gripper_invert_);
         this->get_parameter("gripper_command_scale", this->gripper_command_scale_);
         this->get_parameter("joint_command_timeout_sec", this->joint_command_timeout_sec_);
+        this->get_parameter("latch_arm_command", this->latch_arm_command_);
         this->get_parameter("chassis_cmd_vel_timeout_sec", this->chassis_cmd_vel_timeout_sec_);
         this->get_parameter("serial_tx_debug_enabled", this->serial_tx_debug_enabled_);
         this->get_parameter("serial_frame_log_enabled", this->serial_frame_log_enabled_);
@@ -855,6 +882,21 @@ namespace bw_serial
             return false;
         }
 
+        if (this->latch_arm_command_)
+        {
+            std::lock_guard<std::mutex> cmd_lock(this->command_mutex_);
+            for (size_t i = 0; i < this->v3_arm_feedback_positions_.size(); ++i)
+            {
+                this->v3_arm_feedback_positions_[i] =
+                    this->mantis_feedback_v3_.*V3_ARM_POSITION_FIELDS<MantisFeedbackV3_t>[i];
+            }
+            const bool valid = std::all_of(
+                this->v3_arm_feedback_positions_.begin(), this->v3_arm_feedback_positions_.end(),
+                [](float angle) { return std::isfinite(angle); });
+            this->v3_arm_feedback_time_ = valid ? std::chrono::steady_clock::now() :
+                std::chrono::steady_clock::time_point{};
+        }
+
         logger_mantis_feedback_v3(this->mantis_feedback_v3_);
         this->log_rx_v3_frame(this->mantis_feedback_v3_);
 
@@ -922,11 +964,22 @@ namespace bw_serial
 
     void MantisCommNode::stage_v3_control_enable(uint8_t requested_flag)
     {
+        if (this->latch_arm_command_ && requested_flag == 0x01U &&
+            (this->mantis_command_v3_.control_flag == 0x01U ||
+             this->v3_hold_startup_ == V3HoldStartup::Preload))
+        {
+            return;
+        }
+        this->v3_hold_startup_ = V3HoldStartup::Inactive;
         const uint8_t requested_arm_bits = requested_flag & V3_ARM_CONTROL_MASK;
         const uint8_t active_arm_bits =
             this->mantis_command_v3_.control_flag & V3_ARM_CONTROL_MASK;
+        // On the navigation firmware, software power alone starts the arms.
+        // Wait for the one-shot pose before preloading the measured angles.
+        const bool wait_for_latched_pose = this->latch_arm_command_ &&
+            requested_flag == 0x01U && this->mantis_command_v3_.control_flag == 0U;
 
-        if (requested_arm_bits == 0U)
+        if (requested_arm_bits == 0U && !wait_for_latched_pose)
         {
             this->mantis_command_v3_.control_flag = requested_flag;
             this->has_joint_command_ = false;
@@ -954,13 +1007,72 @@ namespace bw_serial
         // be enabled atomically.
         this->has_joint_command_ = false;
         this->arm_watchdog_tripped_ = false;
-        this->v3_arm_enable_awaiting_fresh_command_ =
-            requested_arm_bits != 0U;
+        this->v3_arm_enable_awaiting_fresh_command_ = true;
+        this->v3_arm_enable_precharge_active_ = false;
         this->v3_arm_enable_request_time_ = this->now();
         RCLCPP_INFO(
             this->get_logger(),
             "V3 arm enable staged: retaining control flag %u until a fresh 14-axis hold command",
             this->mantis_command_v3_.control_flag);
+    }
+
+    MantisCommandV3_t MantisCommNode::v3_command_for_transmit(double dt_sec)
+    {
+        auto command = this->mantis_command_v3_;
+        if (this->v3_hold_startup_ == V3HoldStartup::Inactive)
+            return command;
+
+        const auto now = std::chrono::steady_clock::now();
+        const auto no_deadline = std::chrono::steady_clock::time_point{};
+        if (this->v3_hold_startup_ == V3HoldStartup::Preload)
+        {
+            if (this->v3_arm_feedback_time_ == no_deadline ||
+                now - this->v3_arm_feedback_time_ > V3_HOLD_FEEDBACK_MAX_AGE)
+            {
+                this->v3_hold_phase_deadline_ = no_deadline;
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                    "V3 arm startup: waiting for fresh joint feedback; power remains off");
+                return command;
+            }
+
+            // Feedback and command use the same wire coordinates. Follow the
+            // measured pose with power off, then freeze it across the enable edge.
+            this->v3_hold_output_positions_ = this->v3_arm_feedback_positions_;
+            if (this->v3_hold_phase_deadline_ == no_deadline)
+                this->v3_hold_phase_deadline_ = now + V3_HOLD_PRELOAD_DURATION;
+            else if (now >= this->v3_hold_phase_deadline_)
+            {
+                this->mantis_command_v3_.control_flag = this->requested_v3_control_flag_;
+                command.control_flag = this->mantis_command_v3_.control_flag;
+                this->v3_hold_startup_ = V3HoldStartup::Settle;
+                this->v3_hold_phase_deadline_ = now + V3_HOLD_SETTLE_DURATION;
+                RCLCPP_INFO(this->get_logger(), "V3 arm startup: enabling at measured joint positions");
+            }
+        }
+        else if (this->v3_hold_startup_ == V3HoldStartup::Settle &&
+                 now >= this->v3_hold_phase_deadline_)
+        {
+            this->v3_hold_startup_ = V3HoldStartup::Approach;
+        }
+
+        bool at_target = true;
+        const float max_step = V3_HOLD_APPROACH_SPEED * static_cast<float>(dt_sec);
+        for (size_t i = 0; i < this->v3_hold_output_positions_.size(); ++i)
+        {
+            const auto field = V3_ARM_POSITION_FIELDS<MantisCommandV3_t>[i];
+            auto & position = this->v3_hold_output_positions_[i];
+            if (this->v3_hold_startup_ == V3HoldStartup::Approach)
+            {
+                const float delta = command.*field - position;
+                position = std::abs(delta) <= max_step ? command.*field :
+                    position + std::copysign(max_step, delta);
+                at_target = at_target && position == command.*field;
+            }
+            command.*field = position;
+        }
+        if (this->v3_hold_startup_ == V3HoldStartup::Approach && at_target)
+            this->v3_hold_startup_ = V3HoldStartup::Inactive;
+        return command;
     }
 
     void MantisCommNode::start_pelvis_startup_initialization()
@@ -1070,7 +1182,11 @@ namespace bw_serial
                 }
             }
 
-            if (this->protocol_version_ == MantisProtocolVersion::V3 && this->has_joint_command_ &&
+            // Navigation can intentionally send a fixed posture only once.
+            // Retain that target in serial frames until explicit disable or
+            // emergency; streaming controllers keep their normal watchdog.
+            if (this->protocol_version_ == MantisProtocolVersion::V3 &&
+                !this->latch_arm_command_ && this->has_joint_command_ &&
                 std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - this->last_joint_receive_time_).count() >
                     this->joint_command_timeout_sec_)
@@ -1285,6 +1401,7 @@ namespace bw_serial
             }
             else if (this->protocol_version_ == MantisProtocolVersion::V3)
             {
+                const auto command = this->v3_command_for_transmit(dt_sec);
                 if (!this->has_logged_v3_control_flag_ ||
                     this->mantis_command_v3_.control_flag != this->last_logged_v3_control_flag_)
                 {
@@ -1301,8 +1418,8 @@ namespace bw_serial
                         (this->mantis_command_v3_.control_flag >> 4U) & 0x01U,
                         (this->mantis_command_v3_.control_flag >> 5U) & 0x01U);
                 }
-                transmit_data_buffer = encode_v3_command_frame(this->mantis_command_v3_);
-                this->log_tx_v3_frame(this->mantis_command_v3_);
+                transmit_data_buffer = encode_v3_command_frame(command);
+                this->log_tx_v3_frame(command);
             }
             else if (this->is_v3_chassis_protocol())
             {
@@ -1474,31 +1591,31 @@ namespace bw_serial
             {
                 RCLCPP_WARN_THROTTLE(
                     this->get_logger(), *this->get_clock(), 1000,
-                    "Waiting for a post-enable arm command; rejecting queued/stale smooth output");
+                    "Waiting for a fresh arm target after the enable request; rejecting stale output");
                 return;
             }
             this->v3_arm_enable_awaiting_fresh_command_ = false;
-            this->mantis_command_v3_.control_flag =
-                this->requested_v3_control_flag_ &
-                static_cast<uint8_t>(~V3_ARM_CONTROL_MASK);
-            this->v3_arm_enable_precharge_active_ = true;
-            this->v3_arm_enable_precharge_deadline_ =
-                std::chrono::steady_clock::now() + V3_ARM_ENABLE_PRECHARGE_DURATION;
-            RCLCPP_INFO(
-                this->get_logger(),
-                "Fresh 14-axis hold command accepted; starting 10 ms V3 arm precharge");
+            if (this->latch_arm_command_ && this->requested_v3_control_flag_ == 0x01U)
+            {
+                this->v3_hold_startup_ = V3HoldStartup::Preload;
+                this->v3_hold_phase_deadline_ = {};
+            }
+            else if ((this->requested_v3_control_flag_ & V3_ARM_CONTROL_MASK) != 0U)
+            {
+                this->mantis_command_v3_.control_flag =
+                    this->requested_v3_control_flag_ &
+                    static_cast<uint8_t>(~V3_ARM_CONTROL_MASK);
+                this->v3_arm_enable_precharge_active_ = true;
+                this->v3_arm_enable_precharge_deadline_ =
+                    std::chrono::steady_clock::now() + V3_ARM_ENABLE_PRECHARGE_DURATION;
+                RCLCPP_INFO(
+                    this->get_logger(),
+                    "Fresh 14-axis hold command accepted; starting 10 ms V3 arm precharge");
+            }
         }
 
         this->last_joint_receive_time_ = std::chrono::steady_clock::now();
         this->has_joint_command_ = true;
-        if (this->protocol_version_ == MantisProtocolVersion::V3 &&
-            this->current_system_state_ != 3 &&
-            !this->v3_arm_enable_awaiting_fresh_command_ &&
-            !this->v3_arm_enable_precharge_active_)
-        {
-            this->mantis_command_v3_.control_flag = this->requested_v3_control_flag_;
-            this->arm_watchdog_tripped_ = false;
-        }
         // 记录关节解的 header 时间戳，供串口发送调试使用
         last_joint_stamp_ = msg->header.stamp;
         /* `/Teleop/joint_angle_solution` 顺序（按照URDF实际顺序）
@@ -1797,6 +1914,16 @@ namespace bw_serial
         this->mantis_command_v3_.right_joint_torque_5 = joint_effort_processor(12);
         this->mantis_command_v3_.right_joint_torque_6 = joint_effort_processor(13);
 #endif
+        // The transmitter shares this lock and can only see complete targets.
+        if (this->protocol_version_ == MantisProtocolVersion::V3 &&
+            this->current_system_state_ != 3 &&
+            !this->v3_arm_enable_awaiting_fresh_command_ &&
+            !this->v3_arm_enable_precharge_active_ &&
+            this->v3_hold_startup_ != V3HoldStartup::Preload)
+        {
+            this->mantis_command_v3_.control_flag = this->requested_v3_control_flag_;
+            this->arm_watchdog_tripped_ = false;
+        }
     }
 
     void MantisCommNode::chassis_cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -1929,6 +2056,7 @@ namespace bw_serial
             this->mantis_command_v3_chassis_.control_flag = 0;
             this->v3_arm_enable_awaiting_fresh_command_ = false;
             this->v3_arm_enable_precharge_active_ = false;
+            this->v3_hold_startup_ = V3HoldStartup::Inactive;
         }
         // Only an actual EMERGENCY exit may restore a previously requested
         // control source. Repeated STANDBY status messages must not defeat the
@@ -2494,7 +2622,10 @@ namespace bw_serial
         RCLCPP_INFO(this->get_logger(), "ctrl_src_flag set to: %ld", request->value);
 
         response->success = true;
-        response->message = "Control Source Flag set successfully.";
+        response->message = this->protocol_version_ == MantisProtocolVersion::V3 &&
+            this->v3_arm_enable_awaiting_fresh_command_ ?
+            "Control source requested; waiting for a fresh arm target." :
+            "Control Source Flag set successfully.";
     }
 
 } // namespace bw_serial

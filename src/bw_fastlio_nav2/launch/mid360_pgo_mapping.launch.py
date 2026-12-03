@@ -8,6 +8,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -71,6 +72,10 @@ def generate_launch_description():
                 "graphUpdateTimes": 5,
                 "loopNoiseScore": 0.1,
                 "loopFitnessScoreThreshold": 0.3,
+                "icp_max_correspondence_distance": ParameterValue(
+                    LaunchConfiguration("icp_max_correspondence_distance"), value_type=float
+                ),
+                "sync_tolerance_sec": 0.0,
                 "vizmapFrequency": 0.2,
                 "vizPathFrequency": 5.0,
                 "mapviz_filter_size": 0.2,
@@ -133,6 +138,11 @@ def generate_launch_description():
                 "save_directory",
                 default_value=str(workspace / "maps/pgo_session"),
                 description="PGO keyframes, pose graph and optimized map output directory.",
+            ),
+            DeclareLaunchArgument(
+                "icp_max_correspondence_distance",
+                default_value="3.0",
+                description="Maximum loop ICP point correspondence distance, metres.",
             ),
             DeclareLaunchArgument(
                 "rviz",

@@ -18,8 +18,9 @@ planner_server:
       tolerance: 0.25
       
       smoother:
-        w_smooth: 0.45      # 0.3 -> 0.45，越大约束越平滑
-        w_data: 0.02        # 0.2 -> 0.02，削弱"贴回原台阶"的力
+        w_smooth: 0.45
+        # Keep the A* obstacle detour from being cut away by smoothing.
+        w_data: 0.20
         max_iterations: 1000
         do_refinement: true
         
@@ -34,13 +35,8 @@ planner_server:
       max_iterations: 1000000
       max_on_approach_iterations: 1000
       max_planning_time: 2.0
-      # Node2D::getTraversalCost() = length * (1 + ctm * cost/252), so 30.0 makes
-      # a single cost-252 cell thirty-one times dearer than a free one: the
-      # planner would detour metres to dodge a legal 0.4 m pinch and, where no
-      # detour exists, wiggle along the cost ridge. 3.0 keeps "prefer open
-      # space" without either failure (straight runs on the real map: 0.0 cm
-      # lateral deviation, route 19.83 m instead of 20.19 m at ctm 30).
-      cost_travel_multiplier: 3.0
+      # Prefer open space without closing narrow passages with more padding.
+      cost_travel_multiplier: 6.0
       use_final_approach_orientation: false
 
 controller_server:
@@ -50,22 +46,14 @@ controller_server:
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001
     min_theta_velocity_threshold: 0.001
-    # 1.0 -> 2.0 s：控制器允许连续失败的时长。10 Hz 下从 10 个周期变成 20 个，
-    # 蹭到障碍后给它两秒自己修回来，而不是一个周期算出无解就 abort。
-    # 容忍 5 s 的控制器失败（10 Hz 下 50 个周期）再 abort：MPPI 在贴墙的
-    # 那几个周期会抛 "Optimizer fail to compute path"，2 s 太短，
-    # 车还没靠梯度退开就被取消。
+    # 控制器连续无法计算速度时先输出零速，超过 5 s 后交给行为树恢复。
     failure_tolerance: 5.0
     progress_checker_plugin: progress_checker
     goal_checker_plugins: [goal_checker]
     controller_plugins: [FollowPath]
     progress_checker:
-      # Yaw counts as progress, so a valid in-place turn is never aborted for
-      # lacking XY movement. 5 s, not 15 s: this is the delay between "the robot
-      # is actually blocked" and "the recovery behaviours get to try". At 0.30
-      # m/s the radius of 0.08 m is crossed in 0.27 s, so 5 s only fires on a
-      # genuinely immobile robot, while a blocked one hands over to BackUp five
-      # times sooner.
+      # 角位移也算进度，避免正常原地对正被判卡住。5 s 内既没有足够位移、
+      # 也没有足够转动时，跟踪失败，进入停等和重规划。
       plugin: nav2_controller::PoseProgressChecker
       required_movement_radius: 0.08
       required_movement_angle: 0.10
@@ -73,14 +61,12 @@ controller_server:
     goal_checker:
       stateful: true
       plugin: nav2_controller::SimpleGoalChecker
-      # The chassis cannot execute centimeter-scale corrections reliably due
-      # to static friction, so finish before the controller enters an endless
-      # trim cycle.
+      # FollowPath issues a stop at these tolerances. SettleAndRetry checks
+      # the same tolerances against the original goal once the base is still.
       xy_goal_tolerance: 0.10
-      # 必须比 rotate_to_heading_min_angle(0.35=20°) 更宽，否则：RPP 转进 20°
-      # 就不再转（开始往前走去"够"终点），而 goal checker 要 17° 才算到点，
-      # 于是又回到绕圈。0.45=26° 保证"转到位的那一刻一定判到达"。
-      yaw_goal_tolerance: 0.2
+      # 最终朝向误差容限（rad）：10° = π / 18。
+      # 与行进前的路径对正门限 rotate_to_heading_min_angle 独立。
+      yaw_goal_tolerance: 0.17453292519943295
     FollowPath:
       # 控制器换成 Regulated Pure Pursuit（纯追踪）。为什么从 MPPI 换过来：
       # 14:37 的包里，车头最后停在 -10.7°，而它面前 0.6 m 处的路径方向是 -47°，
@@ -90,49 +76,50 @@ controller_server:
       # 一个能离线观测。纯追踪只有一个目标：路径上 lookahead_dist 处的那个点，
       # 转向律是显式的 wz = 2*vx*sin(alpha)/L，错了能直接从数据里算出来。
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
-      desired_linear_vel: 0.6
+      # 前进速度指令（m/s）。relay 的 linear_scale=3.0，且输出限幅 ±1；
+      # 超过 1/3 会饱和，实际速度仍需实测标定。
+      desired_linear_vel: 0.40
       lookahead_dist: 1.5
-      min_lookahead_dist: 0.85
+      # Start steering into a nearby detour before the lookahead skips its bend.
+      min_lookahead_dist: 0.60
       max_lookahead_dist: 1.5
       lookahead_time: 1.5
       use_velocity_scaled_lookahead_dist: true
-      # 到点前 0.6 m 内退化成这个速度。0.05 到底盘只有 0.15 的油门，实测
+      # 接近终点时降到这个最低速度。0.05 到底盘只有 0.15 的油门，实测
       # 0.36 以下底盘基本不动（脱困用 0.12*3=0.36 才走），会在终点前原地
       # 僵住直到 5 s 判 no-progress。取 0.15（到底盘 0.45）。
       min_approach_linear_velocity: 0.15
-      approach_velocity_scaling_dist: 0.60
+      # 剩余路径进入 2.0 m 时开始降速，减小到点前的冲量。
+      approach_velocity_scaling_dist: 2.0
       # 必须有原地转：只走弧线的话，到终点后前视点塌成终点本身，车只能绕着
       # 那个点画圆（实测就是"到终点绕圈"），永远拿不到目标朝向。
-      # 上一轮关掉它是因为 escape_node 把"原地转"误判成卡死、每 1.5 s 抢一次
-      # 控制权；那个 bug 已在 escape 侧修掉（只认平移指令 + 转速不算静止），
-      # 所以这里可以恢复。PoseProgressChecker 的 required_movement_angle 0.10
-      # 认旋转，原地转不会触发 no-progress。
+      # PoseProgressChecker 也用角位移判断进度，允许原地对正。
       use_rotate_to_heading: true
-      # 20° 就开始原地对正（原来 45°）：终点前残差通常小于 45°，门限太大会一直
-      # 用前进去"够"那个点，于是又回到绕圈。
+      # 行进前偏离前视点方向超过 0.35 rad（20°）才原地对正，减少
+      # 小角度误差导致走/转频繁切换；此门限不决定最终朝向精度。
       rotate_to_heading_min_angle: 0.35
-      # RPP 的对正是定速的（rotateToHeading 里直接写死这个角速度，没有比例项），
-      # 20° 外就一直 0.80 转到误差消失为止；而 velocity_smoother 的角加速只有
-      # 1.0 rad/s^2，从 0.80 减到 0 的惯性行程是 0.80^2/(2*1.0)=0.32 rad=18°，
-      # 差不多正好等于 20° 的门限 —— 每次对正都冲过门限到另一侧，再从另一侧冲
-      # 回来，形成 ±35° 的来回大幅旋转。0.45 rad/s 时惯性行程只有 1.9°，加上
-      # 0.4 s 级位姿延迟也只占 12°，20° 的门限足够兜住。
-      rotate_to_heading_angular_vel: 0.45
+      # 原地对正转速（rad/s）。
+      # max_angular_accel 限制 RPP 对正指令每个控制周期的角速度变化。
+      rotate_to_heading_angular_vel: 0.43
       max_angular_accel: 1.0
       use_regulated_linear_velocity_scaling: true
       regulated_linear_scaling_min_radius: 0.90
       regulated_linear_scaling_min_speed: 0.15
-      # 碰撞由 collision_monitor + costmap 负责，控制器不再自己预测
+      # Match the local inflation layer so RPP can recover the obstacle distance
+      # from the inflated cost and reduce speed near either side of the base.
+      use_cost_regulated_linear_velocity_scaling: true
+      inflation_cost_scaling_factor: 5.0
+      cost_scaling_dist: 0.55
+      cost_scaling_gain: 1.0
+      # 规划器绕障；collision_monitor 和 relay bumper 负责近场制动。
       use_collision_detection: false
       # Must stay false while use_rotate_to_heading is true: Humble's RPP
       # rejects the pair ("Both use_rotate_to_heading and allow_reversing
       # parameter cannot be set to true") and silently disables reversing, so
       # setting it true is a no-op that only looks like it works. Reversing is
-      # instead supplied by behavior_server's BackUp (through velocity_smoother,
-      # min_velocity[0] now -0.22) and by escape_node, which bypasses both RPP
-      # and the smoother.
+      # instead only possible from a behavior tree that explicitly requests it.
       allow_reversing: false
-      # transform_tolerance 用下面 MPPI 段里的 0.1
+      transform_tolerance: 0.1
       max_robot_pose_search_dist: 3.0
       # ---- 以下 MPPI 参数当前不生效（plugin 已换成纯追踪），保留以便回退 ----
       # Humble's Optimizer::setOffset() throws "Controller period more then model
@@ -149,10 +136,6 @@ controller_server:
       iteration_count: 1
       # 高速下提前剪枝已通过的路径点
       prune_distance: 1.7
-      # MPPI transforms the plan into the costmap frame. The costmaps use 0.6 s
-      # because /nav2_odom lags behind NDT; raise this if the controller starts
-      # logging "could not transform" errors.
-      transform_tolerance: 0.1
       # softmax 温度。低于默认 0.3 时 MPPI 近似硬 argmin：成本只差 1 的两条
       # 轨迹近乎等概率，采样噪声每 0.1 s 换一次，指令就在 ±wz_max 之间跳。
       # 0.5 让近等价解被加权平均，而不是二选一。
@@ -348,13 +331,16 @@ bt_navigator:
     odom_topic: /nav2_odom
     bt_loop_duration: 10
     default_server_timeout: 20
+    # Freeze a still-valid route during final alignment. Completion uses the
+    # tighter tolerances in SettleAndRetry, after the base has stopped.
+    goal_reached_tol: 0.40
     # mid360_nav2_localization.launch.py rewrites this to an absolute path in
     # the running package. The value below is only used when nav2_bringup is
     # started directly with this file, so edit it if the workspace moves.
     default_nav_to_pose_bt_xml: /home/lanchong/nav/src/bw_fastlio_nav2/behavior_trees/navigate_to_pose_forward_only.xml
     default_nav_through_poses_bt_xml: /home/lanchong/nav/src/bw_fastlio_nav2/behavior_trees/navigate_through_poses_forward_only.xml
     plugin_lib_names:
-      - bw_navigate_with_valid_path_bt_node
+      - bw_settle_and_retry_bt_node
       - nav2_compute_path_to_pose_action_bt_node
       - nav2_compute_path_through_poses_action_bt_node
       - nav2_smooth_path_action_bt_node
@@ -368,6 +354,7 @@ bt_navigator:
       - nav2_goal_reached_condition_bt_node
       - nav2_goal_updated_condition_bt_node
       - nav2_globally_updated_goal_condition_bt_node
+      - nav2_is_path_valid_condition_bt_node
       - nav2_initial_pose_received_condition_bt_node
       - nav2_reinitialize_global_localization_service_bt_node
       - nav2_rate_controller_bt_node
@@ -410,9 +397,7 @@ global_costmap:
       footprint: "[[-0.3140, 0.0830], [-0.3140, -0.0830], [-0.3090, -0.0920], [0.0760, -0.3130], [0.1070, -0.3100], [0.1520, -0.2920], [0.1940, -0.2660], [0.2130, -0.2490], [0.2310, -0.2210], [0.2310, 0.2210], [0.2130, 0.2490], [0.1940, 0.2660], [0.1520, 0.2920], [0.1070, 0.3100], [0.0760, 0.3130], [-0.3090, 0.0920]]"
       # 规划专用的"虚拟车身"：只放大 global costmap 这一套实例。
       # SmacPlanner2D 不检查 footprint 多边形，只检查 cost >= 253；253 带的宽度
-      # 就是本 costmap 的 inscribed_radius = 凸包最小边距(0.231) + 本段 padding。
-      # 取 0.10 后硬半径 0.331 m，覆盖车体最大角点 0.329 m：规划路径整体离墙
-      # >= 0.33 m，拐角也不会低于车身半宽。
+      # 由本 costmap 膨胀后的车体轮廓的内切半径决定。
       # 运行时的碰撞判定全部读 local_costmap（controller 的 RPP 本就关闭了
       # use_collision_detection；BackUp/Spin 读 local_costmap/costmap_raw；relay
       # bumper 读 /local_costmap/costmap；collision_monitor 用自己的多边形），
@@ -421,15 +406,10 @@ global_costmap:
       # 烘进 footprint 字符串，RewrittenYaml 会同时注入两套 costmap，local 的
       # 碰撞判定也会跟着变大（之前 padding 0.03 导致 MPPI/BackUp 全报
       # Collision Ahead 就是这个原因）。
-      # 副作用：窄于 0.662 m 的通道不可规划；重规划时 Smac 的起点检查
-      # 要求当前格 cost < 253（离墙 > 0.331 m）；SmoothPath 的全局 footprint
+      # 副作用：窄通道更容易无法规划；Smac 的起点检查要求当前格 cost < 253。
+      # SmoothPath 的全局 footprint
       # 碰撞检查更严（BT 里是 Fallback，失败会退回原始路径，不会 abort）。
       footprint_padding: 0.15
-      # Add lethal planning-zone cells after all plugins; the overlay is not inflated.
-      filters: [planning_zone_layer]
-      planning_zone_layer:
-        plugin: bw_fastlio_nav2::PlanningZoneLayer
-        mask_topic: /planning_zones/mask
       # Feed live obstacles to the global planner as well as the local
       # controller. Otherwise a replan repeats the static path through a newly
       # detected obstacle.
@@ -454,9 +434,7 @@ global_costmap:
         track_unknown_space: false
         observation_sources: live_obstacles
         live_obstacles:
-          # FOV-limited copy of /obstacle_points_live: ground and body returns
-          # removed first, then everything above the LiDAR plane and outside
-          # +-135 deg of the forward axis.
+          # Ground/self-filtered cloud with the navigation range and elevation gates.
           topic: /obstacle_points_fov
           data_type: PointCloud2
           marking: true
@@ -465,6 +443,9 @@ global_costmap:
           max_obstacle_height: 2.00
           obstacle_range: 8.0
           observation_persistence: 0.0
+          # STVL otherwise reuses the newest cloud on every update when
+          # persistence is zero, refreshing its voxels even if scans stop.
+          clear_after_reading: true
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         # SmacPlanner2D never checks the footprint polygon: it calls
@@ -473,8 +454,7 @@ global_costmap:
         # (collision_checker.cpp inCollision(): cost >= INSCRIBED, i.e. 253).
         # InflationLayer::computeCost() is 253 at d <= inscribed, then
         # 252*exp(-csf*(d - inscribed)) up to inflation_radius, then exactly 0.
-        # inscribed = hull 0.2310 + footprint_padding 0.10 = 0.331 m: that is
-        # the hard floor the path keeps from lethal cells. Beyond it the
+        # The padded footprint's inscribed radius defines that band. Beyond it the
         # inflation cost decides how much extra clearance the route takes:
         # outside inflation_radius the planner always has a 0-cost route, so on this
         # map the path ends up at median clearance 0.60 / 0.70 / 0.83 m for
@@ -492,7 +472,7 @@ global_costmap:
         # Fall back to 0.45 if a real corridor still weaves; csf only shapes
         # the slope, it does not move the knee.
         cost_scaling_factor: 2.0
-        inflation_radius: 0.8
+        inflation_radius: 1.10
       always_send_full_costmap: true
 
 local_costmap:
@@ -510,23 +490,9 @@ local_costmap:
       resolution: 0.05
       # See global_costmap: identical fallback, the launch file injects the URDF hull.
       footprint: "[[-0.3140, 0.0830], [-0.3140, -0.0830], [-0.3090, -0.0920], [0.0760, -0.3130], [0.1070, -0.3100], [0.1520, -0.2920], [0.1940, -0.2660], [0.2130, -0.2490], [0.2310, -0.2210], [0.2310, 0.2210], [0.2130, 0.2490], [0.1940, 0.2660], [0.1520, 0.2920], [0.1070, 0.3100], [0.0760, 0.3130], [-0.3090, 0.0920]]"
-      # 与 global_costmap 保持一致（0.0）：局部 costmap 是 BackUp/Spin 的碰撞
-      # 判定依据（behavior_server 的 costmap_topic），也是 MPPI 的 CostCritic
-      # 依据，留 3 cm 壳就等于"离墙 3 cm 就判撞、恢复动作全部拒绝执行"。
+      # 局部图使用实际车体轮廓，不叠加全局规划的额外边距。
       footprint_padding: 0.0
-      # The static map belongs here: at a corner the live cloud only sees the
-      # faces the lidar actually hits, so a wall the global planner routed
-      # around can be invisible to the controller, and MPPI will happily pick
-      # the trajectory that cuts the corner - this is why the base used to hit
-      # corners that cost 253 in the global costmap.
-      #
-      # The earlier attempt at this aborted every run, because the hard ring was
-      #   0.231 (body half width) + 0.10 (padding) + 0.45 (inflation) = 0.78 m
-      # around every wall, wider than half this map's corridors, so the current
-      # pose itself was in collision and all 1000 samples failed. It is 0.261 m
-      # now (padding 0.03, inflation 0.20), which only trips when the body is
-      # genuinely ~3 cm from a mapped wall. If nav ever aborts immediately after
-      # a goal here, that is the signal: drop local footprint_padding to 0.0.
+      # 保留静态墙体，补足当前雷达视野看不到的转角和墙面。
       plugins: [static_layer, obstacle_layer, voxel_layer, inflation_layer]
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
@@ -535,11 +501,8 @@ local_costmap:
         # would otherwise read as a collision to the critics below.
         track_unknown_space: false
         use_maximum: true
-      # 近场（<=1.2 m）用 2D 层单独兜住：它不做时间衰减，雷达还在看它就一直
-      # 在图上。体素层的 0.6 s 衰减对远处是优点（残影自动消失），对贴身的障碍
-      # 是危险：原地旋转时侧后方会扫出 ±135° 视场，那部分点 0.6 s 后就没了，
-      # 于是"刚才还在墙边，转一下墙就不见了"。两层都只在 <=1.2 m / >1.2 m 的
-      # 范围里标，互不打架，后接同一张膨胀层。
+      # 近场二维层保留 1.2 m 内的标记。允许射线清到 3.0 m，让人走开后
+      # 更远的有效回波也能清掉沿途的残影；没有回波时不假定障碍已离开。
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
         enabled: true
@@ -556,7 +519,7 @@ local_costmap:
           max_obstacle_height: 2.00
           obstacle_max_range: 1.20
           obstacle_min_range: 0.02
-          raytrace_max_range: 1.20
+          raytrace_max_range: 3.00
           raytrace_min_range: 0.02
           observation_persistence: 0.0
       # 体素层（STVL）：3D 占据 + 按时间衰减。2D ObstacleLayer 的点只能靠
@@ -587,15 +550,12 @@ local_costmap:
           max_obstacle_height: 2.00
           obstacle_range: 8.0
           observation_persistence: 0.0
+          clear_after_reading: true
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        # Kept below the 0.261 m inscribed radius on purpose. InflationLayer only
-        # writes cells with d <= inflation_radius, so this layer stops at 0.20 m
-        # and the local field stays binary: 253 within 0.20 m of a wall or a live
-        # return, 0 outside. A graded field here (0.45 tried on 2026-10-31) fills
-        # the whole window with high cost and every sample saturates.
+        # Cover the footprint's inscribed radius plus RPP's slowdown distance.
         cost_scaling_factor: 5.0
-        inflation_radius: 0.20
+        inflation_radius: 0.85
       always_send_full_costmap: true
 
 collision_monitor:
@@ -607,27 +567,17 @@ collision_monitor:
     cmd_vel_out_topic: /cmd_vel_safe
     transform_tolerance: 0.6
     source_timeout: 0.5
-    base_shift_correction: true
+    # The cloud's body frame is rigidly attached to base_footprint. Use that
+    # static transform directly so an odom hiccup does not disable point checks.
+    base_shift_correction: false
     stop_pub_timeout: 0.5
     polygons: [RadarStopZone]
     RadarStopZone:
       type: polygon
-      # Fallback only: the navigation launch rebuilds this polygon from the
-      # URDF at start-up (14-16 vertices, 0.08 m margin) and overrides it.
-      # Mesh bounds of the std_v6 body: x = -0.314 .. 0.2305, y = +-0.3131,
-      # the three wheel links stay inside that outline and the outline is
-      # asymmetric because the MID360 sits 0.14 m ahead of base_footprint.
-      points: [0.310, 0.272, 0.075, 0.406, -0.394, 0.125, -0.394, -0.125,
-               0.075, -0.406, 0.310, -0.272]
-      # 这个多边形是"车身外形 + 8 cm"，它必须是 stop：
-      # 控制器已经换成了纯追踪（Regulated Pure Pursuit），而纯追踪本身不做任何
-      # 障碍判定（use_collision_detection: false），绕行只能来自规划器重规划，
-      # 而 1.0-1.1 m 的走廊里"车宽 0.46 + 人 0.5"没有任何可绕的余量 —— 站个人
-      # 在车前时，正确行为只能是停下来等，不是绕过去。这条 8 cm 的 polygon 就是
-      # 现在整条链上唯一会真的把速度置零的地方。
-      # （上一版把它改成 slowdown 0.2 是为了"蹭到墙也别整条任务取消"，结果变成
-      # 以 20% 速度继续朝着人/墙里蹭，既不避让也不停。真正该留给"蹭一下"的
-      # 宽容度由下面的 RadarSlowZone 承担：提前 1 m 减速，接触前停住。）
+      # Fallback for std_v6. Normally replaced by the URDF footprint with
+      # 0.05 m clearance on the sides and 0.20 m in front.
+      points: [0.481, 0.254, 0.289, 0.370, 0.070, 0.370, -0.364, 0.111,
+               -0.364, -0.111, 0.070, -0.370, 0.289, -0.370, 0.481, -0.254]
       action_type: stop
       max_points: 1
       visualize: true
@@ -637,14 +587,10 @@ collision_monitor:
     live_obstacles:
       type: pointcloud
       topic: /obstacle_points_live
-      # The point cloud remains in the MID360/body frame. Ground is around
-      # z=-0.35 m and Patchwork++ keeps obstacles from z=-0.25 m upward.
-      # 原来是 -0.20：地面(约 -0.35)以上 15 cm 的东西对这道保险是完全隐形的
-      # （门槛、椅子横档、纸箱边、低矮的台阶），"蹭到一点点"多半就是它们。
-      # 贴地面的 5 cm 仍然留着，避免把地面点当成障碍。
+      # Ground and self filtering are done upstream.
       min_height: -0.30
       max_height: 2.0
-      enabled: false
+      enabled: true
 
 smoother_server:
   ros__parameters:
@@ -709,7 +655,8 @@ velocity_smoother:
     # smoothing previously kept commanding motion for seconds after goal success
     # and even generated a reverse correction. Smooth the command history only.
     feedback: OPEN_LOOP
-    max_velocity: [0.60, 0.10, 1.00]
+    # [x, y, yaw] 速度指令上限：x 与 RPP 一致；yaw 同时约束行进转弯。
+    max_velocity: [0.40, 0.10, 0.70]
     # x must allow reverse: the chassis drives backwards, it was simply never
     # configured to. The "negative command, 0.00 m/s" measurement that used to
     # justify 0.0 came from 15 samples of at most -0.10 with linear_scale 1.0,
@@ -718,16 +665,11 @@ velocity_smoother:
     # BackUp into a no-op, though: behavior_server asks for a negative speed,
     # the smoother emitted 0.0, and the robot sat against the obstacle until the
     # progress checker expired.
-    min_velocity: [-0.22, -0.10, -0.90]
-    # MPPI in Humble has no acceleration limits, so the 0.80 / 0.80 / 2.00
-    # envelope is enforced here instead. The yaw envelope matches the measured
-    # chassis capability (0.05..1.0 rad/s all tracked); a 0.25 rad/s cap here
-    # would silently undo the bridge's 1.0 rad/s limit.
-    # 角加速度 1.0 -> 3.0：原地对正靠"停得住"而不是"转得慢"。3.0 时 0.45 rad/s
-    # 只要 0.15 s 就停稳，惯性行程 1.9°；平移仍保持 0.80（加速太猛会让底盘打滑、
-    # 让位姿差分里程计抖动）。
-    max_accel: [0.80, 0.80, 3.00]
-    max_decel: [-0.80, -0.80, -3.00]
+    min_velocity: [-0.22, -0.10, -0.70]
+    # 保持起步平顺；收到降速指令后允许更快收住转向。
+    # 单位分别为 m/s²、m/s²、rad/s²；relay 还会缩放平移指令。
+    max_accel: [0.55, 0.80, 1.50]
+    max_decel: [-0.80, -0.80, -4.50]
     odom_topic: /nav2_odom
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

@@ -6,7 +6,3 @@ Log/*.pdf
 .vscode/c_cpp_properties.json
 .vscode/settings.json
 PCD/*.pcd
-
-# 上游仓库元数据
-/.github/
-/.gitmodules

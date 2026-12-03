@@ -7,6 +7,32 @@ source install/setup.zsh
 ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py rviz:=true
 ```
 
+The MID360 profile clips published clouds to **body Z = -0.60 .. 2.50 m**
+before PGO receives and saves keyframes. The same filter is used for navigation
+scan input. Configure `publish.height_filter_en`, `publish.min_z` and
+`publish.max_z` in `fast_lio/config/mid360.yaml`. These coordinates are relative
+to the scan's IMU/body origin, not the ground. This height crop is output-only;
+FAST-LIO's estimator retains the full height coverage after removing robot
+returns. Existing saved PCDs are unchanged; restart FAST-LIO to apply.
+
+Published scans also remove robot returns inside a body-frame box before PGO
+receives keyframes: X `[-0.50, 0.17]`, Y `[-0.35, 0.35]`, Z `[-0.25, 0.25]` m.
+The XY limits match the live obstacle self filter; the finite Z limits preserve
+overhead structures. Configure `publish.self_filter_en` and
+`publish.self_min_x` / `self_max_x` (and Y/Z) in the same MID360 YAML. These
+limits are relative to the IMU/body origin, not the floor or the map origin.
+The same self filter runs on undistorted LiDAR points before voxel averaging,
+scan registration and ikd-Tree insertion, preserving LiDAR coordinates and
+per-point fields. Restart FAST-LIO for changes to take effect.
+
+PGO pairs `/cloud_registered_body` with `/Odometry` using their exact shared
+FAST-LIO timestamp (`sync_tolerance_sec=0`). Messages older than the opposite
+queue's head are discarded in either direction and counted in the log. Loop
+ICP uses a configurable maximum correspondence distance of **3.0 m**;
+override it with the mapping launch argument
+`icp_max_correspondence_distance:=VALUE`. This replaces the previous hardcoded
+150 m gate; validate loop acceptance on the actual scene when changing it.
+
 The mapping launch keeps a live obstacle preview while FAST-LIO and the PGO
 backend build the 3D map:
 
@@ -25,7 +51,22 @@ After completing a loop, stop the robot and run the full pose-graph solve:
 ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
 ```
 
-Rebuild the optimized 3D map from the original keyframes. A voxel must be
+The service finishes in-flight work, processes received input pairs and queued
+loop candidates, checks the final keyframe for a loop, and flushes pending
+factors into iSAM before taking a graph/keyframe snapshot for batch LM. The
+response includes the snapshot keyframe count and unmatched-message counters.
+Keep the robot stationary until the response arrives. Both batch poses and the
+map are staged before replacing the previous export; failure to write either
+output, or a missing source scan, returns `success: false`.
+
+This writes `maps/pgo_session/map_batch.pcd`, the 3D map used by NDT tracking
+and global-candidate registration scoring. It retains the height coverage of
+the published scans used in this session, without an additional map-Z crop.
+Keep the acquisition and localization scan filters consistent. Older sessions
+recorded before the publication filter was enabled retain high returns.
+
+Build a height-clipped map for two-dimensional projection from the original
+keyframes. A voxel must be
 observed by at least two different keyframes, which removes single-frame noise
 and most short-lived objects:
 
@@ -44,6 +85,10 @@ The defaults bake in the settings that were measured to matter on MID360 data:
 | `--voxel-size` | `0.05` | 0.15 m bins merge 20 observations each and halve the map's surface resolution; 0.05 cuts plane thickness from 22.8 mm to 11.8 mm (p50) |
 | `--z-min` / `--z-max` | `-0.60` / `2.50` | drops ceiling returns (the ceiling sits at z≈3.1 m) and stray points below the floor; costs ~27% of raw points and changes nothing inside the band |
 | `--min-observations` | `2` | per-voxel count of *distinct keyframes*; on dense data it only trims ~2% of voxels, so it is not the density control |
+| `--self-filter` | `true` | removes robot returns in each saved scan's body frame before either reconstruction pass; also works on older recordings |
+| `--self-min-x` / `--self-max-x` | `-0.50` / `0.17` | body-frame X bounds of the robot exclusion box, metres |
+| `--self-min-y` / `--self-max-y` | `-0.35` / `0.35` | body-frame Y bounds, metres |
+| `--self-min-z` / `--self-max-z` | `-0.25` / `0.25` | body-frame Z bounds, metres; structures above the box are retained |
 | `--normal-voxel-size` | `0.30` | normals are estimated on a coarser grid than the output voxels so each estimate has enough points |
 | `--min-planarity` | `0.55` | `(λ1-λ0)/λ2` gate; cells below it are treated as unconstrained and get weight 1.0 instead of being penalised |
 | `--max-incidence-deg` | `88` | grazing returns are discarded above this incidence angle. 88° means "essentially never reject" — measured, hard rejection at 60° gains 6% thickness while losing 9% XY coverage |
@@ -54,6 +99,29 @@ Both passes over the keyframe directory are parallel, and each worker keeps a
 private hash map that is merged afterwards, so the result does not depend on the
 scheduling order.
 
+The reconstruction self filter uses the MID360 box above by default. For a
+different robot or mount, update both the FAST-LIO YAML and these CLI bounds;
+use `--self-filter false` to disable the reconstruction filter. It rejects
+points only in the robot box of their own scan; observations from another
+robot position are retained. Rebuild `map_consistent.pcd` and regenerate the
+two-dimensional maps to clean an existing recording. The raw `Scans/`, poses
+and existing `map_batch.pcd` are preserved.
+
+Every pose must have its numbered scan file. Missing keyframes fail the
+reconstruction before output is written; they are never silently skipped.
+After each new batch PGO export, repeat reconstruction and occupancy generation.
+The default launches reject reconstruction/occupancy files older than their
+source products, including the PGM image itself. This catches a failed or
+skipped reconstruction that would otherwise mix new NDT coordinates with an
+old RViz/BBS grid. Custom map pairs outside the default layout are unaffected.
+
+`map_consistent.pcd` uses the `-0.60 .. 2.50 m` height band by default. It is
+the input to the occupancy-grid generator, not the default NDT target. Using
+this clipped map to score an uncut scan can reject even the correct pose:
+on the November 18 recording, the same live scan scored 55.86 against the
+clipped map and 0.078 against the full-height batch map. A custom `pcd_map`
+override must retain the structures present in the localization scans.
+
 Build the matching two-dimensional maps from the optimized PCD with CSF cloth
 simulation filtering:
 
@@ -61,24 +129,15 @@ simulation filtering:
 ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
 ```
 
-The launch defaults are the tuned production recipe and write two maps:
-`mid360_pgo_csf` for Nav2 and `mid360_pgo_bbs` for the BBS relocaliser.  The
-nav map first clears the corridor the chassis drove through: every pose in the
-trajectory is a place the robot occupied, so obstacle returns inside the
-swept footprint can only be CSF floor residue, dynamic objects from another
-pass or self returns, and ray casting cannot remove them (rays only paint
-free cells).  The cleared radius is the footprint's inscribed radius around
-`base_footprint` -- the same number Nav2 calls the robot radius -- derived at
-launch time from `std_v6_nav.urdf` / `std_v6.urdf`, the model
-`mid360_nav2_localization.launch.py` feeds to both costmaps.  On top of that
-the nav map groups each object's returns with a 0.10 m disk closing, removes
-isolated blobs below 20 cells, ray-casts free space from the trajectory with a
-4 m geodesic cap, keeps wall-enclosed rooms as unreachable free islands and
-seals every remaining free/unknown boundary with a wall.  The BBS map keeps the
-raw obstacle layer (no clustering, no component filter) and uses a cheap
-0.08 m euclid free layer without sealing.  Wall bridging is off in both: on
-dense recordings it chains unrelated clutter dots into long thin synthetic
-walls instead of repairing real gaps.
+The launch writes `mid360_pgo_csf` for Nav2 and `mid360_pgo_bbs` for the BBS
+relocaliser. Obstacle clustering, trajectory obstacle clearing, free-island
+preservation with doorway sealing, and boundary sealing are disabled by default.
+The nav map still removes isolated obstacle
+components below 20 cells, ray-casts free space from the trajectory with a 4 m
+geodesic cap, and leaves space beyond that cap unknown. The
+BBS map keeps the raw obstacle layer and uses a 0.08 m euclid free layer.
+Wall bridging is off in both maps. The obstacle height band remains
+0.25 to 1.80 m above the estimated local ground.
 
 The equivalent single-map CLI invocation is:
 
@@ -96,19 +155,21 @@ ros2 run bw_fastlio_nav2 pcd_to_nav2_map \
   --outlier-radius 0.20 --outlier-min-neighbors 6 \
   --resolution 0.05 --padding 1 --occupied-radius 0 \
   --min-obstacle-neighbors 2 --wall-bridge-length 0 \
-  --obstacle-cluster-radius 0.10 --min-obstacle-component-cells 20 \
-  --carve-trajectory-radius 0.231 \
+  --obstacle-cluster-radius 0.0 --min-obstacle-component-cells 20 \
+  --carve-trajectory-radius 0.0 \
   --free-radius 0.4 --free-mode raycast --free-max-range 40 \
-  --free-max-offset 4 --free-islands enclosed \
-  --free-island-wall-ratio 0.4 --free-island-max-area 25 \
-  --min-free-component-cells 100 --seal-mode free --unknown-value 127
+  --free-max-offset 4 --free-islands off \
+  --min-free-component-cells 100 --seal-mode off --unknown-value 127
 ```
 
-`--carve-trajectory-radius 0.231` is the std_v6 hull's inscribed radius; the
-launch file computes it from the URDF instead of hard-coding it, so a chassis
-change moves the map and the costmap together.  `0` disables the step;
-`generate_nav2_maps.launch.py` accepts `robot_urdf` and
-`carve_trajectory_radius` overrides (negative = derive from the URDF).
+`--free-islands enclosed` preserves selected regions beyond the trajectory cap
+and inserts occupied doorway cells independently of `--seal-mode`. Keep both
+`--free-islands off` and `--seal-mode off` to disable both sealing paths.
+
+`--carve-trajectory-radius 0` disables trajectory obstacle clearing and is the
+default. `generate_nav2_maps.launch.py` accepts `robot_urdf` and
+`carve_trajectory_radius` overrides; a negative radius derives the inscribed
+radius from the URDF, and a positive radius enables clearing at that distance.
 
 CSF estimates a terrain surface over the complete PGO cloud, so no fixed
 `floor-z` or single global plane is used. `cloth-resolution` controls terrain
@@ -123,74 +184,7 @@ terrain to keep floor residue out of the permanent map. Objects below that
 height are still handled online by Patchwork++, whose dynamic threshold remains
 `0.10 m`.
 
-### FreeDOM cleanup for both NDT and PGM
-
-`rebuild_pgo_consistent_map` always runs FreeDOM at the existing 5 cm output
-resolution, with no extra flag or extrinsic file. New batch pose exports put
-`keyframe_id` before each row-major 3×4 transform in `optimized_poses_batch.txt`.
-For example, ID `125` corresponds to `Scans/000125.pcd`. The rebuild uses all
-readable matching pairs in increasing ID order, even after gaps. It reports
-unpaired scans and poses without changing the archive. Export a new batch
-snapshot after capture stops if you need later scans with no batch pose yet.
-
-Legacy 12-column pose files still use implicit, consecutive IDs starting at
-zero. They can ignore trailing unposed scans, but missing paired scan files or
-blank pose rows are rejected. Such files cannot identify a silently deleted
-middle pose row. Use the indexed export for sparse captures. Duplicate IDs and
-malformed pose rows are rejected in either input mode as applicable. The PGM
-projector and map tuner read both formats; they use the available pose rows as
-trajectory seeds.
-
-The rebuild assumes stock MID360 scans in the FAST-LIO IMU/body frame and uses
-the fixed LiDAR-to-IMU calibration from
-`FAST_LIO/config/mid360.yaml` (identity rotation, translation
-`[-0.011, -0.02329, 0.04412]` m). Do not use captures with a different
-body-to-LiDAR calibration for this test. Replay happens in pose order from
-the LiDAR origin, not from the IMU origin. FreeDOM uses 5 cm subvoxels,
-20 cm ray voxels, 10 m ray range, three free observations to remove and
-20 observations to revert;
-range-image enhancement is off for MID360. Only production voxels observed by
-FreeDOM and absent from its final static map can be removed. Untouched points
-keep their original weighted XYZ/intensity; unknown or boundary cases are
-retained. This does not change the live map or solve the pose graph again.
-
-Generate and test a candidate set without overwriting the deployed maps:
-
-```bash
-snapshot="$PWD/maps/pgo_session"
-candidate="$PWD/maps/freedom_candidate"
-ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
-  --scans-directory "$snapshot/Scans" \
-  --poses "$snapshot/optimized_poses_batch.txt" \
-  --output "$candidate/map_consistent.pcd"
-ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py \
-  pcd_map:="$candidate/map_consistent.pcd" \
-  poses:="$snapshot/optimized_poses_batch.txt" \
-  output_dir:="$candidate" carve_trajectory_radius:=0.0
-ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
-  pcd_map:="$candidate/map_consistent.pcd" \
-  map_yaml:="$candidate/mid360_pgo_csf.yaml" \
-  relocalization_yaml:="$candidate/mid360_pgo_bbs.yaml" enable_motion:=false
-```
-
-Keep all three map arguments on the same snapshot; `pcd_map` is the target
-for tracking and the 3D refinement in relocalization. `carve_trajectory_radius:=0.0`
-only affects projection and lets you inspect the cleanup without forced clearing
-along the path. It is not required for FreeDOM. Validate registration and static
-structure retention before promoting the candidate. A less cluttered PGM is
-not itself proof of better NDT pose accuracy.
-
 ## Localization and Nav2
-
-The default single-goal and multi-goal behavior trees reuse the current global
-path. They check the untraversed centerline against `global_costmap/costmap_raw`
-at 4 Hz (the default full costmap is published at 2 Hz). A lethal cell (254),
-an inscribed obstacle (253), an unknown cell (255, when `allow_unknown` is
-false), or a route that leaves the map invalidates the path. Soft inflation
-costs (0–252) do not. A new goal or a controller failure that enters navigation
-recovery also requires a fresh plan. Waypoint pruning alone does not trigger a
-new plan. For custom Nav2 YAML, include `bw_navigate_with_valid_path_bt_node`
-in `bt_navigator.plugin_lib_names` and keep global costmap publishing enabled.
 
 Stop `mid360_pgo_mapping.launch.py` before starting localization. Mapping and
 navigation each start CPU-intensive point-cloud components and must not run at
@@ -207,7 +201,8 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
   body_to_base_yaw:=0.0
 ```
 
-The launch uses the PGO PCD for NDT_OMP tracking, the corresponding occupancy
+The launch defaults to `maps/pgo_session/map_batch.pcd` for NDT_OMP tracking
+and candidate scoring, the corresponding occupancy
 map for Nav2 and BBS global search, and FAST-LIO for the live
 `camera_init -> body` odometry edge. The required TF tree is:
 
@@ -222,21 +217,9 @@ The inverse TF is therefore
 
 FAST-LIO publishes pose-only `/Odometry`; its twist is zero. The
 `fastlio_planar_odom` node composes the sensor extrinsic, differentiates the
-`base_footprint` pose and publishes filtered `/nav2_odom`. Nav2 and the chassis
-command bridge use that topic for closed-loop speed feedback. The previous V2
-chassis response calibration is temporarily reused on V3. The bridge converts Nav2's desired physical speed
-through separate measured lookup tables for X/Y positive and negative motion,
-then raises a nonzero raw command to `0.427` only while measured speed
-indicates that the chassis is stationary. Nav2 therefore plans in the measured
-speed domain while the calibrated output crosses the breakaway dead zone.
-
-The `velocity_passthrough` launch argument (default `true`) switches all of that
-shaping off: `/cmd_vel_safe` carries the incoming `/cmd_vel` verbatim, with no
-calibration inverse map, breakaway boost, lateral suppression, rear-turn
-alignment, goal-yaw rotation or output clamp. Only the safety interlocks remain
-active, so a stale command, an unpowered chassis, or stale localization/odometry
-still forces a zero command. Pass `velocity_passthrough:=false` to restore the
-shaping chain.
+`base_footprint` pose and publishes filtered `/nav2_odom` for navigation.
+The chassis relay scales checked translation commands to the chassis throttle
+range and forwards yaw commands directly.
 
 Use RViz **2D Pose Estimate** for a known initial pose. With
 `auto_relocalization:=true`, startup can also use BBS coarse search followed by
@@ -262,23 +245,26 @@ accepted scan timestamp; they are not re-stamped with wall time.
 Nav2 uses the CSF occupancy map as its static bottom layer. Patchwork++ runs on
 each `/cloud_registered_body` scan and publishes the ground/self-filtered
 `/obstacle_points_live`. That cloud is then trimmed by a field-of-view gate and
-published as `/obstacle_points_fov`, which feeds the `obstacle_layer` of both
-the global and the local costmap above the static map. The gate keeps only
-returns at or below the LiDAR plane (`fov_min/max_elevation_deg`, default
--90..0 deg) and inside +-135 deg of the forward axis
-(`fov_min/max_azimuth_deg`), so the rear quarter and overhead returns never
-reach a costmap while `/obstacle_points_live` keeps the full filtered cloud.
-Each costmap source keeps the 2D thresholds (0.05 m cells, 8 m range,
-0.5 s observation persistence); transient objects never modify the static map.
+published as `/obstacle_points_fov`, which feeds both costmaps above their
+static layers. The gate keeps elevations -90..20 deg and the full horizontal
+field of view by default. Both costmaps use a time-decaying voxel layer out to
+8 m. The local 2D obstacle layer marks within 1.2 m and raytraces up to 3.0 m,
+so a farther return can clear a near-field mark after a person moves away.
+Marks still need a clearing ray. Transient objects never modify the static map.
 
 All gate limits are exposed by `mid360_nav2_localization.launch.py`:
 `fov_filter_enabled`, `fov_obstacle_topic`, `fov_min_azimuth_deg`,
 `fov_max_azimuth_deg`, `fov_min_elevation_deg`, `fov_max_elevation_deg`,
 `fov_min_range`, `fov_max_range` and the limiting-frame orientation
-`fov_mount_roll_deg`, `fov_mount_pitch_deg`, `fov_mount_yaw_deg`. For example,
-`fov_max_azimuth_deg:=180.0 fov_min_azimuth_deg:=-180.0` restores a full-circle
-gate. `collision_monitor` keeps consuming the unfiltered
-`/obstacle_points_live`.
+`fov_mount_roll_deg`, `fov_mount_pitch_deg`, `fov_mount_yaw_deg`.
+`collision_monitor` keeps consuming the unfiltered
+`/obstacle_points_live` (before the field-of-view gate). It uses the scan's
+original timestamp. The chassis relay accepts `/cmd_vel_safe` from this monitor
+and outputs zero when the command, obstacle cloud or cloud transform is
+unavailable. The URDF stop zone defaults to 5 cm around the chassis plus 15 cm
+extra in front. Tune those distances with `collision_monitor_polygon_padding`
+and `collision_monitor_front_padding`. The directional costmap bumper slows
+from 0.90 m and stops translation at 0.45 m, measured from `base_footprint`.
 
 Only after the PCD alignment, TF direction, footprint, global/local costmaps and
 planned path are correct:
@@ -288,58 +274,33 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
   enable_motion:=true protocol_version:=v3 robot_version:=2.0
 ```
 
-Nav2 is limited to measured speeds of `0.30 m/s` in X, `0.10 m/s` in Y and
-`0.25 rad/s` in yaw. The lower lateral limit and stronger forward/path-alignment
-costs keep the front-mounted MID360 facing approximately along the direction of
-travel. The V2 bridge maps translation through direction-specific lookup tables,
-without an additional linear scale. The yaw raw
-command is multiplied by `0.538` because direct feedback showed an angular gain
-of about `1.86`. Translation below `0.02 m/s` is zero; other nonzero translation
-uses a `0.427` raw-command breakaway while the chassis is stationary.
-The bridge consumes Nav2's final `/cmd_vel` output so path tracking uses the
-open-loop velocity smoother and recovery commands also reach the chassis.
-The controller is Nav2's `nav2_mppi_controller::MPPIController` with the omni
-motion model. MPPI samples its default `2000` rollouts over `56` prediction
-steps, scores them with six critics and applies the cost-weighted average of the
-best candidates. A `temperature` of `0.25` sharpens that weighting so the
-lowest-cost rollout wins decisively instead of the controller blending
-near-equal candidates, and `gamma: 0.015` keeps the remaining jitter in check.
-Speed limits are `0.30 m/s` forward, `0.10 m/s` lateral and `0.25 rad/s` yaw, and
-`vx_min: 0.0` still rules out reverse trajectories. Humble's MPPI exposes no
-acceleration limits, so the former DWB `0.80 / 0.80 / 0.40` acceleration and
-deceleration envelope is enforced by the open-loop velocity smoother.
-`GoalCritic` (`25.0`) dominates inside `4.0 m` so the approach does not
-degenerate into an arc, while `PathFollowCritic` and `PathAlignCritic` keep the
-front of the robot facing the direction of travel. Fixed positive recovery spins
-are disabled. Rear-path alignment follows the shortest signed heading error after
-replanning, retaining its previous direction only inside a narrow `0.05 rad` tie
-region around pi. Lateral commands below `0.08 m/s` are converted into
-turn-then-forward motion at the hardware boundary:
-the chassis only stops for alignment above `0.35 rad`; otherwise it sends the
-command magnitude as forward speed while turning. The full `0.10 m/s` lateral command remains available when MPPI
-needs a decisive obstacle sidestep. Within `0.30 m` of the goal, a pure final
-yaw adjustment retains normal turn speed while the error exceeds `30 deg`, then
-uses the shortest signed error at `0.08 rad/s` for fine adjustment and stops
-inside the configured `0.10 rad` tolerance to avoid overshoot-driven oscillation.
-Global planning uses Smac 2D with a `4.0` traversal-cost multiplier. Both
-costmaps retain a `0.50 m` inflation radius with a slower `0.6` cost decay, and
-`ObstaclesCritic` adds a repulsion term on top of the costmap gradient, so an
-open detour is preferred over a shorter path along an obstacle whenever the map
-offers one.
-It publishes `/yaw_tracking_status` and logs the final-plan yaw, localization
-yaw, normalized yaw error, plus desired/raw/measured X, Y and yaw velocities.
-The bridge requests whole-robot software power once, when the first valid
-nonzero navigation command arrives. It never powers the whole robot off during
-normal stops, command timeouts, relocalization, localization/odometry faults or
-shutdown. Those paths send zero chassis velocity instead, while the serial
-layer's 250 ms command watchdog remains active. A localization jump holds zero
-velocity and permits one guarded automatic recovery between manual pose resets:
-alignment must remain converged and healthy, ten consecutive poses must remain
-continuous for at least five seconds, odometry must be fresh, and measured
-chassis speed must be stationary. A second jump stays latched until an accurate
-RViz **2D Pose Estimate** is supplied. Competing downstream `Teleop/cmd_vel`
-publishers remain latched until restart. The continuous-rotation watchdog re-arms
-only after the rotation request has stopped for five seconds.
+Smac 2D plans the path, and Regulated Pure Pursuit follows it. In
+`config/nav2_omni.yaml`, `approach_velocity_scaling_dist` starts slowing down
+with 2.0 m of path remaining, down to a minimum approach speed of 0.15 m/s.
+For a single goal, the tree keeps a valid path for the same goal during final
+alignment. Once path tracking stops, both trees require 0.5 s of fresh planar
+odometry below 0.025 m/s and 0.035 rad/s. They then use fresh TF to check that
+the robot is within 0.10 m and 10 degrees of the original goal. When changing
+the goal checker tolerances, also set `xy_tolerance` and `yaw_tolerance` on
+`SettleAndRetry` in both trees.
+
+If planning or tracking fails with motion enabled, the tree stops for 1 s
+before requesting a checked 0.15 m step at up to 0.14 m/s. It prefers moving
+away from a blocked side, or backing up for a frontal blockage. The relay
+requires fresh LiDAR, costmap and TF data, a clear near-field stop zone, and
+observed clearance along the swept chassis. It checks these conditions while
+moving and will not step again within 0.40 m of the previous step's start.
+After a step, Nav2 waits for braking and replans to the same goal. If
+planning or tracking fails and recovery cannot continue, the tree waits
+another 0.5 s before retrying. If the stopped goal pose is outside tolerance,
+it still waits 2 s. Both costmaps consume each LiDAR obstacle frame once so
+the voxel decay timer can expire even if a new frame is delayed.
+Canceling navigation also cancels an active recovery action.
+
+Normal tracking commands still pass through the velocity smoother and
+collision monitor. The relay requests software power at startup when enabled;
+missing commands or stale obstacle data produce zero chassis velocity, and
+the serial layer keeps its independent 250 ms command watchdog.
 
 For V3, the serial node requires a valid feedback frame before accepting the
 software-power request. It first copies the current pelvis, arm, waist and head
@@ -347,9 +308,9 @@ positions into the outgoing command and clears chassis velocity, joint velocity
 limits and torque commands so enabling navigation does not command a zero-pose
 jump.
 
-The live body-frame Patchwork++ separator uses the measured `0.15 m` sensor
+The live body-frame Patchwork++ separator uses the configured `0.18 m` sensor
 height, a `0.05-15.0 m` processing range, a `0.02 m` patch distance threshold,
-and a `0.10-1.80 m` obstacle-height window above the nominal floor, followed by
+and a `0.03-0.30 m` obstacle-height window above the nominal floor, followed by
 the field-of-view gate described above. Reflected noise removal is disabled
 because MID360 intensity is not on the scale assumed by the upstream default.
 Radius filtering defaults to `0.20 m` and two neighbors. If RViz shows real

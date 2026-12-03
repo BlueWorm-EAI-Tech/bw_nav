@@ -7,6 +7,7 @@
   ./points --timeout 600 点位名
 
 每次发送目标前会先取消该 Nav2 服务器上正在执行的所有导航目标。
+动作服务出现后，最多等待 120 秒让导航节点完成启动或自动恢复。
 每次导航只向 log/points.log 追加两行：出发时的“前往”和结束时的“成功/失败”。
 """
 from __future__ import annotations
@@ -27,7 +28,7 @@ LOG_FILE = WORKSPACE / "log/points.log"
 
 POSE_TIMEOUT_SEC = 120.0
 SERVER_TIMEOUT_SEC = 30.0
-DEFAULT_NAV_TIMEOUT_SEC = 1800.0
+NAVIGATOR_TIMEOUT_SEC = 120.0
 MAX_NAME_LENGTH = 64
 NAV_SUCCEEDED = 4
 
@@ -320,6 +321,44 @@ def spin_until(future, node, timeout: float, stopped) -> bool:
     return future.done()
 
 
+def wait_for_navigator(node, timeout: float, stopped) -> str | None:
+    """等待导航节点激活；动作服务在 inactive 状态下也可能已经可连接。"""
+    import rclpy
+    from lifecycle_msgs.msg import State
+    from lifecycle_msgs.srv import GetState
+
+    state_client = node.create_client(GetState, "/bt_navigator/get_state")
+    deadline = time.monotonic() + timeout
+    last_state = "未知"
+    try:
+        if not wait_for_service(state_client, node, timeout, stopped):
+            return "中断" if stopped() else "无法连接 /bt_navigator/get_state"
+        while time.monotonic() < deadline and not stopped():
+            future = state_client.call_async(GetState.Request())
+            remaining = max(0.0, deadline - time.monotonic())
+            if not spin_until(future, node, min(2.0, remaining), stopped):
+                future.cancel()
+            else:
+                try:
+                    response = future.result()
+                except Exception:
+                    response = None
+                if response is not None:
+                    state = response.current_state
+                    if state.id == State.PRIMARY_STATE_ACTIVE:
+                        return "中断" if stopped() else None
+                    last_state = state.label or str(state.id)
+            pause_deadline = min(deadline, time.monotonic() + 0.2)
+            while time.monotonic() < pause_deadline and not stopped():
+                rclpy.spin_once(node, timeout_sec=0.05)
+        if stopped():
+            return "中断"
+        return (f"Nav2 未就绪（/bt_navigator 状态={last_state}）；"
+                "请检查导航启动终端中 lifecycle_manager_navigation 的错误")
+    finally:
+        node.destroy_client(state_client)
+
+
 def cancel_goal(goal_handle, node) -> None:
     import rclpy
 
@@ -332,7 +371,7 @@ def cancel_goal(goal_handle, node) -> None:
         rclpy.spin_once(node, timeout_sec=0.05)
 
 
-def run_navigation(target: dict, timeout: float):
+def run_navigation(target: dict, timeout: float | None):
     """发送目标并等待结果，返回 (Nav2 状态码或 None, 失败说明或 None)。"""
     import rclpy
     from action_msgs.srv import CancelGoal
@@ -365,6 +404,12 @@ def run_navigation(target: dict, timeout: float):
             return None, "中断" if stopped else "无法连接 /navigate_to_pose"
         if stopped:
             return None, "中断"
+
+        print("等待 /bt_navigator 激活……", flush=True)
+        readiness_error = wait_for_navigator(
+            node, NAVIGATOR_TIMEOUT_SEC, lambda: stopped)
+        if readiness_error:
+            return None, readiness_error
 
         if not wait_for_service(cancel_client, node, SERVER_TIMEOUT_SEC,
                                 lambda: stopped):
@@ -404,9 +449,9 @@ def run_navigation(target: dict, timeout: float):
 
         print("目标已被接受，等待导航结果……", flush=True)
         result_future = goal_handle.get_result_async()
-        deadline = time.monotonic() + timeout
-        while (not result_future.done() and time.monotonic() < deadline
-               and not stopped):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while (not result_future.done() and not stopped
+               and (deadline is None or time.monotonic() < deadline)):
             rclpy.spin_once(node, timeout_sec=0.1)
         if result_future.done():
             result = result_future.result()
@@ -435,7 +480,7 @@ def run_navigation(target: dict, timeout: float):
             signal.signal(sig, handler)
 
 
-def navigate_mode(name: str, timeout: float) -> int:
+def navigate_mode(name: str, timeout: float | None) -> int:
     try:
         points = load_points(POINTS_FILE)
     except PointsError as exc:
@@ -483,15 +528,14 @@ def main(argv=None) -> int:
         description="保存命名点位，或前往已保存的点位")
     parser.add_argument("name", nargs="?", help="要前往的点位名称；省略则记录当前位姿")
     parser.add_argument("--timeout", type=float,
-                        default=DEFAULT_NAV_TIMEOUT_SEC,
-                        help=f"等待导航结果的最长秒数（默认 {DEFAULT_NAV_TIMEOUT_SEC:.0f}）")
+                        help="等待导航结果的最长秒数（默认一直等待）")
     args = parser.parse_args(argv)
     ensure_ros_environment()
     try:
         if args.name is None:
             return record_mode()
         name = validate_name(args.name)
-        if not math.isfinite(args.timeout) or args.timeout <= 0:
+        if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
             print("错误：--timeout 必须是大于零的秒数", file=sys.stderr)
             return 1
         return navigate_mode(name, args.timeout)

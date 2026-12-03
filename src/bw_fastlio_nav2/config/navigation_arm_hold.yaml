@@ -1,0 +1,8 @@
+/**:
+  ros__parameters:
+    # Fixed navigation pose captured from V3 feedback at 1794992917.839649677 (Unix seconds).
+    # Joint order 1-7, radians. Sent once; serial approaches this pose after power-on.
+    left_joint_positions_rad: [-8.623024768894538e-05, 4.494084350881167e-06, 0.17647820711135864, 1.3788199424743652, -5.992112619424006e-06, -4.700063436757773e-05, 9.765270806383342e-05]
+    right_joint_positions_rad: [-9.549929382046685e-05, 4.494084350881167e-06, 0.013401360251009464, 1.3788199424743652, 1.3856760233466048e-05, -4.700063436757773e-05, -0.00047300237929448485]
+    # Maximum joint speed while approaching/holding this pose (V3).
+    arm_velocity_limit_rad_s: 0.3

@@ -1,13 +1,13 @@
 // Rebuilds a 3D consistency map from PGO keyframe scans.
 //
 // Pipeline:
-//   pass A  transform every scan into the world frame, clip by height, and
+//   pass A  remove robot returns in body coordinates, transform into the world
+//           frame, clip by height, and
 //           accumulate per-coarse-cell point covariance to estimate surface
 //           normals (C6 height clip + normal model for C7)
 //   pass B  transform the scans again, weight each point by its incidence angle
 //           against the local normal, and accumulate weighted voxel centroids
 //   merge   drop voxels seen by too few scans, emit the weighted centroid
-//   FreeDOM replay vetoes dynamic voxels before writing the PCD
 //
 // Both passes are multi-threaded (C4): scans are distributed dynamically and
 // each worker owns a private accumulator that is merged afterwards.
@@ -19,9 +19,6 @@
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
 
-#include "bw_fastlio_nav2/freedom_mask.hpp"
-#include "bw_fastlio_nav2/keyframe_pose_file.hpp"
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -30,10 +27,10 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <mutex>
-#include <unordered_set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -56,6 +53,13 @@ struct Config {
   double voxel_size = 0.05;
   double max_range = 60.0;
   int min_observations = 2;
+
+  // Scans are saved in IMU/body coordinates. Match the MID360 published-cloud
+  // self filter before any world transform, including on older recordings.
+  bool self_filter = true;
+  double self_min_x = -0.50, self_max_x = 0.17;
+  double self_min_y = -0.35, self_max_y = 0.35;
+  double self_min_z = -0.25, self_max_z = 0.25;
 
   // C6: height clip in the world frame of the PGO poses.
   double z_min = -0.60;
@@ -113,6 +117,7 @@ struct Counters {
   std::size_t scans = 0;
   std::size_t points = 0;
   std::size_t dropped_non_finite = 0;
+  std::size_t dropped_self = 0;
   std::size_t dropped_range = 0;
   std::size_t dropped_height = 0;
   std::size_t dropped_incidence = 0;
@@ -131,9 +136,14 @@ void print_usage() {
       << "Usage: rebuild_pgo_consistent_map --scans-directory Scans "
          "--poses optimized_poses_batch.txt --output map_consistent.pcd\n"
       << "\nVoxel / observation filter:\n"
-      << "  [--voxel-size 0.05]         output voxel edge; FreeDOM requires 0.05 m\n"
+      << "  [--voxel-size 0.05]         output voxel edge, metres\n"
       << "  [--min-observations 2]      minimum number of keyframes per voxel\n"
       << "  [--max-range 60]            drop points beyond this sensor range\n"
+      << "\nRobot self filter (IMU/body frame, before pose transform):\n"
+      << "  [--self-filter true|false]  enabled by default for the MID360 robot\n"
+      << "  [--self-min-x -0.50] [--self-max-x 0.17]\n"
+      << "  [--self-min-y -0.35] [--self-max-y 0.35]\n"
+      << "  [--self-min-z -0.25] [--self-max-z 0.25]\n"
       << "\nHeight clip (world frame of the PGO poses):\n"
       << "  [--z-min -0.60] [--z-max 2.50]\n"
       << "\nIncidence weighting (grazing observations lose weight):\n"
@@ -143,7 +153,6 @@ void print_usage() {
       << "  [--max-incidence-deg 88]    hard reject beyond this incidence angle\n"
       << "  [--full-weight-deg 60]      full weight at or below this angle\n"
       << "  [--min-weight 0.10]         floor applied to the incidence weight\n"
-      << "\nFreeDOM runs automatically with the stock MID360 LiDAR-to-IMU transform.\n"
       << "\nExecution:\n"
       << "  [--threads 0]               0 uses all hardware threads\n";
 }
@@ -164,6 +173,24 @@ Config parse_args(int argc, char **argv) {
       config.max_range = std::stod(require_value(argc, argv, i));
     } else if (arg == "--min-observations") {
       config.min_observations = std::stoi(require_value(argc, argv, i));
+    } else if (arg == "--self-filter") {
+      const auto value = require_value(argc, argv, i);
+      if (value != "true" && value != "false") {
+        throw std::runtime_error("--self-filter must be true or false");
+      }
+      config.self_filter = value == "true";
+    } else if (arg == "--self-min-x") {
+      config.self_min_x = std::stod(require_value(argc, argv, i));
+    } else if (arg == "--self-max-x") {
+      config.self_max_x = std::stod(require_value(argc, argv, i));
+    } else if (arg == "--self-min-y") {
+      config.self_min_y = std::stod(require_value(argc, argv, i));
+    } else if (arg == "--self-max-y") {
+      config.self_max_y = std::stod(require_value(argc, argv, i));
+    } else if (arg == "--self-min-z") {
+      config.self_min_z = std::stod(require_value(argc, argv, i));
+    } else if (arg == "--self-max-z") {
+      config.self_max_z = std::stod(require_value(argc, argv, i));
     } else if (arg == "--z-min") {
       config.z_min = std::stod(require_value(argc, argv, i));
     } else if (arg == "--z-max") {
@@ -198,11 +225,16 @@ Config parse_args(int argc, char **argv) {
       config.min_observations < 1) {
     throw std::runtime_error("invalid filter configuration");
   }
-  if (config.voxel_size != 0.05) {
-    throw std::runtime_error("FreeDOM requires --voxel-size 0.05");
-  }
   if (!(config.z_min < config.z_max)) {
     throw std::runtime_error("--z-min must be smaller than --z-max");
+  }
+  const double lower[] = {config.self_min_x, config.self_min_y, config.self_min_z};
+  const double upper[] = {config.self_max_x, config.self_max_y, config.self_max_z};
+  for (int axis = 0; axis < 3; ++axis) {
+    if (!std::isfinite(lower[axis]) || !std::isfinite(upper[axis]) ||
+        lower[axis] >= upper[axis]) {
+      throw std::runtime_error("self-filter bounds must be finite and min < max");
+    }
   }
   if (config.normal_voxel_size < config.voxel_size) {
     throw std::runtime_error("--normal-voxel-size must be >= --voxel-size");
@@ -227,120 +259,36 @@ Config parse_args(int argc, char **argv) {
   return config;
 }
 
-Eigen::Isometry3d checked_transform(const bw_fastlio_nav2::KeyframePoseRow &row,
-                                    const std::filesystem::path &path) {
-  Eigen::Isometry3d transform = Eigen::Isometry3d::Identity();
-  for (int i = 0; i < 3; ++i) {
-    for (int j = 0; j < 4; ++j) transform.matrix()(i, j) = row.matrix[4 * i + j];
+std::vector<Eigen::Matrix4f> load_poses(const std::filesystem::path &path) {
+  std::ifstream input(path);
+  if (!input) throw std::runtime_error("cannot open pose file: " + path.string());
+
+  std::vector<Eigen::Matrix4f> poses;
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.empty()) continue;
+    std::istringstream stream(line);
+    Eigen::Matrix4f pose = Eigen::Matrix4f::Identity();
+    for (int row = 0; row < 3; ++row) {
+      for (int column = 0; column < 4; ++column) {
+        if (!(stream >> pose(row, column))) {
+          throw std::runtime_error("invalid 3x4 pose line in " + path.string());
+        }
+      }
+    }
+    poses.push_back(pose);
   }
-  if (!(transform.linear().transpose() * transform.linear())
-           .isApprox(Eigen::Matrix3d::Identity(), 1e-4) ||
-      std::abs(transform.linear().determinant() - 1.0) > 1e-4 ||
-      !transform.matrix().cast<float>().allFinite()) {
-    throw std::runtime_error("invalid rigid 3x4 transform in " + path.string() +
-                             ":" + std::to_string(row.line));
-  }
-  return transform;
+  if (poses.empty()) throw std::runtime_error("pose file is empty: " + path.string());
+  return poses;
 }
 
 std::filesystem::path scan_path(
-    const std::filesystem::path &directory, std::uint64_t id) {
+    const std::filesystem::path &directory, std::size_t index) {
   std::ostringstream name;
   name.width(6);
   name.fill('0');
-  name << id << ".pcd";
+  name << index << ".pcd";
   return directory / name.str();
-}
-
-struct MatchedScan {
-  std::filesystem::path path;
-  Eigen::Matrix4f pose;
-};
-
-bool load_scan(const std::filesystem::path &path, Cloud &scan) {
-  std::error_code error;
-  if (!std::filesystem::is_regular_file(path, error) || error ||
-      std::filesystem::file_size(path, error) == 0 || error) {
-    return false;
-  }
-  try {
-    return pcl::io::loadPCDFile<Point>(path.string(), scan) == 0 && !scan.empty();
-  } catch (const pcl::IOException &) {
-    return false;
-  }
-}
-
-Eigen::Isometry3d mid360_body_from_lidar() {
-  // Match FAST_LIO/config/mid360.yaml: fixed factory R and T for the built-in IMU.
-  Eigen::Isometry3d transform = Eigen::Isometry3d::Identity();
-  transform.translation() = Eigen::Vector3d(-0.011, -0.02329, 0.04412);
-  return transform;
-}
-
-std::vector<MatchedScan> replay_freedom(bw_fastlio_nav2::FreedomMask &mask,
-                                        const Config &config) {
-  const auto poses = bw_fastlio_nav2::read_keyframe_poses(config.poses_path);
-  std::unordered_set<std::string> unposed_scans;
-  for (const auto &entry : std::filesystem::directory_iterator(config.scans_directory)) {
-    const auto stem = entry.path().stem().string();
-    if (entry.path().extension() == ".pcd" && !stem.empty() &&
-        stem.find_first_not_of("0123456789") == std::string::npos &&
-        entry.is_regular_file()) {
-      unposed_scans.insert(entry.path().filename().string());
-    }
-  }
-
-  // The parser sorts indexed rows by ID. Replay and both rebuild passes use
-  // exactly the same matched set; a missing pair never shifts later matches.
-  std::vector<MatchedScan> matches;
-  matches.reserve(poses.rows.size());
-  std::size_t unusable = 0;
-  for (const auto &row : poses.rows) {
-    auto path = scan_path(config.scans_directory, row.id);
-    unposed_scans.erase(path.filename().string());
-    const auto pose = checked_transform(row, config.poses_path);
-    Cloud scan;
-    if (!load_scan(path, scan)) {
-      const auto message = "missing, unreadable or empty FreeDOM scan: " + path.string();
-      if (!poses.indexed) throw std::runtime_error(message);
-      if (++unusable <= 10) std::cerr << "Warning: skipping " << message << '\n';
-      continue;
-    }
-    mask.integrate(scan, pose);
-    matches.push_back({std::move(path), pose.matrix().cast<float>()});
-  }
-  if (matches.empty()) throw std::runtime_error("No usable scan/pose pairs for FreeDOM");
-  mask.finalize();
-  if (!unposed_scans.empty() || unusable) {
-    std::cerr << "Warning: FreeDOM matched " << matches.size() << "/" << poses.rows.size()
-              << " batch poses; skipped " << unposed_scans.size()
-              << " numbered scans without batch poses and " << unusable
-              << " batch poses without a readable scan.\n";
-  }
-  return matches;
-}
-
-void save_freedom_map(const std::filesystem::path &path, const Cloud &output) {
-  // Stage next to the destination to keep rename atomic. A failed write
-  // must not truncate an existing localization map.
-  std::string temp_dir = (path.parent_path() / ".freedom-map-XXXXXX").string();
-  if (!::mkdtemp(temp_dir.data())) {
-    throw std::runtime_error("cannot create temporary output directory: " + temp_dir);
-  }
-  const auto temp = std::filesystem::path(temp_dir) / "map.pcd";
-  try {
-    if (pcl::io::savePCDFileBinary(temp.string(), output) != 0) {
-      throw std::runtime_error("failed to write candidate PCD: " + path.string());
-    }
-    std::filesystem::rename(temp, path);
-  } catch (...) {
-    std::error_code ignored;
-    std::filesystem::remove(temp, ignored);
-    std::filesystem::remove(temp_dir, ignored);
-    throw;
-  }
-  std::error_code ignored;
-  std::filesystem::remove(temp_dir, ignored);
 }
 
 VoxelKey make_key(const Eigen::Vector3d &point, double leaf) {
@@ -389,16 +337,25 @@ void parallel_over_scans(std::size_t scan_count, std::size_t worker_count, Fn &&
   if (error) std::rethrow_exception(error);
 }
 
-enum class Reject { kNone, kNonFinite, kRange, kHeight };
+enum class Reject { kNone, kNonFinite, kSelf, kRange, kHeight };
 
-// Translates one scan point into the world frame and applies the range and
-// height gates.
-Reject project_point(const Point &point, const Eigen::Matrix4f &pose, double z_min,
-                     double z_max, double max_range_squared,
+// Reject robot returns in the scan's body frame, then transform into the world
+// frame and apply the height gate. Never carve other scans along the trajectory.
+Reject project_point(const Point &point, const Eigen::Matrix4f &pose,
+                     const Config &config, double max_range_squared,
                      Eigen::Vector3d &world) {
   if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
       !std::isfinite(point.z)) {
     return Reject::kNonFinite;
+  }
+  if (config.self_filter &&
+      point.x >= static_cast<float>(config.self_min_x) &&
+      point.x <= static_cast<float>(config.self_max_x) &&
+      point.y >= static_cast<float>(config.self_min_y) &&
+      point.y <= static_cast<float>(config.self_max_y) &&
+      point.z >= static_cast<float>(config.self_min_z) &&
+      point.z <= static_cast<float>(config.self_max_z)) {
+    return Reject::kSelf;
   }
   const double range_squared = static_cast<double>(point.x) * point.x +
                                static_cast<double>(point.y) * point.y +
@@ -406,7 +363,7 @@ Reject project_point(const Point &point, const Eigen::Matrix4f &pose, double z_m
   if (range_squared > max_range_squared) return Reject::kRange;
   const Eigen::Vector3f local(point.x, point.y, point.z);
   world = (pose.topLeftCorner<3, 3>() * local + pose.block<3, 1>(0, 3)).cast<double>();
-  if (world.z() < z_min || world.z() > z_max) return Reject::kHeight;
+  if (world.z() < config.z_min || world.z() > config.z_max) return Reject::kHeight;
   return Reject::kNone;
 }
 
@@ -417,6 +374,9 @@ void account_reject(Counters &counters, Reject reject) {
       break;
     case Reject::kRange:
       ++counters.dropped_range;
+      break;
+    case Reject::kSelf:
+      ++counters.dropped_self;
       break;
     case Reject::kHeight:
       ++counters.dropped_height;
@@ -461,23 +421,33 @@ std::unordered_map<VoxelKey, Eigen::Vector3d, VoxelKeyHash> estimate_normals(
 int main(int argc, char **argv) {
   try {
     const Config config = parse_args(argc, argv);
-    const auto started = std::chrono::steady_clock::now();
-    bw_fastlio_nav2::FreedomMask freedom(mid360_body_from_lidar());
-    const auto matches = replay_freedom(freedom, config);
-    const int thread_count = resolve_threads(config, matches.size());
+    const auto poses = load_poses(config.poses_path);
+    // A partial keyframe set is not a valid reconstruction. Check before any
+    // processing or output write so an existing map survives this failure.
+    for (std::size_t index = 0; index < poses.size(); ++index) {
+      const auto path = scan_path(config.scans_directory, index);
+      if (!std::filesystem::is_regular_file(path)) {
+        throw std::runtime_error("missing required scan: " + path.string());
+      }
+    }
+    const int thread_count = resolve_threads(config, poses.size());
     const double max_range_squared = config.max_range * config.max_range;
     const std::size_t worker_count = static_cast<std::size_t>(thread_count);
+    const auto started = std::chrono::steady_clock::now();
 
     // ---- pass A: height clip + surface normals ------------------------------
     std::vector<std::unordered_map<VoxelKey, NormalCell, VoxelKeyHash>> normal_parts(
         worker_count);
     std::vector<Counters> pass_a(worker_count);
-    parallel_over_scans(matches.size(), worker_count,
+    parallel_over_scans(poses.size(), worker_count,
                         [&](std::size_t scan_index, std::size_t worker) {
-      const auto &path = matches[scan_index].path;
+      const auto path = scan_path(config.scans_directory, scan_index);
+      if (!std::filesystem::is_regular_file(path)) {
+        throw std::runtime_error("missing required scan: " + path.string());
+      }
       Cloud scan;
-      if (!load_scan(path, scan)) {
-        throw std::runtime_error("matched scan became unreadable: " + path.string());
+      if (pcl::io::loadPCDFile<Point>(path.string(), scan) != 0) {
+        throw std::runtime_error("failed to load scan: " + path.string());
       }
       auto &counters = pass_a[worker];
       ++counters.scans;
@@ -486,7 +456,7 @@ int main(int argc, char **argv) {
       for (const auto &point : scan) {
         Eigen::Vector3d world;
         const Reject reject =
-            project_point(point, matches[scan_index].pose, config.z_min, config.z_max,
+            project_point(point, poses[scan_index], config,
                           max_range_squared, world);
         if (reject != Reject::kNone) {
           account_reject(counters, reject);
@@ -511,6 +481,7 @@ int main(int argc, char **argv) {
       pass_a_total.scans += pass_a[worker].scans;
       pass_a_total.points += pass_a[worker].points;
       pass_a_total.dropped_non_finite += pass_a[worker].dropped_non_finite;
+      pass_a_total.dropped_self += pass_a[worker].dropped_self;
       pass_a_total.dropped_range += pass_a[worker].dropped_range;
       pass_a_total.dropped_height += pass_a[worker].dropped_height;
     }
@@ -528,23 +499,26 @@ int main(int argc, char **argv) {
     std::vector<std::unordered_map<VoxelKey, VoxelStats, VoxelKeyHash>> voxel_parts(
         worker_count);
     std::vector<Counters> pass_b(worker_count);
-    parallel_over_scans(matches.size(), worker_count,
+    parallel_over_scans(poses.size(), worker_count,
                         [&](std::size_t scan_index, std::size_t worker) {
-      const auto &path = matches[scan_index].path;
+      const auto path = scan_path(config.scans_directory, scan_index);
+      if (!std::filesystem::is_regular_file(path)) {
+        throw std::runtime_error("missing required scan: " + path.string());
+      }
       Cloud scan;
-      if (!load_scan(path, scan)) {
-        throw std::runtime_error("matched scan became unreadable: " + path.string());
+      if (pcl::io::loadPCDFile<Point>(path.string(), scan) != 0) {
+        throw std::runtime_error("failed to load scan: " + path.string());
       }
       auto &counters = pass_b[worker];
       ++counters.scans;
       counters.points += scan.size();
       auto &grid = voxel_parts[worker];
-      const Eigen::Matrix4f &pose = matches[scan_index].pose;
+      const Eigen::Matrix4f &pose = poses[scan_index];
       const Eigen::Vector3d origin = pose.block<3, 1>(0, 3).cast<double>();
       const int scan_id = static_cast<int>(scan_index);
       for (const auto &point : scan) {
         Eigen::Vector3d world;
-        const Reject reject = project_point(point, pose, config.z_min, config.z_max,
+        const Reject reject = project_point(point, pose, config,
                                             max_range_squared, world);
         if (reject != Reject::kNone) {
           account_reject(counters, reject);
@@ -596,6 +570,7 @@ int main(int argc, char **argv) {
       pass_b_total.scans += pass_b[worker].scans;
       pass_b_total.points += pass_b[worker].points;
       pass_b_total.dropped_non_finite += pass_b[worker].dropped_non_finite;
+      pass_b_total.dropped_self += pass_b[worker].dropped_self;
       pass_b_total.dropped_range += pass_b[worker].dropped_range;
       pass_b_total.dropped_height += pass_b[worker].dropped_height;
       pass_b_total.dropped_incidence += pass_b[worker].dropped_incidence;
@@ -604,12 +579,8 @@ int main(int argc, char **argv) {
     voxel_parts.clear();
 
     // ---- emit ---------------------------------------------------------------
-    if (pass_a_total.scans != matches.size() || pass_b_total.scans != matches.size()) {
-      throw std::runtime_error("scans disappeared during FreeDOM reconstruction");
-    }
     Cloud output;
     output.reserve(voxels.size());
-    std::size_t dropped_dynamic = 0;
     for (const auto &[key, stats] : voxels) {
       (void)key;
       if (stats.observation_count < config.min_observations ||
@@ -623,10 +594,6 @@ int main(int argc, char **argv) {
       point.z = static_cast<float>(centroid.z());
       point.intensity =
           static_cast<float>(stats.intensity_weighted_sum / stats.weight_sum);
-      if (freedom.removes(point)) {
-        ++dropped_dynamic;
-        continue;
-      }
       output.push_back(point);
     }
     // Sort so the output does not depend on worker scheduling: the merge order
@@ -646,17 +613,18 @@ int main(int argc, char **argv) {
     if (!config.output_path.parent_path().empty()) {
       std::filesystem::create_directories(config.output_path.parent_path());
     }
-    save_freedom_map(config.output_path, output);
-    std::cout << "FreeDOM: replayed " << matches.size() << " keyframes, removed "
-              << dropped_dynamic << " output voxels\n";
+    if (pcl::io::savePCDFileBinary(config.output_path.string(), output) != 0) {
+      throw std::runtime_error("failed to write: " + config.output_path.string());
+    }
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
     std::cout << "PGO consistency map\n"
-              << "  scans            " << pass_b_total.scans << "/" << matches.size()
+              << "  scans            " << pass_b_total.scans << "/" << poses.size()
               << '\n'
               << "  input_points     " << pass_b_total.points << '\n'
               << "  dropped_nonfinite " << pass_b_total.dropped_non_finite << '\n'
+              << "  dropped_self     " << pass_b_total.dropped_self << '\n'
               << "  dropped_range    " << pass_b_total.dropped_range << '\n'
               << "  dropped_height   " << pass_b_total.dropped_height << '\n'
               << "  dropped_grazing  " << pass_b_total.dropped_incidence << '\n'
@@ -668,6 +636,11 @@ int main(int argc, char **argv) {
               << config.min_observations << ")\n"
               << "  voxel            " << config.voxel_size << " m\n"
               << "  height           [" << config.z_min << ", " << config.z_max
+              << "] m\n"
+              << "  self_filter      " << (config.self_filter ? "on" : "off")
+              << " body XYZ=[" << config.self_min_x << ", " << config.self_max_x
+              << "] [" << config.self_min_y << ", " << config.self_max_y
+              << "] [" << config.self_min_z << ", " << config.self_max_z
               << "] m\n"
               << "  incidence        reject > " << config.max_incidence_deg
               << " deg, full weight <= " << config.full_weight_deg

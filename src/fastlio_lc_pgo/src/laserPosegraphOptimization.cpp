@@ -9,7 +9,6 @@
  * Ported from roscpp/tf to rclcpp/tf2. The GTSAM/PCL/ScanContext logic itself is
  * unchanged from the original - only the ROS I/O layer was translated.
  */
-#include <algorithm>
 #include <fstream>
 #include <filesystem>
 #include <sstream>
@@ -18,20 +17,15 @@
 #include <math.h>
 #include <vector>
 #include <mutex>
+#include <shared_mutex>
+#include <cstdint>
+#include <limits>
 #include <queue>
 #include <thread>
 #include <atomic>
 #include <iostream>
 #include <string>
 #include <optional>
-#include <cerrno>
-#include <cstdlib>
-#include <limits>
-#include <locale>
-#include <stdexcept>
-#include <system_error>
-#include <utility>
-#include <unistd.h>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -85,6 +79,7 @@
 #include "aloam_velodyne/tic_toc.h"
 
 #include "scancontext/Scancontext.h"
+#include "fastlio_lc_pgo/batch_output.hpp"
 
 using namespace gtsam;
 
@@ -102,6 +97,12 @@ std::queue<std::pair<int, int> > scLoopICPBuf;
 
 std::mutex mBuf;
 std::mutex mKF;
+// Normal workers can run concurrently. The batch service takes an exclusive
+// lock while draining work and copying a consistent graph/keyframe snapshot.
+std::shared_mutex mSession;
+std::int64_t syncToleranceNs = 0;
+std::uint64_t droppedOdom = 0, droppedCloud = 0;
+std::string sessionSaveError;
 
 double timeLaserOdometry = 0.0;
 double timeLaser = 0.0;
@@ -113,14 +114,14 @@ std::vector<pcl::PointCloud<PointType>::Ptr> keyframeLaserClouds;
 std::vector<Pose6D> keyframePoses;
 std::vector<Pose6D> keyframePosesUpdated;
 std::vector<double> keyframeTimes;
-int recentIdxUpdated = 0;
+std::atomic<int> recentIdxUpdated{0};
 // for loop closure detection
 std::map<int, int> loopIndexContainer; // existing loop pairs
 pcl::KdTreeFLANN<pcl::PointXYZ>::Ptr kdtreeHistoryKeyPoses(new pcl::KdTreeFLANN<pcl::PointXYZ>());
 rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pubLoopConstraintEdge;
 
 gtsam::NonlinearFactorGraph gtSAMgraph;
-bool gtSAMgraphMade = false;
+std::atomic<bool> gtSAMgraphMade{false};
 gtsam::Values initialEstimate;
 gtsam::ISAM2 *isam;
 gtsam::Values isamCurrentEstimate;
@@ -190,6 +191,7 @@ double vizPathFrequency;
 double speedFactor;
 rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLoopScanLocalRegisted;
 double loopFitnessScoreThreshold;
+double icpMaxCorrespondenceDistance = 3.0;
 
 rclcpp::Node::SharedPtr g_node;
 std::shared_ptr<tf2_ros::TransformBroadcaster> g_tf_broadcaster;
@@ -222,6 +224,8 @@ void saveOdometryVerticesKITTIformat(std::string _filename)
 {
     // ref from gtsam's original code "dataset.cpp"
     std::fstream stream(_filename.c_str(), std::fstream::out);
+    stream << std::setprecision(std::numeric_limits<double>::max_digits10);
+    std::lock_guard<std::mutex> keyframe_lock(mKF);
     for(const auto& _pose6d: keyframePoses) {
         gtsam::Pose3 pose = Pose6DtoGTSAMPose3(_pose6d);
         Point3 t = pose.translation();
@@ -246,6 +250,7 @@ bool saveOptimizedVerticesKITTIformat(gtsam::Values _estimates, std::string _fil
         RCLCPP_ERROR(g_node->get_logger(), "failed to open %s for writing", _filename.c_str());
         return false;
     }
+    stream << std::setprecision(std::numeric_limits<double>::max_digits10);
 
     for(const auto& key_value: _estimates) {
         auto p = dynamic_cast<const GenericValue<Pose3>*>(&key_value.value);
@@ -267,73 +272,11 @@ bool saveOptimizedVerticesKITTIformat(gtsam::Values _estimates, std::string _fil
     return stream.good();
 }
 
-// Batch trajectories carry original graph keys; the live KITTI writers above
-// intentionally stay headerless and keep their existing 12-column format.
-static void saveBatchPoses(const gtsam::Values &estimates, const std::string &path)
-{
-    std::ostringstream stream;
-    stream.exceptions(std::ios::badbit | std::ios::failbit);
-    stream.imbue(std::locale::classic());
-    stream << "# keyframe_id r11 r12 r13 tx r21 r22 r23 ty r31 r32 r33 tz\n"
-           << std::dec << std::setprecision(std::numeric_limits<double>::max_digits10);
-    bool hasPose = false;
-    for (const auto &keyValue : estimates) {
-        const auto *p = dynamic_cast<const gtsam::GenericValue<gtsam::Pose3> *>(&keyValue.value);
-        if (!p) continue;
-
-        const auto r = p->value().rotation().matrix();
-        const auto t = p->value().translation();
-        if (!r.allFinite() || !t.allFinite()) {
-            throw std::runtime_error("non-finite batch pose for key " + std::to_string(keyValue.key));
-        }
-        stream << keyValue.key;
-        for (int row = 0; row < 3; ++row) {
-            stream << ' ' << r(row, 0) << ' ' << r(row, 1) << ' ' << r(row, 2) << ' ' << t(row);
-        }
-        stream << '\n';
-        hasPose = true;
-    }
-    if (!hasPose) {
-        throw std::runtime_error("batch estimate contains no Pose3 values");
-    }
-
-    const std::string data = stream.str();
-    std::string temp = path + ".tmp.XXXXXX";
-    const int fd = ::mkstemp(temp.data());
-    if (fd < 0) {
-        throw std::system_error(errno, std::generic_category(), "create temporary batch pose file");
-    }
-
-    // A sibling temporary file keeps rename atomic, and checking write, sync
-    // and close before rename leaves any previous complete export intact.
-    bool fdOpen = true;
-    try {
-        for (std::size_t offset = 0; offset < data.size();) {
-            const std::size_t chunk = std::min(data.size() - offset, std::size_t{1 << 20});
-            const ssize_t n = ::write(fd, data.data() + offset, chunk);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) {
-                throw std::system_error(n < 0 ? errno : EIO, std::generic_category(), "write batch poses");
-            }
-            offset += static_cast<std::size_t>(n);
-        }
-        if (::fsync(fd) != 0) {
-            throw std::system_error(errno, std::generic_category(), "sync batch pose file");
-        }
-        fdOpen = false;  // On Linux close releases the fd even if it reports an error.
-        if (::close(fd) != 0) {
-            throw std::system_error(errno, std::generic_category(), "close batch pose file");
-        }
-        std::filesystem::rename(temp, path);
-    } catch (...) {
-        if (fdOpen) ::close(fd);
-        ::unlink(temp.c_str());
-        throw;
-    }
-}
-
-// PCL's PCD writer can throw or return a nonzero status when writing fails.
-// Guard both so mapping continues and the batch service does not report success.
+// PCL's PCD writer throws pcl::IOException when the target file cannot be
+// opened (missing directory, permissions, full disk, a directory removed while
+// the node is running). Uncaught, that throw terminates the whole mapping node,
+// so every PCD write goes through this guard: log once per failing path and
+// keep mapping instead of aborting.
 bool savePcdSafe(const std::string &path, const pcl::PointCloud<PointType> &cloud)
 {
     try {
@@ -341,19 +284,12 @@ bool savePcdSafe(const std::string &path, const pcl::PointCloud<PointType> &clou
         if (!parent.empty()) {
             std::filesystem::create_directories(parent);
         }
-        const int result = pcl::io::savePCDFileBinary(path, cloud);
-        if (result != 0) {
-            throw std::runtime_error("PCD writer returned " + std::to_string(result));
-        }
+        if (pcl::io::savePCDFileBinary(path, cloud) != 0)
+            throw std::runtime_error("PCD writer returned an error");
         return true;
     } catch (const std::exception &e) {
-        static thread_local std::string last_failed_path;
-        if (last_failed_path != path) {
-            last_failed_path = path;
-            RCLCPP_ERROR(g_node->get_logger(),
-                "failed to write %s: %s (mapping continues)",
-                path.c_str(), e.what());
-        }
+        RCLCPP_ERROR(g_node->get_logger(),
+            "failed to write %s: %s (mapping continues)", path.c_str(), e.what());
         return false;
     }
 }
@@ -525,7 +461,7 @@ void updatePoses(void)
     // Store a count, not the last index. All visualization loops use '<', so
     // subtracting one omitted the newest keyframe and published empty odometry
     // for a one-keyframe graph.
-    recentIdxUpdated = int(keyframePosesUpdated.size());
+    recentIdxUpdated = int(isamCurrentEstimate.size());
 
     mtxRecentPose.unlock();
 } // updatePoses
@@ -636,8 +572,28 @@ gtsam::Pose3 doICPVirtualRelative( int _loop_kf_idx, int _curr_kf_idx )
     // parse pointclouds
     pcl::PointCloud<PointType>::Ptr cureKeyframeCloud(new pcl::PointCloud<PointType>());
     pcl::PointCloud<PointType>::Ptr targetKeyframeCloud(new pcl::PointCloud<PointType>());
-    loopFindNearKeyframes(cureKeyframeCloud, _curr_kf_idx, 0);
-    loopFindNearKeyframes(targetKeyframeCloud, _loop_kf_idx, historyKeyframeSearchNum);
+    Pose6D currPoseCopy, loopPoseCopy;
+    {
+        // The clouds and the relative constraint must use the same pose
+        // snapshot even if online iSAM updates poses while ICP is running.
+        std::lock_guard<std::mutex> keyframe_lock(mKF);
+        currPoseCopy = keyframePosesUpdated.at(_curr_kf_idx);
+        loopPoseCopy = keyframePosesUpdated.at(_loop_kf_idx);
+        *cureKeyframeCloud = *local2global(keyframeLaserClouds.at(_curr_kf_idx), currPoseCopy);
+        for (int offset = -historyKeyframeSearchNum; offset <= historyKeyframeSearchNum; ++offset) {
+            const int index = _loop_kf_idx + offset;
+            if (index < 0 || index >= static_cast<int>(keyframeLaserClouds.size())) continue;
+            *targetKeyframeCloud += *local2global(keyframeLaserClouds[index], keyframePosesUpdated[index]);
+        }
+    }
+    for (const auto& cloud : {cureKeyframeCloud, targetKeyframeCloud}) {
+        pcl::PointCloud<PointType> filtered;
+        downSizeFilterICP.setInputCloud(cloud);
+        downSizeFilterICP.filter(filtered);
+        *cloud = std::move(filtered);
+    }
+    if (cureKeyframeCloud->size() < 3 || targetKeyframeCloud->size() < 3)
+        return gtsam::Pose3::Identity();
 
     // loop verification
     sensor_msgs::msg::PointCloud2 cureKeyframeCloudMsg;
@@ -652,7 +608,7 @@ gtsam::Pose3 doICPVirtualRelative( int _loop_kf_idx, int _curr_kf_idx )
 
     // ICP Settings
     pcl::IterativeClosestPoint<PointType, PointType> icp;
-    icp.setMaxCorrespondenceDistance(150);
+    icp.setMaxCorrespondenceDistance(icpMaxCorrespondenceDistance);
     icp.setMaximumIterations(100);
     icp.setTransformationEpsilon(1e-6);
     icp.setEuclideanFitnessEpsilon(1e-6);
@@ -681,14 +637,6 @@ gtsam::Pose3 doICPVirtualRelative( int _loop_kf_idx, int _curr_kf_idx )
     Eigen::Affine3f correctionLidarFrame;
     correctionLidarFrame = icp.getFinalTransformation();
 
-    // keyframePosesUpdated is rewritten by updatePoses() from process_isam;
-    // take a copy under the keyframe lock instead of reading it unlocked.
-    Pose6D currPoseCopy, loopPoseCopy;
-    mKF.lock();
-    currPoseCopy = keyframePosesUpdated[_curr_kf_idx];
-    loopPoseCopy = keyframePosesUpdated[_loop_kf_idx];
-    mKF.unlock();
-
     Eigen::Affine3f tWrong = Pose6dToAffine3f(currPoseCopy);
 
     Eigen::Affine3f tCorrect = correctionLidarFrame * tWrong;
@@ -699,162 +647,170 @@ gtsam::Pose3 doICPVirtualRelative( int _loop_kf_idx, int _curr_kf_idx )
     return poseFrom.between(poseTo);
 } // doICPVirtualRelative
 
-void process_pg()
+// Called by process_pg under a shared session lock, or by the batch service
+// under the exclusive lock. Returns false only when no matched pair remains.
+bool processOneFrame()
 {
-    while(rclcpp::ok())
+    nav_msgs::msg::Odometry::SharedPtr odometry;
+    sensor_msgs::msg::PointCloud2::SharedPtr cloud;
     {
-		while ( !odometryBuf.empty() && !fullResBuf.empty() )
-        {
-            //
-            // pop and check keyframe is or not
-            //
-			mBuf.lock();
-            while (!odometryBuf.empty() && stampToSec(odometryBuf.front()->header.stamp) < stampToSec(fullResBuf.front()->header.stamp))
+        std::lock_guard<std::mutex> buffer_lock(mBuf);
+        while (!odometryBuf.empty() && !fullResBuf.empty()) {
+            const auto odom_ns = rclcpp::Time(odometryBuf.front()->header.stamp).nanoseconds();
+            const auto cloud_ns = rclcpp::Time(fullResBuf.front()->header.stamp).nanoseconds();
+            if (odom_ns < cloud_ns - syncToleranceNs) {
                 odometryBuf.pop();
-            if (odometryBuf.empty())
-            {
-                mBuf.unlock();
+                ++droppedOdom;
+            } else if (cloud_ns < odom_ns - syncToleranceNs) {
+                fullResBuf.pop();
+                ++droppedCloud;
+            } else {
+                odometry = odometryBuf.front(); odometryBuf.pop();
+                cloud = fullResBuf.front(); fullResBuf.pop();
                 break;
             }
-
-            // Time equal check
-            timeLaserOdometry = stampToSec(odometryBuf.front()->header.stamp);
-            timeLaser = stampToSec(fullResBuf.front()->header.stamp);
-
-            laserCloudFullRes->clear();
-            pcl::PointCloud<PointType>::Ptr thisKeyFrame(new pcl::PointCloud<PointType>());
-            pcl::fromROSMsg(*fullResBuf.front(), *thisKeyFrame);
-            fullResBuf.pop();
-
-            Pose6D pose_curr = getOdom(odometryBuf.front());
-            odometryBuf.pop();
-
-            // find nearest gps
-            double eps = 0.1; // find a gps topic arrived within eps second
-            while (!gpsBuf.empty()) {
-                auto thisGPS = gpsBuf.front();
-                auto thisGPSTime = stampToSec(thisGPS->header.stamp);
-                if( abs(thisGPSTime - timeLaserOdometry) < eps ) {
-                    currGPS = thisGPS;
-                    hasGPSforThisKF = true;
-                    break;
-                } else {
-                    hasGPSforThisKF = false;
-                }
-                gpsBuf.pop();
-            }
-            mBuf.unlock();
-
-            //
-            // Select against the last accepted keyframe. Accumulating absolute
-            // frame-to-frame deltas turns stationary estimator jitter into
-            // artificial motion and duplicate keyframes/loop edges.
-            //
-            if (keyframePoses.empty()) {
-                isNowKeyFrame = true;
-            } else {
-                const Pose6D dtf = diffTransformation(keyframePoses.back(), pose_curr);
-                const double delta_translation =
-                    std::sqrt(dtf.x * dtf.x + dtf.y * dtf.y + dtf.z * dtf.z);
-                const double delta_rotation =
-                    std::sqrt(dtf.roll * dtf.roll + dtf.pitch * dtf.pitch +
-                              dtf.yaw * dtf.yaw);
-                isNowKeyFrame = delta_translation >= keyframeMeterGap ||
-                                delta_rotation >= keyframeRadGap;
-            }
-
-            if( ! isNowKeyFrame )
-                continue;
-
-            if( !gpsOffsetInitialized ) {
-                if(hasGPSforThisKF) { // if the very first frame
-                    gpsAltitudeInitOffset = currGPS->altitude;
-                    gpsOffsetInitialized = true;
-                }
-            }
-
-            //
-            // Save data and Add consecutive node
-            //
-            pcl::PointCloud<PointType>::Ptr thisKeyFrameDS(new pcl::PointCloud<PointType>());
-            downSizeFilterScancontext.setInputCloud(thisKeyFrame);
-            downSizeFilterScancontext.filter(*thisKeyFrameDS);
-
-            mKF.lock();
-            keyframeLaserClouds.push_back(thisKeyFrameDS);
-            keyframePoses.push_back(pose_curr);
-            {
-                // publish keyframe id
-                std_msgs::msg::Header keyFrameHeader;
-                keyFrameHeader.stamp = g_node->now();
-                pubKeyFramesId->publish(keyFrameHeader);
-            }
-            keyframePosesUpdated.push_back(pose_curr); // init
-            keyframeTimes.push_back(timeLaserOdometry);
-
-            scManager.makeAndSaveScancontextAndKeys(*thisKeyFrameDS);
-
-            laserCloudMapPGORedraw = true;
-            mKF.unlock();
-
-            const int prev_node_idx = keyframePoses.size() - 2;
-            const int curr_node_idx = keyframePoses.size() - 1; // because cpp starts with 0
-            if( ! gtSAMgraphMade /* prior node */) {
-                const int init_node_idx = 0;
-                gtsam::Pose3 poseOrigin = Pose6DtoGTSAMPose3(keyframePoses.at(init_node_idx));
-
-                mtxPosegraph.lock();
-                {
-                    // prior factor
-                    gtSAMgraph.add(gtsam::PriorFactor<gtsam::Pose3>(init_node_idx, poseOrigin, priorNoise));
-                    initialEstimate.insert(init_node_idx, poseOrigin);
-                }
-                mtxPosegraph.unlock();
-
-                gtSAMgraphMade = true;
-
-                cout << "posegraph prior node " << init_node_idx << " added" << endl;
-            } else /* consecutive node (and odom factor) after the prior added */ {
-                gtsam::Pose3 poseFrom = Pose6DtoGTSAMPose3(keyframePoses.at(prev_node_idx));
-                gtsam::Pose3 poseTo = Pose6DtoGTSAMPose3(keyframePoses.at(curr_node_idx));
-
-                mtxPosegraph.lock();
-                {
-                    // odom factor
-                    gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(prev_node_idx, curr_node_idx, poseFrom.between(poseTo), odomNoise));
-
-                    // gps factor
-                    if(hasGPSforThisKF) {
-                        double curr_altitude_offseted = currGPS->altitude - gpsAltitudeInitOffset;
-                        mtxRecentPose.lock();
-                        gtsam::Point3 gpsConstraint(recentOptimizedX, recentOptimizedY, curr_altitude_offseted);
-                        mtxRecentPose.unlock();
-                        gtSAMgraph.add(gtsam::GPSFactor(curr_node_idx, gpsConstraint, robustGPSNoise));
-                        cout << "GPS factor added at node " << curr_node_idx << endl;
-                    }
-                    initialEstimate.insert(curr_node_idx, poseTo);
-                }
-                mtxPosegraph.unlock();
-
-                if(curr_node_idx % 100 == 0)
-                    cout << "posegraph odom node " << curr_node_idx << " added." << endl;
-            }
-
-            // save utility
-            std::string curr_node_idx_str = padZeros(curr_node_idx);
-            savePcdSafe(pgScansDirectory + curr_node_idx_str + ".pcd", *thisKeyFrame); // scan
-            pgTimeSaveStream << timeLaser << std::endl; // path
+            RCLCPP_WARN_THROTTLE(g_node->get_logger(), *g_node->get_clock(), 5000,
+                "Unmatched input dropped: odometry=%llu cloud=%llu (tolerance %.6f s)",
+                static_cast<unsigned long long>(droppedOdom),
+                static_cast<unsigned long long>(droppedCloud), syncToleranceNs * 1e-9);
         }
-
-        // ps.
-        // scan context detector is running in another thread (in constant Hz, e.g., 1 Hz)
-        // pub path and point cloud in another thread
-
-        // wait (must required for running the while loop)
-        std::chrono::milliseconds dura(2);
-        std::this_thread::sleep_for(dura);
+        if (!odometry || !cloud) return false;
+        timeLaserOdometry = stampToSec(odometry->header.stamp);
+        timeLaser = stampToSec(cloud->header.stamp);
+        hasGPSforThisKF = false;
+        while (!gpsBuf.empty()) {
+            const auto gps_time = stampToSec(gpsBuf.front()->header.stamp);
+            if (std::abs(gps_time - timeLaserOdometry) < 0.1) {
+                currGPS = gpsBuf.front();
+                hasGPSforThisKF = true;
+                break;
+            }
+            if (gps_time > timeLaserOdometry) break;
+            gpsBuf.pop();
+        }
     }
-} // process_pg
+    pcl::PointCloud<PointType>::Ptr thisKeyFrame(new pcl::PointCloud<PointType>());
+    pcl::fromROSMsg(*cloud, *thisKeyFrame);
+    if (thisKeyFrame->empty()) {
+        RCLCPP_WARN(g_node->get_logger(), "Empty matched cloud skipped");
+        return true;
+    }
+    Pose6D pose_curr = getOdom(odometry);
+
+    //
+    // Select against the last accepted keyframe. Accumulating absolute
+    // frame-to-frame deltas turns stationary estimator jitter into
+    // artificial motion and duplicate keyframes/loop edges.
+    //
+    if (keyframePoses.empty()) {
+        isNowKeyFrame = true;
+    } else {
+        const Pose6D dtf = diffTransformation(keyframePoses.back(), pose_curr);
+        const double delta_translation =
+            std::sqrt(dtf.x * dtf.x + dtf.y * dtf.y + dtf.z * dtf.z);
+        const double delta_rotation =
+            std::sqrt(dtf.roll * dtf.roll + dtf.pitch * dtf.pitch +
+                      dtf.yaw * dtf.yaw);
+        isNowKeyFrame = delta_translation >= keyframeMeterGap ||
+                        delta_rotation >= keyframeRadGap;
+    }
+
+    if( ! isNowKeyFrame )
+        return true;
+
+    if( !gpsOffsetInitialized ) {
+        if(hasGPSforThisKF) { // if the very first frame
+            gpsAltitudeInitOffset = currGPS->altitude;
+            gpsOffsetInitialized = true;
+        }
+    }
+
+    //
+    // Save data and Add consecutive node
+    //
+    pcl::PointCloud<PointType>::Ptr thisKeyFrameDS(new pcl::PointCloud<PointType>());
+    downSizeFilterScancontext.setInputCloud(thisKeyFrame);
+    downSizeFilterScancontext.filter(*thisKeyFrameDS);
+
+    mKF.lock();
+    keyframeLaserClouds.push_back(thisKeyFrameDS);
+    keyframePoses.push_back(pose_curr);
+    {
+        // publish keyframe id
+        std_msgs::msg::Header keyFrameHeader;
+        keyFrameHeader.stamp = g_node->now();
+        pubKeyFramesId->publish(keyFrameHeader);
+    }
+    keyframePosesUpdated.push_back(pose_curr); // init
+    keyframeTimes.push_back(timeLaserOdometry);
+
+    scManager.makeAndSaveScancontextAndKeys(*thisKeyFrameDS);
+
+    laserCloudMapPGORedraw = true;
+    mKF.unlock();
+
+    const int prev_node_idx = keyframePoses.size() - 2;
+    const int curr_node_idx = keyframePoses.size() - 1; // because cpp starts with 0
+    if( ! gtSAMgraphMade /* prior node */) {
+        const int init_node_idx = 0;
+        gtsam::Pose3 poseOrigin = Pose6DtoGTSAMPose3(keyframePoses.at(init_node_idx));
+
+        mtxPosegraph.lock();
+        {
+            // prior factor
+            gtSAMgraph.add(gtsam::PriorFactor<gtsam::Pose3>(init_node_idx, poseOrigin, priorNoise));
+            initialEstimate.insert(init_node_idx, poseOrigin);
+        }
+        mtxPosegraph.unlock();
+
+        gtSAMgraphMade = true;
+
+        cout << "posegraph prior node " << init_node_idx << " added" << endl;
+    } else /* consecutive node (and odom factor) after the prior added */ {
+        gtsam::Pose3 poseFrom = Pose6DtoGTSAMPose3(keyframePoses.at(prev_node_idx));
+        gtsam::Pose3 poseTo = Pose6DtoGTSAMPose3(keyframePoses.at(curr_node_idx));
+
+        mtxPosegraph.lock();
+        {
+            // odom factor
+            gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(prev_node_idx, curr_node_idx, poseFrom.between(poseTo), odomNoise));
+
+            // gps factor
+            if(hasGPSforThisKF) {
+                double curr_altitude_offseted = currGPS->altitude - gpsAltitudeInitOffset;
+                mtxRecentPose.lock();
+                gtsam::Point3 gpsConstraint(recentOptimizedX, recentOptimizedY, curr_altitude_offseted);
+                mtxRecentPose.unlock();
+                gtSAMgraph.add(gtsam::GPSFactor(curr_node_idx, gpsConstraint, robustGPSNoise));
+                cout << "GPS factor added at node " << curr_node_idx << endl;
+            }
+            initialEstimate.insert(curr_node_idx, poseTo);
+        }
+        mtxPosegraph.unlock();
+
+        if(curr_node_idx % 100 == 0)
+            cout << "posegraph odom node " << curr_node_idx << " added." << endl;
+    }
+
+    // save utility
+    std::string curr_node_idx_str = padZeros(curr_node_idx);
+    if (!savePcdSafe(pgScansDirectory + curr_node_idx_str + ".pcd", *thisKeyFrame))
+        sessionSaveError = "a keyframe scan could not be saved";
+    pgTimeSaveStream << timeLaser << std::endl; // path
+    if (!pgTimeSaveStream.good()) sessionSaveError = "keyframe timestamps could not be saved";
+    return true;
+}
+
+void process_pg()
+{
+    while (rclcpp::ok()) {
+        while (rclcpp::ok()) {
+            std::shared_lock<std::shared_mutex> session_lock(mSession);
+            if (!processOneFrame()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
 
 void performSCLoopClosure(void)
 {
@@ -988,6 +944,7 @@ void process_lcd(void)
     while (rclcpp::ok())
     {
         rate.sleep();
+        std::shared_lock<std::shared_mutex> session_lock(mSession);
         // keyframePoses / keyframeTimes / keyframePosesUpdated are pushed back
         // (and therefore reallocated) by process_pg and rewritten by updatePoses
         // while this thread reads them; without the lock a reallocation here
@@ -999,29 +956,34 @@ void process_lcd(void)
     }
 } // process_lcd
 
+bool processOneLoop()
+{
+    std::pair<int, int> loop_idx_pair;
+    {
+        std::lock_guard<std::mutex> buffer_lock(mBuf);
+        if (scLoopICPBuf.empty()) return false;
+        if (scLoopICPBuf.size() > 30)
+            RCLCPP_WARN(g_node->get_logger(), "Loop ICP queue contains %zu candidates",
+                        scLoopICPBuf.size());
+        loop_idx_pair = scLoopICPBuf.front();
+        scLoopICPBuf.pop();
+    }
+    auto relative_pose = doICPVirtualRelative(loop_idx_pair.first, loop_idx_pair.second);
+    if (!relative_pose.equals(gtsam::Pose3::Identity())) {
+        std::lock_guard<std::mutex> graph_lock(mtxPosegraph);
+        gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(
+            loop_idx_pair.second, loop_idx_pair.first, relative_pose, robustLoopNoise));
+    }
+    return true;
+}
+
 void process_icp(void)
 {
     while(rclcpp::ok())
     {
-		while ( !scLoopICPBuf.empty() )
-        {
-            if( scLoopICPBuf.size() > 30 ) {
-                RCLCPP_WARN(g_node->get_logger(), "Too many loop closure candidates to be ICPed is waiting ... Do process_lcd less frequently (adjust loopClosureFrequency)");
-            }
-
-            mBuf.lock();
-            std::pair<int, int> loop_idx_pair = scLoopICPBuf.front();
-            scLoopICPBuf.pop();
-            mBuf.unlock();
-
-            const int prev_node_idx = loop_idx_pair.first;
-            const int curr_node_idx = loop_idx_pair.second;
-            auto relative_pose = doICPVirtualRelative(prev_node_idx, curr_node_idx);
-            if( !relative_pose.equals( gtsam::Pose3::Identity() )) {
-                mtxPosegraph.lock();
-                gtSAMgraph.add(gtsam::BetweenFactor<gtsam::Pose3>(curr_node_idx, prev_node_idx, relative_pose, robustLoopNoise));
-                mtxPosegraph.unlock();
-            }
+        while (rclcpp::ok()) {
+            std::shared_lock<std::shared_mutex> session_lock(mSession);
+            if (!processOneLoop()) break;
         }
 
         // wait (must required for running the while loop)
@@ -1049,6 +1011,7 @@ void process_isam(void)
     while (rclcpp::ok()) {
         rate.sleep();
         if( gtSAMgraphMade ) {
+            std::shared_lock<std::shared_mutex> session_lock(mSession);
             mtxPosegraph.lock();
             runISAM2opt();
             mtxPosegraph.unlock();
@@ -1088,38 +1051,57 @@ void pubMap(void)
 // via the /pgo_batch_optimize service once a session is done. process_isam()
 // only ever runs iSAM2's incremental update (good enough given data seen so
 // far); ISAM2 internally retains every factor it has been given, so
-// getFactorsUnsafe() hands back the submitted factors. Include the pending
-// factors and initial values in the same snapshot so a batch Levenberg-
-// Marquardt solve can cover the whole registered graph without updating iSAM2.
-// Writes optimized_poses_batch.txt with explicit keys (does not touch the
-// live optimized_poses.txt) and rebuilds+saves a map from the batch poses.
+// getFactorsUnsafe() hands back the complete NonlinearFactorGraph built over
+// the whole run, which a batch Levenberg-Marquardt solve can then optimize
+// as a single global problem instead of walking through it causally.
+// Writes optimized_poses_batch.txt (does not touch the live
+// optimized_poses.txt) and rebuilds+saves a map from the batch poses.
 void batchOptimizeHandler(
     const std::shared_ptr<std_srvs::srv::Trigger::Request> /*request*/,
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
-    const std::string posesPath = save_directory + "optimized_poses_batch.txt";
-    const std::string mapPath = save_directory + "map_batch.pcd";
-    bool posesSaved = false;
+    response->success = false;
     try {
         gtsam::NonlinearFactorGraph fullGraph;
         gtsam::Values initial;
+        std::vector<pcl::PointCloud<PointType>::Ptr> clouds;
+        std::size_t drained_frames = 0, drained_loops = 0;
+        std::uint64_t dropped_odom = 0, dropped_cloud = 0;
         {
-            std::lock_guard<std::mutex> lock(mtxPosegraph);
-            fullGraph = isam->getFactorsUnsafe();
-            initial = isam->calculateEstimate();
-            fullGraph.push_back(gtSAMgraph.begin(), gtSAMgraph.end());
-            // process_isam submits and clears both pending containers under
-            // this lock. A pending initial value must be for a new key.
-            for (const auto &keyValue : std::as_const(initialEstimate)) {
-                if (initial.exists(keyValue.key)) {
-                    throw std::runtime_error("pending initial value duplicates iSAM2 key " +
-                                             std::to_string(keyValue.key));
-                }
-                initial.insert(keyValue.key, keyValue.value);
+            // Finish in-flight work, then stop workers from changing this
+            // session until queued input/loops and pending factors are drained.
+            std::unique_lock<std::shared_mutex> session_lock(mSession);
+            while (processOneFrame()) ++drained_frames;
+            if (!sessionSaveError.empty()) throw std::runtime_error(sessionSaveError);
+            {
+                std::lock_guard<std::mutex> keyframe_lock(mKF);
+                performRSLoopClosure();  // include the final keyframe in detection
             }
-        }
-        if (fullGraph.empty() || initial.empty()) {
-            throw std::runtime_error("pose graph is empty, nothing to optimize");
+            while (processOneLoop()) ++drained_loops;
+            {
+                std::lock_guard<std::mutex> graph_lock(mtxPosegraph);
+                if (!gtSAMgraph.empty() || !initialEstimate.empty()) runISAM2opt();
+                fullGraph = isam->getFactorsUnsafe();
+                initial = isam->calculateEstimate();
+            }
+            if (fullGraph.empty() || initial.empty())
+                throw std::runtime_error("Pose graph is empty, nothing to optimize");
+            {
+                std::lock_guard<std::mutex> keyframe_lock(mKF);
+                if (initial.size() != keyframeLaserClouds.size())
+                    throw std::runtime_error("graph/keyframe count mismatch at batch snapshot");
+                clouds = keyframeLaserClouds;
+            }
+            for (std::size_t index = 0; index < clouds.size(); ++index) {
+                const auto path = pgScansDirectory + padZeros(static_cast<int>(index)) + ".pcd";
+                if (!std::filesystem::is_regular_file(path))
+                    throw std::runtime_error("missing required keyframe scan: " + path);
+            }
+            pgTimeSaveStream.flush();
+            if (!pgTimeSaveStream.good())
+                throw std::runtime_error("keyframe timestamps could not be saved");
+            dropped_odom = droppedOdom;
+            dropped_cloud = droppedCloud;
         }
 
         const double initialError = fullGraph.error(initial);
@@ -1127,74 +1109,52 @@ void batchOptimizeHandler(
         params.setVerbosityLM("SUMMARY");
         params.setMaxIterations(100);
         gtsam::LevenbergMarquardtOptimizer optimizer(fullGraph, initial, params);
-        const gtsam::Values batchEstimate = optimizer.optimize();
+        gtsam::Values batchEstimate = optimizer.optimize();
         const double finalError = fullGraph.error(batchEstimate);
-
-        // The session directory can disappear while the node is running.
-        std::filesystem::create_directories(save_directory);
-        saveBatchPoses(batchEstimate, posesPath);
-        posesSaved = true;
+        if (!std::isfinite(initialError) || !std::isfinite(finalError) ||
+            finalError > initialError + 1e-6 * std::max(1.0, initialError))
+            throw std::runtime_error("batch optimization produced an invalid/worse graph error");
 
         pcl::PointCloud<PointType>::Ptr batchMap(new pcl::PointCloud<PointType>());
-        std::size_t mapped = 0;
-        std::size_t missingClouds = 0;
-        {
-            std::lock_guard<std::mutex> lock(mKF);
-            // Keyframe clouds are indexed by the original numeric key. Do not
-            // use the number of estimates as a bound on those sparse keys.
-            for (const auto &keyValue : batchEstimate) {
-                const auto *p = dynamic_cast<const gtsam::GenericValue<gtsam::Pose3> *>(&keyValue.value);
-                if (!p) continue;
-
-                const gtsam::Key key = keyValue.key;
-                if (key >= keyframeLaserClouds.size() || !keyframeLaserClouds[key] ||
-                    keyframeLaserClouds[key]->empty()) {
-                    ++missingClouds;
-                    continue;
-                }
-                const auto &pose = p->value();
-                Pose6D p6{};
-                p6.x = pose.translation().x();
-                p6.y = pose.translation().y();
-                p6.z = pose.translation().z();
-                p6.roll = pose.rotation().roll();
-                p6.pitch = pose.rotation().pitch();
-                p6.yaw = pose.rotation().yaw();
-                *batchMap += *local2global(keyframeLaserClouds[key], p6);
-                ++mapped;
-            }
+        const auto n = clouds.size();
+        for (std::size_t node_idx = 0; node_idx < n; ++node_idx) {
+            const auto& pose = batchEstimate.at<gtsam::Pose3>(node_idx);
+            Pose6D p6;
+            p6.x = pose.translation().x();
+            p6.y = pose.translation().y();
+            p6.z = pose.translation().z();
+            p6.roll = pose.rotation().roll();
+            p6.pitch = pose.rotation().pitch();
+            p6.yaw = pose.rotation().yaw();
+            p6.seq = node_idx;
+            *batchMap += *local2global(clouds[node_idx], p6);
         }
-        if (batchMap->empty()) {
-            throw std::runtime_error(mapPath + ": no batch pose has a nonempty keyframe cloud");
-        }
-
-        pcl::VoxelGrid<PointType> batchFilter; // private: see g_mapVizFilterSize
+        pcl::VoxelGrid<PointType> batchFilter;
         batchFilter.setLeafSize(g_mapVizFilterSize, g_mapVizFilterSize, g_mapVizFilterSize);
         batchFilter.setInputCloud(batchMap);
         batchFilter.filter(*batchMap);
-        if (!savePcdSafe(mapPath, *batchMap)) {
-            throw std::runtime_error("could not write " + mapPath);
-        }
+        if (batchMap->empty()) throw std::runtime_error("batch map is empty");
+
+        fastlio_lc_pgo::BatchOutput output(save_directory);
+        if (!saveOptimizedVerticesKITTIformat(batchEstimate, output.poses().string()))
+            throw std::runtime_error("optimized batch poses could not be written");
+        if (!savePcdSafe(output.map().string(), *batchMap))
+            throw std::runtime_error("batch map could not be written");
+        output.commit();
 
         std::ostringstream msg;
-        msg << "Batch LM re-optimization done over " << (mapped + missingClouds) << " keyframes. "
+        msg << "Batch LM re-optimization done over " << n << " keyframes. "
             << "Graph error " << initialError << " -> " << finalError << ". "
-            << "Poses: " << posesPath << ", map (" << mapped << " keyframes): " << mapPath;
-        if (missingClouds != 0) {
-            msg << " (WARNING: no nonempty keyframe cloud for " << missingClouds << " pose(s); skipped in map)";
-        }
+            << "Drained input pairs=" << drained_frames << ", loop candidates=" << drained_loops
+            << "; unmatched dropped odometry=" << dropped_odom << ", cloud=" << dropped_cloud << ". "
+            << "Poses: " << save_directory << "optimized_poses_batch.txt, "
+            << "map: " << save_directory << "map_batch.pcd";
         response->success = true;
         response->message = msg.str();
-        if (missingClouds != 0) {
-            RCLCPP_WARN(g_node->get_logger(), "%s", response->message.c_str());
-        } else {
-            RCLCPP_INFO(g_node->get_logger(), "%s", response->message.c_str());
-        }
-    } catch (const std::exception &e) {
-        response->success = false;
-        response->message = "Batch optimization/export failed: " + std::string(e.what()) +
-            (posesSaved ? "; batch poses were saved to " : "; batch poses were not updated at ") + posesPath;
-        RCLCPP_WARN(g_node->get_logger(), "%s", response->message.c_str());
+        RCLCPP_INFO(g_node->get_logger(), "%s", response->message.c_str());
+    } catch (const std::exception& error) {
+        response->message = std::string("Batch optimization/export failed: ") + error.what();
+        RCLCPP_ERROR(g_node->get_logger(), "%s", response->message.c_str());
     }
 }
 
@@ -1283,6 +1243,20 @@ int main(int argc, char **argv)
     graphUpdateTimes = g_node->get_parameter("graphUpdateTimes").as_int();
     g_node->declare_parameter<double>("loopFitnessScoreThreshold", 0.3);
     loopFitnessScoreThreshold = g_node->get_parameter("loopFitnessScoreThreshold").as_double();
+    g_node->declare_parameter<double>("icp_max_correspondence_distance", 3.0);
+    icpMaxCorrespondenceDistance = g_node->get_parameter("icp_max_correspondence_distance").as_double();
+    g_node->declare_parameter<double>("sync_tolerance_sec", 0.0);
+    const double sync_tolerance = g_node->get_parameter("sync_tolerance_sec").as_double();
+    if (!std::isfinite(icpMaxCorrespondenceDistance) || icpMaxCorrespondenceDistance <= 0.0 ||
+        !std::isfinite(sync_tolerance) || sync_tolerance < 0.0 || sync_tolerance >= 0.05) {
+        RCLCPP_FATAL(g_node->get_logger(),
+            "ICP distance must be finite and positive; sync_tolerance_sec must be in [0, 0.05)");
+        rclcpp::shutdown();
+        return 4;
+    }
+    syncToleranceNs = static_cast<std::int64_t>(std::llround(sync_tolerance * 1e9));
+    RCLCPP_INFO(g_node->get_logger(), "Input sync tolerance=%.6f s, ICP correspondence distance=%.3f m",
+                sync_tolerance, icpMaxCorrespondenceDistance);
 
     g_node->declare_parameter<double>("speedFactor", 1.0);
     speedFactor = g_node->get_parameter("speedFactor").as_double();

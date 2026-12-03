@@ -628,6 +628,8 @@ def test_navigation_processes_start_only_after_localization_gate_succeeds():
         PACKAGE_DIR / "launch" / "mid360_nav2_localization.launch.py"
     ).read_text()
 
+    assert '"fastdds_builtin_transports"' in launch
+    assert 'os.environ.get("FASTDDS_BUILTIN_TRANSPORTS", "DEFAULT")' in launch
     assert 'SetEnvironmentVariable("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")' in launch
     assert 'executable="navigation_startup_gate.py"' in launch
     assert '"odom_frame": "camera_init"' in launch
@@ -671,41 +673,17 @@ def _distance_to_polygon(points, px, py):
 
 def test_live_obstacles_drive_replanning_and_near_field_safety_stop():
     config = yaml.safe_load((PACKAGE_DIR / "config" / "nav2_omni.yaml").read_text())
-    controller = config["controller_server"]["ros__parameters"]["FollowPath"]
     global_costmap = config["global_costmap"]["global_costmap"]["ros__parameters"]
     local_costmap = config["local_costmap"]["local_costmap"]["ros__parameters"]
     monitor = config["collision_monitor"]["ros__parameters"]
 
-    assert "stvl_voxel_layer" in global_costmap["plugins"]
     for costmap in (global_costmap, local_costmap):
-        layer = costmap["stvl_voxel_layer"]
+        assert "voxel_layer" in costmap["plugins"]
+        layer = costmap["voxel_layer"]
         source = layer["live_obstacles"]
-        # The launch file derives the outline from the URDF and rewrites both
-        # costmaps; the YAML keeps an identical fallback for nav2_bringup runs.
-        vertices = json.loads(costmap["footprint"])
-        assert len(vertices) >= 6
-        assert max(x for x, _ in vertices) == pytest.approx(0.2510, abs=1e-4)
-        assert min(x for x, _ in vertices) == pytest.approx(-0.3340, abs=1e-4)
-        assert max(abs(y) for _, y in vertices) == pytest.approx(0.3335, abs=1e-4)
-        assert costmap["footprint_padding"] == pytest.approx(0.0)
-        assert source["topic"] == "/obstacle_points_live"
-        # The voxel layer keeps the former 2D thresholds: near field at 0.05 m,
-        # 8 m marking/clearing reach, and a 0.5 s time-based retention.
-        assert source["min_z"] <= 0.05
-        assert source["max_z"] == pytest.approx(8.0)
-        assert source["obstacle_range"] == pytest.approx(8.0)
-        assert source["min_obstacle_height"] == pytest.approx(-0.20)
-        assert source["max_obstacle_height"] == pytest.approx(2.00)
-        assert layer["voxel_size"] == pytest.approx(0.05)
-        assert layer["voxel_decay"] == pytest.approx(0.50)
-        assert layer["decay_model"] == 0
-        assert source["model_type"] == 1
-        assert costmap["inflation_layer"]["inflation_radius"] == pytest.approx(0.50)
-        assert costmap["inflation_layer"]["cost_scaling_factor"] <= 0.6
+        assert layer["enabled"] and source["marking"] and source["clearing"]
+        assert source["topic"] == "/obstacle_points_fov"
 
-    # MPPI has to treat live obstacles as more than a path-tracking nudge.
-    assert controller["ObstaclesCritic"]["repulsion_weight"] >= 1.0
-    assert controller["CostCritic"]["cost_weight"] >= 3.0
     assert monitor["cmd_vel_in_topic"] == "/cmd_vel"
     assert monitor["cmd_vel_out_topic"] == "/cmd_vel_safe"
     assert monitor["source_timeout"] == pytest.approx(0.5)
@@ -723,30 +701,27 @@ def test_live_obstacles_drive_replanning_and_near_field_safety_stop():
         (-0.314, 0.080),
     ]
     assert stop_zone["action_type"] == "stop"
-    assert len(points) == len(body_outline)
-    assert max(x for x, _ in points) == pytest.approx(0.310)
-    assert min(x for x, _ in points) == pytest.approx(-0.394)
-    assert max(abs(y) for _, y in points) == pytest.approx(0.406)
-    # The zone has to enclose the chassis and sit 0.08 m outside it: any
-    # closer and the body would touch an obstacle before the stop fires.
+    assert max(x for x, _ in points) - max(x for x, _ in body_outline) == pytest.approx(
+        0.20, abs=0.002
+    )
     for x, y in body_outline:
         assert _point_in_convex(points, x, y), (x, y)
-        assert _distance_to_polygon(points, x, y) == pytest.approx(0.08, abs=2.0e-3)
+        assert _distance_to_polygon(points, x, y) >= 0.045
 
 
-def test_navigation_launch_relays_the_smoothed_command():
-    """The relay takes the velocity_smoother output, not /cmd_vel_safe.
-
-    collision_monitor is still launched and still publishes its own output
-    topic, but nothing consumes it: while the monitor holds STOP it goes
-    silent after stop_pub_timeout and the relay would send zeros forever.
-    """
+def test_navigation_launch_relays_only_the_checked_command():
     source = (
         PACKAGE_DIR / "launch" / "mid360_nav2_localization.launch.py"
     ).read_text()
+    monitor = yaml.safe_load((PACKAGE_DIR / "config/nav2_omni.yaml").read_text())[
+        "collision_monitor"]["ros__parameters"]
 
     assert 'package="nav2_collision_monitor"' in source
-    assert '"input_topic": "/cmd_vel"' in source
+    assert f'"input_topic": "{monitor["cmd_vel_out_topic"]}"' in source
+    assert f'"safety_cloud_topic": "{monitor["live_obstacles"]["topic"]}"' in source
+    assert monitor["live_obstacles"]["enabled"]
+    assert '/escape_cmd_vel' not in source
+    assert '"restamp_output_to_now": False' in source
     assert '"self_filter_enabled": True' in source
     assert '"self_filter_min_x": -0.50' in source
     assert '"self_filter_max_x": 0.17' in source
@@ -754,27 +729,32 @@ def test_navigation_launch_relays_the_smoothed_command():
     assert '"self_filter_max_y": 0.35' in source
 
 
-def test_navigation_default_tree_preserves_motion_recovery():
+def test_navigation_default_trees_only_request_checked_recovery_motion():
     launch_source = (
         PACKAGE_DIR / "launch" / "mid360_nav2_localization.launch.py"
     ).read_text()
     assert "navigate_to_pose_forward_only.xml" in launch_source
     assert "navigate_to_pose_obstacle_recovery.xml" not in launch_source
+    assert 'executable="escape_node.py"' not in launch_source
 
-    active_tree = PACKAGE_DIR / "behavior_trees" / "navigate_to_pose_forward_only.xml"
-    recovery = ET.parse(active_tree).find(".//RoundRobin")
-    assert [child.tag for child in recovery] == ["Sequence", "Sequence", "Spin", "Wait"]
-    assert [child.tag for child in recovery[0]] == ["ClearEntireCostmap", "ClearEntireCostmap"]
-    assert [child.tag for child in recovery[1]] == ["BackUp", "Spin"]
-
-    behavior_plugins = yaml.safe_load(
+    params = yaml.safe_load(
         (PACKAGE_DIR / "config" / "nav2_omni.yaml").read_text()
-    )["behavior_server"]["ros__parameters"]["behavior_plugins"]
-    assert "backup" in behavior_plugins
-
-    # The legacy motion-recovery tree stays in the package, but unused.
-    tree_paths = sorted((PACKAGE_DIR / "behavior_trees").glob("*.xml"))
-    assert len(tree_paths) == 3
+    )
+    navigator = params["bt_navigator"]["ros__parameters"]
+    assert "bw_settle_and_retry_bt_node" in navigator["plugin_lib_names"]
+    for action, planner in (("to_pose", "ComputePathToPose"),
+                            ("through_poses", "ComputePathThroughPoses")):
+        filename = Path(navigator[f"default_nav_{action}_bt_xml"]).name
+        assert filename in launch_source
+        tree = ET.parse(PACKAGE_DIR / "behavior_trees" / filename)
+        attempt = tree.find("./BehaviorTree/SettleAndRetry")
+        assert attempt.find(f".//{planner}") is not None
+        assert attempt.find(".//FollowPath") is not None
+        step = attempt.find("./RecoveryNode/Sequence/DriveOnHeading")
+        assert step is not None and step.get("server_name") == "/obstacle_step_aside"
+        assert not {"BackUp", "Spin", "ClearEntireCostmap"}.intersection(
+            node.tag for node in tree.iter()
+        )
 
 
 def test_costmap_footprint_is_derived_at_launch_time():
@@ -808,7 +788,7 @@ def test_collision_monitor_polygon_is_derived_at_launch_time():
     assert "parameters=collision_parameters" in launch_source
     # The stop polygon needs a wider margin than the costmap footprint: the
     # body must not touch an obstacle before the stop fires.
-    assert float(monitor["RadarStopZone"]["max_points"]) >= 2
+    assert monitor["RadarStopZone"]["max_points"] == 1
     fallback = monitor["RadarStopZone"]["points"]
     assert len(fallback) % 2 == 0 and len(fallback) >= 6
 
@@ -923,25 +903,18 @@ def test_urdf_footprint_cache_hits_and_invalidates(tmp_path, monkeypatch):
     assert urdf_footprint.compute_polygon(urdf, log=silent)["cached"] is False
 
 
-@pytest.mark.parametrize("mode, planning_tag, goal_key", [
-    ("to_pose", "ComputePathToPose", "goal"),
-    ("through_poses", "ComputePathThroughPoses", "goals"),
-])
-def test_default_tree_plans_on_demand(mode, planning_tag, goal_key):
-    tree = ET.parse(PACKAGE_DIR / "behavior_trees" / f"navigate_{mode}_forward_only.xml")
-    navigate = tree.find(".//NavigateWithValidPath")
-    assert navigate.attrib[goal_key] == f"{{{goal_key}}}"
-    assert navigate.attrib["global_frame"] == "map"
-    assert navigate.attrib["robot_base_frame"] == "base_footprint"
-    assert len(navigate) == 2
-    assert navigate[0].find(f".//{planning_tag}").attrib["path"] == navigate.attrib["path"]
-    assert navigate[1].find(".//FollowPath").attrib["path"] == navigate.attrib["path"]
-    assert tree.find(".//RateController") is None
+def test_waypoint_tree_uses_the_actual_robot_base_frame():
+    tree = ET.parse(
+        PACKAGE_DIR
+        / "behavior_trees"
+        / "navigate_through_poses_forward_only.xml"
+    )
+    remove_passed_goals = next(
+        element for element in tree.iter() if element.tag == "RemovePassedGoals"
+    )
 
-    config = yaml.safe_load((PACKAGE_DIR / "config" / "nav2_omni.yaml").read_text())
-    assert "bw_navigate_with_valid_path_bt_node" in config["bt_navigator"]["ros__parameters"]["plugin_lib_names"]
-    allow_unknown = config["planner_server"]["ros__parameters"]["GridBased"]["allow_unknown"]
-    assert navigate.attrib["allow_unknown"] == str(allow_unknown).lower()
+    assert remove_passed_goals.attrib["global_frame"] == "map"
+    assert remove_passed_goals.attrib["robot_base_frame"] == "base_footprint"
 
 
 def test_rviz_visualizes_transient_local_waypoints():

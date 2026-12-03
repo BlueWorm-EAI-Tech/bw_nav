@@ -10,36 +10,21 @@ if(NOT CMAKE_CXX_STANDARD)
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(angles REQUIRED)
+find_package(behaviortree_cpp_v3 REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(nav_msgs REQUIRED)
-find_package(nav2_costmap_2d REQUIRED)
-find_package(pluginlib REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io filters search kdtree)
 find_package(Eigen3 REQUIRED)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs photo)
 find_package(Threads REQUIRED)
-find_package(behaviortree_cpp_v3 REQUIRED)
-find_package(geometry_msgs REQUIRED)
-find_package(nav2_msgs REQUIRED)
-find_package(nav2_util REQUIRED)
-find_package(tf2_ros REQUIRED)
-
-add_library(bw_navigate_with_valid_path_bt_node SHARED src/navigate_with_valid_path.cpp)
-target_compile_definitions(bw_navigate_with_valid_path_bt_node PRIVATE BT_PLUGIN_EXPORT)
-ament_target_dependencies(bw_navigate_with_valid_path_bt_node
-  behaviortree_cpp_v3 geometry_msgs nav2_costmap_2d nav2_msgs nav2_util nav_msgs rclcpp tf2_ros)
-target_compile_options(bw_navigate_with_valid_path_bt_node PRIVATE -Wall -Wextra -Wpedantic)
-install(TARGETS bw_navigate_with_valid_path_bt_node LIBRARY DESTINATION lib)
-
-add_library(bw_planning_zone_layer SHARED src/planning_zone_layer.cpp)
-ament_target_dependencies(bw_planning_zone_layer rclcpp nav_msgs nav2_costmap_2d pluginlib)
-target_compile_options(bw_planning_zone_layer PRIVATE -Wall -Wextra -Wpedantic)
-pluginlib_export_plugin_description_file(nav2_costmap_2d planning_zone_plugins.xml)
-install(TARGETS bw_planning_zone_layer LIBRARY DESTINATION lib)
 
 set(CSF_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/csf/src)
 add_library(csf_algorithm STATIC
@@ -97,28 +82,18 @@ ament_target_dependencies(laser_map_ground_grid
 )
 target_compile_options(laser_map_ground_grid PRIVATE -Wall -Wextra -Wpedantic)
 
-set(FREEDOM_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/freedom)
-add_library(freedom_algorithm STATIC
-  ${FREEDOM_SOURCE_DIR}/src/freedom.cpp
-  ${FREEDOM_SOURCE_DIR}/src/map.cpp
-  ${FREEDOM_SOURCE_DIR}/src/scanmap.cpp
-  ${FREEDOM_SOURCE_DIR}/src/mrmap.cpp
-  ${FREEDOM_SOURCE_DIR}/src/raycast.cpp
-  ${FREEDOM_SOURCE_DIR}/src/depth_image.cpp
-)
-target_include_directories(freedom_algorithm SYSTEM PUBLIC
-  ${FREEDOM_SOURCE_DIR}/include ${PCL_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS}
-)
-target_link_libraries(freedom_algorithm PUBLIC
-  Eigen3::Eigen Threads::Threads ${PCL_LIBRARIES} ${OpenCV_LIBS}
-)
-
-add_executable(rebuild_pgo_consistent_map
-  src/rebuild_pgo_consistent_map.cpp src/freedom_mask.cpp
-)
-target_include_directories(rebuild_pgo_consistent_map PRIVATE include)
-target_link_libraries(rebuild_pgo_consistent_map freedom_algorithm)
+add_executable(rebuild_pgo_consistent_map src/rebuild_pgo_consistent_map.cpp)
+target_include_directories(rebuild_pgo_consistent_map PRIVATE ${PCL_INCLUDE_DIRS})
+target_link_libraries(rebuild_pgo_consistent_map ${PCL_LIBRARIES} Threads::Threads)
 target_compile_options(rebuild_pgo_consistent_map PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(bw_settle_and_retry_bt_node SHARED src/settle_and_retry.cpp)
+target_compile_definitions(bw_settle_and_retry_bt_node PRIVATE BT_PLUGIN_EXPORT)
+ament_target_dependencies(bw_settle_and_retry_bt_node
+  angles behaviortree_cpp_v3 geometry_msgs nav_msgs rclcpp tf2 tf2_geometry_msgs tf2_ros
+)
+target_compile_options(bw_settle_and_retry_bt_node PRIVATE -Wall -Wextra -Wpedantic)
+install(TARGETS bw_settle_and_retry_bt_node LIBRARY DESTINATION lib)
 
 install(TARGETS pcd_to_nav2_map map_tuner laser_map_ground_grid
   rebuild_pgo_consistent_map
@@ -130,6 +105,7 @@ install(DIRECTORY include/
 )
 
 install(PROGRAMS
+  scripts/static_mount_tf.py
   scripts/fastlio_planar_odom.py
   scripts/navigation_startup_gate.py
   scripts/publish_start_pose.py
@@ -139,10 +115,12 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(FILES scripts/recovery_sweep.py DESTINATION lib/${PROJECT_NAME})
+
 # The launch file imports urdf_footprint to derive the costmap footprint, which
 # only resolves inside a symlink build; keep a plain copy in share/ as well so a
 # copied install still finds it.
-install(FILES scripts/urdf_footprint.py
+install(FILES scripts/urdf_footprint.py scripts/map_pipeline_guard.py
   DESTINATION share/${PROJECT_NAME}/scripts
 )
 
@@ -171,34 +149,19 @@ install(FILES
   DESTINATION share/${PROJECT_NAME}/licenses/patchworkpp
 )
 
-install(FILES
-  vendor/freedom/LICENSE
-  vendor/freedom/UPSTREAM_COMMIT
-  DESTINATION share/${PROJECT_NAME}/licenses/freedom
-)
-
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_pytest_test(test_nav_motion test/test_nav_motion.py)
-  ament_add_gtest(test_on_demand_replanning test/test_on_demand_replanning.cpp)
-  ament_target_dependencies(test_on_demand_replanning
-    behaviortree_cpp_v3 geometry_msgs nav2_costmap_2d nav2_msgs nav_msgs rclcpp tf2_ros)
-  target_compile_definitions(test_on_demand_replanning PRIVATE
-    TEST_BT_PLUGIN="$<TARGET_FILE:bw_navigate_with_valid_path_bt_node>")
-  add_dependencies(test_on_demand_replanning bw_navigate_with_valid_path_bt_node)
-  set_tests_properties(test_on_demand_replanning PROPERTIES
-    ENVIRONMENT "ROS_DOMAIN_ID=184;ROS_LOCALHOST_ONLY=1")
-  ament_add_gtest(test_planning_zone_layer test/test_planning_zone_layer.cpp)
-  ament_target_dependencies(test_planning_zone_layer rclcpp nav_msgs nav2_costmap_2d pluginlib)
-  add_dependencies(test_planning_zone_layer bw_planning_zone_layer)
-  set_tests_properties(test_planning_zone_layer PROPERTIES
-    ENVIRONMENT "ROS_DOMAIN_ID=183;ROS_LOCALHOST_ONLY=1")
-  ament_add_pytest_test(test_planning_zone_planner test/test_planning_zone_planner.py TIMEOUT 45)
+  ament_add_pytest_test(test_points test/test_points.py)
   ament_add_pytest_test(test_fov_filter test/test_fov_filter.py)
-  ament_add_pytest_test(test_rebuild_pgo_freedom test/test_rebuild_pgo_freedom.py
-    ENV REBUILD_PGO_MAP=$<TARGET_FILE:rebuild_pgo_consistent_map>
+  ament_add_pytest_test(test_rebuild_self_filter test/test_rebuild_self_filter.py
+    ENV "REBUILD_PGO_MAP_EXECUTABLE=$<TARGET_FILE:rebuild_pgo_consistent_map>"
   )
+  ament_add_pytest_test(test_map_pipeline_guard test/test_map_pipeline_guard.py)
+  ament_add_pytest_test(test_navigation_arm_hold test/test_navigation_arm_hold.py)
+  ament_add_pytest_test(test_near_field_stop test/test_near_field_stop.py)
+  ament_add_pytest_test(test_settle_and_retry test/test_settle_and_retry.py TIMEOUT 60)
   ament_add_gtest(test_fov_filter_geometry test/test_fov_filter_geometry.cpp)
   target_include_directories(test_fov_filter_geometry PRIVATE
     include ${PCL_INCLUDE_DIRS}

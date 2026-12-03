@@ -38,6 +38,7 @@
 #include <thread>
 #include <fstream>
 #include <filesystem>
+#include <stdexcept>
 #include <csignal>
 #include <chrono>
 #include <unistd.h>
@@ -62,6 +63,7 @@
 #include <geometry_msgs/msg/vector3.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include "preprocess.h"
+#include "published_cloud.hpp"
 #include <ikd-Tree/ikd_Tree.h>
 
 #define INIT_TIME           (0.1)
@@ -98,6 +100,8 @@ int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudVal
 bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
+fast_lio::PublishedHeightFilter published_height_filter;
+fast_lio::PublishedSelfFilter published_self_filter;
 bool    is_first_lidar = true;
 
 vector<vector<int>>  pointSearchInd_surf; 
@@ -487,20 +491,28 @@ void map_incremental()
 
 PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI());
 PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
+PointCloudXYZI::Ptr make_published_cloud(const PointCloudXYZI& input, bool world)
+{
+    Eigen::Affine3d lidar_to_body = Eigen::Affine3d::Identity();
+    lidar_to_body.linear() = state_point.offset_R_L_I.toRotationMatrix();
+    lidar_to_body.translation() = state_point.offset_T_L_I;
+    Eigen::Affine3d body_to_output = Eigen::Affine3d::Identity();
+    if (world)
+    {
+        body_to_output.linear() = state_point.rot.toRotationMatrix();
+        body_to_output.translation() = state_point.pos;
+    }
+    return fast_lio::makePublishedCloud(input, lidar_to_body,
+                                      published_height_filter, body_to_output,
+                                      published_self_filter);
+}
+
 void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
 {
     if(scan_pub_en)
     {
         PointCloudXYZI::Ptr laserCloudFullRes(dense_pub_en ? feats_undistort : feats_down_body);
-        int size = laserCloudFullRes->points.size();
-        PointCloudXYZI::Ptr laserCloudWorld( \
-                        new PointCloudXYZI(size, 1));
-
-        for (int i = 0; i < size; i++)
-        {
-            RGBpointBodyToWorld(&laserCloudFullRes->points[i], \
-                                &laserCloudWorld->points[i]);
-        }
+        const auto laserCloudWorld = make_published_cloud(*laserCloudFullRes, true);
 
         sensor_msgs::msg::PointCloud2 laserCloudmsg;
         pcl::toROSMsg(*laserCloudWorld, laserCloudmsg);
@@ -546,14 +558,7 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
 
 void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
 {
-    int size = feats_undistort->points.size();
-    PointCloudXYZI::Ptr laserCloudIMUBody(new PointCloudXYZI(size, 1));
-
-    for (int i = 0; i < size; i++)
-    {
-        RGBpointBodyLidarToIMU(&feats_undistort->points[i], \
-                            &laserCloudIMUBody->points[i]);
-    }
+    const auto laserCloudIMUBody = make_published_cloud(*feats_undistort, false);
 
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
     pcl::toROSMsg(*laserCloudIMUBody, laserCloudmsg);
@@ -565,13 +570,10 @@ void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shared
 
 void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect)
 {
-    PointCloudXYZI::Ptr laserCloudWorld( \
-                    new PointCloudXYZI(effct_feat_num, 1));
-    for (int i = 0; i < effct_feat_num; i++)
-    {
-        RGBpointBodyToWorld(&laserCloudOri->points[i], \
-                            &laserCloudWorld->points[i]);
-    }
+    PointCloudXYZI effective;
+    effective.points.assign(laserCloudOri->points.begin(),
+                            laserCloudOri->points.begin() + effct_feat_num);
+    const auto laserCloudWorld = make_published_cloud(effective, true);
     sensor_msgs::msg::PointCloud2 laserCloudFullRes3;
     pcl::toROSMsg(*laserCloudWorld, laserCloudFullRes3);
     laserCloudFullRes3.header.stamp = get_ros_time(lidar_end_time);
@@ -582,15 +584,7 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
 void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap)
 {
     PointCloudXYZI::Ptr laserCloudFullRes(dense_pub_en ? feats_undistort : feats_down_body);
-    int size = laserCloudFullRes->points.size();
-    PointCloudXYZI::Ptr laserCloudWorld( \
-                    new PointCloudXYZI(size, 1));
-
-    for (int i = 0; i < size; i++)
-    {
-        RGBpointBodyToWorld(&laserCloudFullRes->points[i], \
-                            &laserCloudWorld->points[i]);
-    }
+    const auto laserCloudWorld = make_published_cloud(*laserCloudFullRes, true);
     *pcl_wait_pub += *laserCloudWorld;
 
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
@@ -843,6 +837,16 @@ public:
         this->declare_parameter<bool>("publish.scan_publish_en", true);
         this->declare_parameter<bool>("publish.dense_publish_en", true);
         this->declare_parameter<bool>("publish.scan_bodyframe_pub_en", true);
+        this->declare_parameter<bool>("publish.height_filter_en", false);
+        this->declare_parameter<double>("publish.min_z", -0.6);
+        this->declare_parameter<double>("publish.max_z", 2.5);
+        this->declare_parameter<bool>("publish.self_filter_en", false);
+        this->declare_parameter<double>("publish.self_min_x", -0.50);
+        this->declare_parameter<double>("publish.self_max_x", 0.17);
+        this->declare_parameter<double>("publish.self_min_y", -0.35);
+        this->declare_parameter<double>("publish.self_max_y", 0.35);
+        this->declare_parameter<double>("publish.self_min_z", -0.25);
+        this->declare_parameter<double>("publish.self_max_z", 0.25);
         this->declare_parameter<int>("max_iteration", 4);
         this->declare_parameter<string>("map_file_path", "");
         this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
@@ -879,6 +883,33 @@ public:
         this->get_parameter_or<bool>("publish.scan_publish_en", scan_pub_en, true);
         this->get_parameter_or<bool>("publish.dense_publish_en", dense_pub_en, true);
         this->get_parameter_or<bool>("publish.scan_bodyframe_pub_en", scan_body_pub_en, true);
+        published_height_filter.enabled = this->get_parameter("publish.height_filter_en").as_bool();
+        published_height_filter.min_z = this->get_parameter("publish.min_z").as_double();
+        published_height_filter.max_z = this->get_parameter("publish.max_z").as_double();
+        if (!std::isfinite(published_height_filter.min_z) ||
+            !std::isfinite(published_height_filter.max_z) ||
+            published_height_filter.min_z > published_height_filter.max_z)
+        {
+            throw std::invalid_argument("publish.min_z/max_z must be finite and min_z <= max_z");
+        }
+        RCLCPP_INFO(this->get_logger(),
+                    "Published cloud height filter: %s, body Z=[%.3f, %.3f] m",
+                    published_height_filter.enabled ? "enabled" : "disabled",
+                    published_height_filter.min_z, published_height_filter.max_z);
+        published_self_filter.enabled = this->get_parameter("publish.self_filter_en").as_bool();
+        published_self_filter.min_x = this->get_parameter("publish.self_min_x").as_double();
+        published_self_filter.max_x = this->get_parameter("publish.self_max_x").as_double();
+        published_self_filter.min_y = this->get_parameter("publish.self_min_y").as_double();
+        published_self_filter.max_y = this->get_parameter("publish.self_max_y").as_double();
+        published_self_filter.min_z = this->get_parameter("publish.self_min_z").as_double();
+        published_self_filter.max_z = this->get_parameter("publish.self_max_z").as_double();
+        fast_lio::validatePublishedSelfFilter(published_self_filter);
+        RCLCPP_INFO(this->get_logger(),
+                    "Published cloud self filter: %s, body XYZ=[%.3f, %.3f] [%.3f, %.3f] [%.3f, %.3f] m",
+                    published_self_filter.enabled ? "enabled" : "disabled",
+                    published_self_filter.min_x, published_self_filter.max_x,
+                    published_self_filter.min_y, published_self_filter.max_y,
+                    published_self_filter.min_z, published_self_filter.max_z);
         this->get_parameter_or<int>("max_iteration", NUM_MAX_ITERATIONS, 4);
         this->get_parameter_or<string>("map_file_path", map_file_path, "");
         this->get_parameter_or<string>("common.lid_topic", lid_topic, "/livox/lidar");
@@ -1018,6 +1049,17 @@ private:
             p_imu->Process(Measures, kf, feats_undistort);
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
+
+            // Reject body-fixed returns before voxel averaging, registration,
+            // and insertion into ikd-Tree. Height clipping stays output-only.
+            Eigen::Affine3d lidar_to_body = Eigen::Affine3d::Identity();
+            lidar_to_body.linear() = state_point.offset_R_L_I.toRotationMatrix();
+            lidar_to_body.translation() = state_point.offset_T_L_I;
+            const auto self_removed = fast_lio::removeRobotReturns(
+                *feats_undistort, lidar_to_body, published_self_filter);
+            if (self_removed > 0)
+                RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
+                    "Removed %zu robot/invalid points before scan registration", self_removed);
 
             if (feats_undistort->empty() || (feats_undistort == NULL))
             {

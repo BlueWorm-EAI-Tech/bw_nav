@@ -36,11 +36,15 @@ def test_costmaps_read_the_fov_topic_and_monitor_keeps_the_full_cloud():
     config = yaml.safe_load(NAV_CONFIG.read_text())
     for costmap_name in ("global_costmap", "local_costmap"):
         parameters = config[costmap_name][costmap_name]["ros__parameters"]
-        source = parameters["obstacle_layer"]["live_obstacles"]
+        source = parameters["voxel_layer"]["live_obstacles"]
         assert source["topic"] == "/obstacle_points_fov"
         assert source["data_type"] == "PointCloud2"
         assert source["marking"] is True
         assert source["clearing"] is True
+
+    local = config["local_costmap"]["local_costmap"]["ros__parameters"]
+    near_field = local["obstacle_layer"]["near_field"]
+    assert near_field["topic"] == "/obstacle_points_fov"
 
     monitor = config["collision_monitor"]["ros__parameters"]
     assert monitor["live_obstacles"]["topic"] == "/obstacle_points_live"
@@ -60,16 +64,13 @@ def test_navigation_launch_exposes_every_fov_parameter():
             continue
         assert f'"{name}": ParameterValue(' in launch, name
 
-    # Defaults must match the requested "forward 270 deg, LiDAR plane and below"
-    # window, and the costmap-facing topic name.
-    for expected in (
-        'default_value="/obstacle_points_fov"',
-        'default_value="-135.0"',
-        'default_value="135.0"',
-        'default_value="-90.0"',
-        'default_value="0.0"',
-    ):
-        assert expected in launch, expected
+    defaults = dict(re.findall(
+        r'DeclareLaunchArgument\(\s*"(fov_[^"]+)"\s*,\s*default_value="([^"]+)"',
+        launch,
+    ))
+    assert defaults["fov_obstacle_topic"] == "/obstacle_points_fov"
+    assert float(defaults["fov_min_azimuth_deg"]) == -180.0
+    assert float(defaults["fov_max_azimuth_deg"]) == 180.0
 
 
 def test_node_declares_and_applies_the_fov_gate_after_ground_filtering():

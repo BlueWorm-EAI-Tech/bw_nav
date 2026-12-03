@@ -44,6 +44,23 @@
             scan_publish_en:  true       # false: close all the point cloud output
             dense_publish_en: false      # false: low down the points number in a global-frame point clouds scan.
             scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
+            # Clip published clouds before PGO/keyframe saving and NDT input.
+            # Metres in each scan's IMU/body frame, not height above ground.
+            # FAST-LIO's estimator keeps full height coverage after self filtering.
+            height_filter_en: true
+            min_z: -0.6
+            max_z: 2.5
+            # Remove robot returns before FAST-LIO registration/map insertion,
+            # and before publishing/saving PGO scans.
+            # Body-frame box: same XY bounds as the live obstacle self filter;
+            # bounded in Z so overhead structures remain available for mapping.
+            self_filter_en: true
+            self_min_x: -0.50
+            self_max_x: 0.17
+            self_min_y: -0.35
+            self_max_y: 0.35
+            self_min_z: -0.25
+            self_max_z: 0.25
 
         pcd_save:
             pcd_save_en: true

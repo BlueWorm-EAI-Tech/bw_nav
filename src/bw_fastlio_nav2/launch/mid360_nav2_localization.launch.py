@@ -1,13 +1,15 @@
 """MID360 3D localization, automatic relocalization, Nav2 and chassis bridge."""
 
+import json
 import os
 import sys
 import math
 from pathlib import Path
 
+import numpy as np
 import yaml
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from bw_utils import get_robot_sn
 from bw_utils.robot_profile import (
     load_robot_profile,
@@ -16,7 +18,9 @@ from bw_utils.robot_profile import (
 )
 from launch import LaunchDescription
 from launch.actions import (
+    AppendEnvironmentVariable,
     DeclareLaunchArgument,
+    GroupAction,
     IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
@@ -28,10 +32,15 @@ from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetParameter
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.descriptions import Parameter
 from nav2_common.launch import RewrittenYaml
+
+_SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+from map_pipeline_guard import require_default_maps_current
 
 
 def _as_bool(context, name):
@@ -56,7 +65,7 @@ def _costmap_layer_packages(params_path):
     packages = set()
     for node in ("global_costmap", "local_costmap"):
         params = (data.get(node) or {}).get(node, {}).get("ros__parameters", {})
-        for layer in [*params.get("plugins", []), *params.get("filters", [])]:
+        for layer in params.get("plugins", []):
             packages.add(_plugin_package((params.get(layer) or {}).get("plugin", "")))
     packages.discard("")
     return packages
@@ -191,16 +200,24 @@ def _collision_monitor_polygon(context):
         return None
     padding = float(
         LaunchConfiguration("collision_monitor_polygon_padding").perform(context))
+    front_padding = float(
+        LaunchConfiguration("collision_monitor_front_padding").perform(context))
+    if not (0.0 <= front_padding < float("inf")):
+        raise ValueError("collision_monitor_front_padding must be finite and nonnegative")
     logger = get_logger("mid360_nav2_localization")
     try:
         module, hull = _hull_polygon(context)
         polygon = module.offset_convex(hull["hull"], padding)
+        # Extrude along +X to leave more braking room without widening the zone.
+        if front_padding:
+            polygon = module.convex_hull(np.vstack((polygon, polygon + [front_padding, 0.0])))
     except Exception as exc:
         logger.warning(f"RadarStopZone polygon stays as configured ({exc})")
         return None
     logger.info(
         f"RadarStopZone polygon from {hull['urdf']}: {len(polygon)} vertices, "
-        f"{abs(module.signed_area(polygon)):.4f} m^2, padding {padding:.3f} m")
+        f"{abs(module.signed_area(polygon)):.4f} m^2, padding {padding:.3f} m, "
+        f"extra front padding {front_padding:.3f} m")
     # boost::geometry treats a clockwise ring as the positive orientation, so
     # hand collision_monitor the clockwise winding of the (counter clockwise)
     # hull and let bg::correct() be a no-op.
@@ -212,6 +229,7 @@ def _launch_setup(context):
     bt_share = Path(__file__).resolve().parents[1] / "behavior_trees"
     localization_share = get_package_share_directory("lidar_localization_ros2")
     fast_lio_share = get_package_share_directory("fast_lio")
+    fast_lio_params = Path(fast_lio_share) / "config" / "mid360.yaml"
     livox_share = get_package_share_directory("livox_ros_driver2")
     nav2_share = get_package_share_directory("nav2_bringup")
 
@@ -233,6 +251,7 @@ def _launch_setup(context):
     ):
         if not path.is_file():
             raise RuntimeError(f"{label} does not exist: {path}")
+    require_default_maps_current(pcd_map, map_yaml, relocalization_yaml)
 
     # Costmap plugins are loaded inside a lifecycle transition, so a missing
     # package aborts the bringup with an unrelated looking pluginlib error.
@@ -265,7 +284,9 @@ def _launch_setup(context):
     # YAML rewrite cannot produce, so the URDF outline is passed as a node
     # parameter override. The same hull feeds both, only the margin differs.
     stop_zone = _collision_monitor_polygon(context)
-    collision_parameters = [navigation_params]
+    collision_parameters = [navigation_params, {
+        "use_sim_time": ParameterValue(LaunchConfiguration("use_sim_time"), value_type=bool),
+    }]
     if stop_zone:
         # A dict would be dumped to a temporary YAML file with a Python tuple
         # tag, which rclcpp refuses to parse; Parameter expands to
@@ -315,7 +336,7 @@ def _launch_setup(context):
         output="screen",
         condition=IfCondition(LaunchConfiguration("start_fastlio")),
         parameters=[
-            os.path.join(fast_lio_share, "config", "mid360.yaml"),
+            str(fast_lio_params),
             {
                 "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
                 # The mapping profile keeps these enabled to build the world
@@ -333,19 +354,15 @@ def _launch_setup(context):
     # The measured mounting is base_footprint -> body = (0.14, 0, 0.18)
     # on the v6 flat-top chassis, with aligned axes, so publish its inverse.
     body_to_base = Node(
-        package="tf2_ros",
-        executable="static_transform_publisher",
+        package="bw_fastlio_nav2",
+        executable="static_mount_tf.py",
         name="body_to_base_footprint",
-        arguments=[
-            "--x", LaunchConfiguration("body_to_base_x"),
-            "--y", LaunchConfiguration("body_to_base_y"),
-            "--z", LaunchConfiguration("body_to_base_z"),
-            "--roll", LaunchConfiguration("body_to_base_roll"),
-            "--pitch", LaunchConfiguration("body_to_base_pitch"),
-            "--yaw", LaunchConfiguration("body_to_base_yaw"),
-            "--frame-id", "body",
-            "--child-frame-id", "base_footprint",
-        ],
+        output="screen",
+        parameters=[{
+            axis: ParameterValue(LaunchConfiguration("body_to_base_" + axis),
+                                 value_type=float)
+            for axis in ("x", "y", "z", "roll", "pitch", "yaw")
+        }],
     )
 
     planar_odom = Node(
@@ -496,18 +513,16 @@ def _launch_setup(context):
             "min_update_period_sec": 0.0,
             # Input is in the MID360/body frame; base_footprint is 0.14 m
             # behind it. The URDF collision hull is x=[-0.454, +0.091],
-            # y=[-0.313, +0.313] in this frame, and RadarStopZone is that hull
-            # grown by 5 cm. The self-filter must cover the whole hull: any
-            # surviving body surface point lands inside RadarStopZone, and
-            # collision_monitor then holds STOP forever. In STOP it only
-            # publishes zero velocity for stop_pub_timeout (0.5 s) and goes
-            # silent afterwards, so nav_cmd_relay times out and sends zeros to
-            # the chassis - the base never moves.
+            # y=[-0.313, +0.313] in this frame. The self-filter must cover the
+            # hull, or a surviving body point can hold RadarStopZone at STOP.
             "self_filter_enabled": True,
             "self_filter_min_x": -0.50,
             "self_filter_max_x": 0.17,
             "self_filter_min_y": -0.35,
             "self_filter_max_y": 0.35,
+            # Preserve scan age so delayed frames cannot look fresh to the
+            # monitor or the relay.
+            "restamp_output_to_now": False,
             # Second-stage field-of-view gate. /obstacle_points_live keeps the
             # full ground- and self-filtered cloud; only the FOV-limited copy is
             # consumed by the two costmaps. Defaults keep everything at or below
@@ -579,10 +594,6 @@ def _launch_setup(context):
             ),
             "ndt_scan_voxel_leaf_size": 0.5,
             "ndt_target_voxel_leaf_size": 0.2,
-            # Global candidate scorer only; tracking keeps its configured crop.
-            "ndt_local_map_radius": ParameterValue(
-                LaunchConfiguration("g2_ndt_local_map_radius"), value_type=float
-            ),
             "angular_resolution_deg": 10.0,
             "max_scan_points": 1024,
             "pyramid_depth": 4,
@@ -641,9 +652,7 @@ def _launch_setup(context):
             # BBS/fitness quality gates" on all 8 attempts.  1.0 still rejects
             # the 1.0-3.8 fitness aliases and leaves the NDT ratio gate and
             # multi-scan consensus to disambiguate.
-            "max_candidate_registration_fitness": ParameterValue(
-                LaunchConfiguration("g2_startup_max_candidate_fitness"), value_type=float
-            ),
+            "max_candidate_registration_fitness": 1.0,
             "min_query_input_points": 500,
             "min_query_scan_points": 150,
             "min_candidate_bbs_score": 0.15,
@@ -710,6 +719,7 @@ def _launch_setup(context):
         package="nav2_map_server",
         executable="map_server",
         name="map_server",
+        additional_env={"FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"},
         output="screen",
         parameters=[
             str(nav2_params),
@@ -726,6 +736,7 @@ def _launch_setup(context):
         # displaying its Localization state. The 3D localizer is independently
         # lifecycle-activated by its own launch file; this manager owns the map.
         name="lifecycle_manager_localization",
+        additional_env={"FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"},
         output="screen",
         parameters=[{
             "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
@@ -733,7 +744,7 @@ def _launch_setup(context):
             "node_names": ["map_server"],
         }],
     )
-    navigation = IncludeLaunchDescription(
+    navigation_include = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(nav2_share, "launch", "navigation_launch.py")
         ),
@@ -745,11 +756,30 @@ def _launch_setup(context):
             "use_respawn": "False",
         }.items(),
     )
+    # Humble's navigation_launch does not pass params_file to its lifecycle
+    # manager. Set this in the include's scope so the manager actually receives
+    # it. DDS discovery during startup can exceed the default 4 s and leave
+    # bt_navigator inactive even though its action service already exists.
+    navigation = GroupAction(actions=[
+        # BehaviorTree.CPP opens plugins by library name. The parent shell may
+        # have sourced this workspace before the first BT library was installed.
+        AppendEnvironmentVariable(
+            "LD_LIBRARY_PATH", os.path.join(get_package_prefix("bw_fastlio_nav2"), "lib"),
+            prepend=True,
+        ),
+        # Shared-memory service replies intermittently stalled Nav2 lifecycle
+        # bringup on repeated starts. Keep those processes on UDP; the large
+        # LiDAR/FAST-LIO point clouds retain the outer transport configuration.
+        SetEnvironmentVariable("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4"),
+        SetParameter(name="bond_timeout", value=15.0),
+        navigation_include,
+    ])
 
     collision_monitor = Node(
         package="nav2_collision_monitor",
         executable="collision_monitor",
         name="collision_monitor",
+        additional_env={"FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"},
         output="screen",
         emulate_tty=True,
         parameters=collision_parameters,
@@ -758,6 +788,7 @@ def _launch_setup(context):
         package="nav2_lifecycle_manager",
         executable="lifecycle_manager",
         name="lifecycle_manager_collision_monitor",
+        additional_env={"FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"},
         output="screen",
         parameters=[{
             "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
@@ -822,17 +853,24 @@ def _launch_setup(context):
             "protocol_version": mantis_protocol,
             "robot_version": robot_profile.robot_version,
             "pelvis_startup_init_enabled": False,
+            "latch_arm_command": (
+                mantis_protocol == "v3"
+                and _as_bool(context, "enable_motion")
+                and _as_bool(context, "arm_hold_enabled")
+            ),
             **pelvis_params,
         }],
     )
-    # Minimal relay: forward /cmd_vel verbatim, emit zero velocity when the
-    # command stream goes stale, and request the V3 arm/lower-body enable. All
-    # of the old speed shaping (V2 calibration tables, 0.427 m/s breakaway
-    # boost, lateral suppression, rear-turn latching, goal-rotation shaping,
-    # output clamping) used to live here and handed the chassis commands Nav2
-    # never asked for.
-    # The relay takes the velocity_smoother output directly, so collision_monitor
-    # is bypassed: /cmd_vel_safe is still published but nothing consumes it.
+    # Recovery commands are generated at the relay; use the same near-field
+    # polygon as collision_monitor in addition to checking the swept chassis.
+    nav_config = yaml.safe_load(nav2_params.read_text())
+    recovery_footprint = footprint or nav_config["local_costmap"]["local_costmap"][
+        "ros__parameters"]["footprint"]
+    recovery_stop = stop_zone or nav_config["collision_monitor"]["ros__parameters"][
+        "RadarStopZone"]["points"]
+    recovery_stop = json.dumps(list(zip(recovery_stop[::2], recovery_stop[1::2])))
+    lidar_origin = yaml.safe_load(fast_lio_params.read_text())["/**"]["ros__parameters"][
+        "mapping"]["extrinsic_T"]
     cmd_relay = Node(
         package="bw_fastlio_nav2",
         executable="nav_cmd_relay.py",
@@ -840,70 +878,40 @@ def _launch_setup(context):
         namespace=robot_sn,
         output="screen",
         emulate_tty=True,
-        parameters=[{
+        parameters=[LaunchConfiguration("arm_hold_config"), {
             "enable_motion": _as_bool(context, "enable_motion"),
-            "input_topic": "/cmd_vel",
+            "arm_hold_enabled": (
+                mantis_protocol == "v3" and _as_bool(context, "arm_hold_enabled")
+            ),
+            "robot_version": robot_profile.robot_version,
+            "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+            "input_topic": "/cmd_vel_safe",
             "output_topic": "Teleop/cmd_vel",
             "power_service": "set_ctrl_src",
+            # Preserve the enable value verified on this robot. Arm holding
+            # changes the joint target, not the firmware control mode.
+            "power_value": 0x01,
             "command_timeout_sec": 0.25,
-            "escape_topic": "/escape_cmd_vel",
+            "safety_cloud_topic": "/obstacle_points_live",
+            "safety_cloud_timeout_sec": 0.5,
+            "recovery_footprint": ParameterValue(recovery_footprint, value_type=str),
+            "recovery_stop_zone": ParameterValue(recovery_stop, value_type=str),
+            "recovery_lidar_origin": [float(value) for value in lidar_origin],
+            # V3's normalized reverse throttle needs the same conversion as lateral motion.
+            "recovery_reverse_scale": 3.0 if protocol == "v3" else 1.0,
             "linear_scale": float(
                 LaunchConfiguration("linear_scale").perform(context)
             ),
             # Sideways speed gets the same m/s -> normalised conversion.
             "lateral_scale": 3.0,
-            # Look-ahead bumper: sweep the direction the command points at and
-            # brake before contact. Everything else in the stack is either blind
-            # (RPP's use_collision_detection cannot be enabled, the body already
-            # sits inside the lethal+inscribed band of a 1 m corridor) or
-            # last-moment (RadarStopZone is hull + 5 cm, so the first reaction
-            # is the impact). Only lethal cells count, so the 253 band along a
-            # corridor does not pin the base in place.
+            # Start slowing ahead of the near-field point cloud stop. Only
+            # lethal cells count, so the inflation band does not pin the base.
             "bumper_enabled": True,
             "bumper_costmap_topic": "/local_costmap/costmap",
-            "bumper_stop_m": 0.28,
-            "bumper_slow_m": 0.90,
+            "bumper_stop_m": 0.50,
+            "bumper_slow_m": 1.00,
             "bumper_half_width_m": 0.32,
             "bumper_blocked_cost": 100,
-        }],
-    )
-
-    # Drives the robot out of a corner when Nav2 asks for motion and the base
-    # has not moved for a second and a half. It bypasses collision_monitor,
-    # which is the only way out: the monitor holds /cmd_vel_safe at zero for as
-    # long as an obstacle point stays inside RadarStopZone, and the point stays
-    # there while the robot is stuck. Bounded to a few seconds and one short
-    # leg in the freest direction of the local costmap.
-    escape_node = Node(
-        package="bw_fastlio_nav2",
-        executable="escape_node.py",
-        name="escape_node",
-        namespace=robot_sn,
-        output="screen",
-        emulate_tty=True,
-        parameters=[{
-            "costmap_topic": "/local_costmap/costmap",
-            "odom_topic": "/nav2_odom",
-            "cmd_topic": "/cmd_vel",
-            "output_topic": "/escape_cmd_vel",
-            "trigger_sec": 1.5,
-            # Escape may use the full envelope the base tracks, not the old
-            # 0.12 m/s crawl that cleared 0.24 m per attempt. 0.30 m/s is the
-            # same command Nav2 sends, and nav_cmd_relay's linear_scale 3.0
-            # applies to it identically.
-            "drive_speed": 0.30,
-            "turn_vel": 1.00,
-            "drive_sec": 0.70,
-            # Must stay >= drive_sec * drive_speed + abort_free_m (0.21+0.30);
-            # the node raises at startup if it does not.
-            "min_free_m": 0.55,
-            "abort_free_m": 0.30,
-            # Omni base: leave a corner sideways instead of rotating in place.
-            "use_lateral_motion": True,
-            "lateral_speed": 0.20,
-            # Back out first: the corridor behind is the one the robot came in
-            # through, so it is already known to be clear.
-            "prefer_reverse": True,
         }],
     )
 
@@ -938,6 +946,10 @@ def _launch_setup(context):
                 package="robot_state_publisher",
                 executable="robot_state_publisher",
                 name="robot_state_publisher",
+                # Keep RViz's chassis description and wheel joints separate
+                # from an independently running full robot model. TF remains
+                # on the shared /tf and /tf_static topics.
+                namespace="nav_robot",
                 output="screen",
                 parameters=[{"robot_description": robot_description}],
             )
@@ -947,6 +959,7 @@ def _launch_setup(context):
                 package="joint_state_publisher",
                 executable="joint_state_publisher",
                 name="joint_state_publisher",
+                namespace="nav_robot",
                 output="screen",
                 arguments=[str(urdf_path)],
             )
@@ -1000,18 +1013,7 @@ def _launch_setup(context):
             TimerAction(period=8.0, actions=[rviz]),
         ]
 
-    planning_zones = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(
-            get_package_share_directory("bw_planning_zones"), "launch", "planning_zones.launch.py"
-        )),
-        launch_arguments={
-            "map_yaml": str(map_yaml),
-            "zones_file": LaunchConfiguration("planning_zones_file").perform(context),
-            "use_sim_time": use_sim_time,
-        }.items(),
-    )
     return [
-        planning_zones,
         livox_driver,
         body_to_base,
         *([robot_state_publisher] if robot_state_publisher else []),
@@ -1019,7 +1021,6 @@ def _launch_setup(context):
         planar_odom,
         serial,
         cmd_relay,
-        escape_node,
         navigation_startup_handler,
         *startup_actions,
     ]
@@ -1029,21 +1030,30 @@ def generate_launch_description():
     package_share = get_package_share_directory("bw_fastlio_nav2")
     workspace = Path(package_share).resolve().parents[3]
     return LaunchDescription([
-        # Fast DDS shared-memory endpoints can survive an unclean shutdown and
-        # silently drop local lifecycle service replies. Keep this all-local
-        # navigation graph on UDP so Nav2 startup cannot hang in change_state().
-        SetEnvironmentVariable("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4"),
+        # Keep shared memory available for the large same-host point clouds.
+        # Forcing UDP caused receive-buffer drops and delayed retransmissions
+        # on this deployment. Retain an explicit UDP-only diagnostic option.
+        DeclareLaunchArgument(
+            "fastdds_builtin_transports",
+            default_value=os.environ.get("FASTDDS_BUILTIN_TRANSPORTS", "DEFAULT"),
+            description="Fast DDS transports; DEFAULT enables UDP and shared memory.",
+        ),
+        SetEnvironmentVariable(
+            "FASTDDS_BUILTIN_TRANSPORTS",
+            LaunchConfiguration("fastdds_builtin_transports"),
+        ),
         DeclareLaunchArgument(
             "pcd_map",
-            default_value=str(workspace / "maps/pgo_session/map_consistent.pcd"),
+            # NDT sees the full-height deskewed scan. map_consistent.pcd is
+            # clipped for 2D projection (currently z <= 2.5 m); using it here
+            # removes the high returns that registration still scores. Use
+            # the full-height map from the same batch-optimized trajectory.
+            default_value=str(workspace / "maps/pgo_session/map_batch.pcd"),
+            description="Full-height 3D map for NDT localization and candidate scoring.",
         ),
         DeclareLaunchArgument(
             "map_yaml",
             default_value=str(workspace / "maps/nav2/pgm_v2/mid360_pgo_csf.yaml"),
-        ),
-        DeclareLaunchArgument(
-            "planning_zones_file", default_value="",
-            description="Optional zone configuration; defaults to <map>.planning_zones.yaml",
         ),
         DeclareLaunchArgument(
             "relocalization_yaml",
@@ -1073,14 +1083,6 @@ def generate_launch_description():
         DeclareLaunchArgument("global_seed_z", default_value="0.0"),
         # BBS yaw-shard parallelism: -1 = all but one core, 0 = sequential.
         DeclareLaunchArgument("g2_bbs_num_threads", default_value="-1"),
-        DeclareLaunchArgument(
-            "g2_ndt_local_map_radius", default_value="150.0",
-            description="Global NDT candidate target crop in meters; 0 uses the full map.",
-        ),
-        DeclareLaunchArgument(
-            "g2_startup_max_candidate_fitness", default_value="1.0",
-            description="Maximum G2 NDT candidate mean squared distance at startup (m^2).",
-        ),
         DeclareLaunchArgument("g2_bbs_local_candidates", default_value="0"),
         DeclareLaunchArgument("set_initial_pose", default_value="false"),
         DeclareLaunchArgument("initial_pose_x", default_value="0.0"),
@@ -1111,6 +1113,14 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("start_serial", default_value="true"),
         DeclareLaunchArgument("enable_motion", default_value="false"),
+        DeclareLaunchArgument(
+            "arm_hold_enabled", default_value="true",
+            description="Send one arm pose and latch it before enabling full-body V3 serial.",
+        ),
+        DeclareLaunchArgument(
+            "arm_hold_config",
+            default_value=os.path.join(package_share, "config", "navigation_arm_hold.yaml"),
+        ),
         # The chassis turns linear.x into roughly a third of that in metres per
         # second: 0.30 in -> 0.097 m/s out, 0.50 in -> 0.171 m/s out, the same
         # slope in every bag recorded so far. MPPI plans in m/s, so a 0.30 m/s
@@ -1144,6 +1154,7 @@ def generate_launch_description():
             # the middle of a passage as soon as it drifts 2 cm off centre,
             # without touching anything. 0.05 leaves 0.084 m of tolerance.
             "collision_monitor_polygon_padding", default_value="0.05"),
+        DeclareLaunchArgument("collision_monitor_front_padding", default_value="0.20"),
         DeclareLaunchArgument("collision_monitor_polygon", default_value=""),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("robot_version", default_value="2.0"),
@@ -1165,13 +1176,13 @@ def generate_launch_description():
         # Field-of-view gate applied after the ground and self filtering. Azimuth
         # is measured around body +x (0 = forward, + = left), elevation from the
         # body x/y plane, and the mount roll/pitch/yaw rotate the cloud into the
-        # limiting frame first. -90..0 deg elevation drops everything at or above
-        # the LiDAR plane; +-135 deg azimuth keeps the forward 270 deg window.
+        # limiting frame first. Keep both sides and the rear in the costmaps
+        # for obstacle marking and clearing during turns.
         DeclareLaunchArgument("fov_filter_enabled", default_value="true"),
         DeclareLaunchArgument(
             "fov_obstacle_topic", default_value="/obstacle_points_fov"),
-        DeclareLaunchArgument("fov_min_azimuth_deg", default_value="-90.0"),
-        DeclareLaunchArgument("fov_max_azimuth_deg", default_value="90.0"),
+        DeclareLaunchArgument("fov_min_azimuth_deg", default_value="-180.0"),
+        DeclareLaunchArgument("fov_max_azimuth_deg", default_value="180.0"),
         DeclareLaunchArgument("fov_min_elevation_deg", default_value="-90.0"),
         # Elevation gate in the sensor frame. What actually keeps ceilings,
         # table tops and signage out of the costmap is the ground-relative
@@ -1190,8 +1201,7 @@ def generate_launch_description():
         # camera_init->body at the cloud stamp. FAST-LIO stamps that TF with the
         # LiDAR clock, so this copy must NOT be restamped to host time (the
         # offset was +67738 s in the field): tf2's MessageFilter would drop
-        # every message and the voxel layer would mark nothing. The full cloud
-        # on /obstacle_points_live stays host-stamped for collision_monitor.
+        # every message and the voxel layer would mark nothing.
         DeclareLaunchArgument(
             "restamp_fov_output_to_now", default_value="false"),
         DeclareLaunchArgument("fov_mount_roll_deg", default_value="0.0"),

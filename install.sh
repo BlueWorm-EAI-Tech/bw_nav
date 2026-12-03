@@ -5,20 +5,19 @@
 #  流程：
 #    1. 检查依赖            列出缺失的 apt / Python / 第三方库
 #    2. 安装缺失依赖        先确认，再安装
-#    3. 获取雷达和主机 IP   并行发现雷达；询问是否经 SDK 修改雷达 IP；
-#                           主机地址可自动分配或手动输入；Wi-Fi 冲突时可迁移
+#    3. 获取雷达和主机 IP   并行发现雷达；主机地址可自动分配或手动输入；Wi-Fi 冲突时可迁移
 #    4. 写入雷达配置        先确认，再改 Livox 配置（.bak 备份）；按型号选择驱动 launch
 #    5. 获取底盘串口        自动发现 /dev/ttyACM*、/dev/ttyUSB*
 #    6. 编写串口 udev 规则  先确认，再写规则并立即生效
 #    7. 编译工作空间        colcon build（11 个包）
-#    8. 配置 DDS（可选）    选择 fastdds / cyclonedds 并持久化
-#    9. 输出结果            汇总，并应用 DDS（source 模式）或打印切换命令
+#    8. 配置 DDS（可选）    询问后选择 fastdds / cyclonedds 并持久化
+#    9. 输出结果            汇总
 #
 #  用法见 ./install.sh --help
 # =============================================================================
 
 # 本脚本使用 bash 语法：从 zsh / sh 直接调用（如 `zsh install.sh`）时，
-# 自动改用 bash 重新执行；从非 Bash shell 中 source 时只提示，不替换当前 shell。
+# 自动改用 bash 重新执行；被 source 时只提示，不替换当前 shell。
 if [ -z "${BASH_VERSION:-}" ]; then
   case "${ZSH_EVAL_CONTEXT:-}" in
     *:file*)
@@ -32,36 +31,12 @@ if [ -z "${BASH_VERSION:-}" ]; then
   return 1 2>/dev/null || exit 1
 fi
 
-# source 模式只在调用者中应用 DDS；安装、日志、选项和 trap 都留在子进程。
-if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
-  _bw_nav_install_in_current_shell() {
-    local report selected="" status=0
-    if ! report="$(mktemp)"; then
-      unset -f _bw_nav_install_in_current_shell
-      return 1
-    fi
-    BW_NAV_INSTALL_REPORT_DDS=1 bash -- "${BASH_SOURCE[0]}" "$@" 3>"$report" || status=$?
-    IFS= read -r selected < "$report" || true
-    [[ -O $report ]] && rm -f -- "$report"
-    case "$selected" in
-      rmw_fastrtps_cpp|rmw_cyclonedds_cpp)
-        export RMW_IMPLEMENTATION="$selected"
-        printf '当前终端 DDS 已切换：%s\n' "$RMW_IMPLEMENTATION"
-        ;;
-    esac
-    unset -f _bw_nav_install_in_current_shell
-    return "$status"
-  }
-  _bw_nav_install_in_current_shell "$@"
-  return $?
-fi
-
 set -Eeuo pipefail
 
 SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname -- "$SCRIPT_PATH")"
 SCRIPT_NAME="$(basename -- "$SCRIPT_PATH")"
-SCRIPT_VERSION="2026-11-12.1"
+SCRIPT_VERSION="2026-11-18.1"
 WS="$SCRIPT_DIR"
 MIGRATION_STATE="$WS/.lidar-network-migration.json"
 # MID-360 与 MID-360S 使用不同的 Livox 驱动 launch（msg_MID360_launch.py /
@@ -79,11 +54,13 @@ BASE_APT=(
   build-essential cmake git curl wget unzip pkg-config ca-certificates lsb-release
   iproute2 iputils-arping
   python3-pip python3-dev python3-setuptools python3-wheel python3-colcon-common-extensions
-  python3-pil python3-shapely python3-tk python3-yaml
   pybind11-dev libeigen3-dev libpcl-dev libboost-all-dev libyaml-cpp-dev
   libapr1-dev libaprutil1-dev libopencv-dev python3-pyqt5
 )
 ROS_APT=(
+  ros-humble-ament-cmake-auto ros-humble-ament-cmake-python
+  ros-humble-ament-cmake-gtest ros-humble-ament-cmake-pytest
+  ros-humble-ament-lint-auto ros-humble-ament-lint-common
   ros-humble-navigation2 ros-humble-nav2-bringup ros-humble-nav2-common
   ros-humble-nav2-map-server ros-humble-nav2-costmap-2d ros-humble-nav2-collision-monitor
   ros-humble-nav2-lifecycle-manager ros-humble-nav2-mppi-controller
@@ -106,7 +83,7 @@ declare -A PY_PIP_NAME=(
 
 BUILD_PACKAGES=(
   bw_interface bw_utils bw_bringup bw_serial fast_lio fastlio_lc_pgo ndt_omp_ros2
-  lidar_localization_ros2 livox_ros_driver2 bw_planning_zones bw_fastlio_nav2 bw_std_description
+  lidar_localization_ros2 livox_ros_driver2 bw_fastlio_nav2 bw_std_description
 )
 
 LIVOX_SDK_REF="08f523c"
@@ -125,6 +102,8 @@ UDEV_RULE="/etc/udev/rules.d/99-bw-nav-serial.rules"
 ASSUME_YES=false
 DRY_RUN=false
 CHECK_ONLY=false
+BUILD_ONLY=false
+CLEAN_BUILD=false
 JOBS="$(nproc 2>/dev/null || echo 4)"
 # lidar_localization 组件每个 TU 的编译峰值约 2.9 GiB（PCL/rclcpp/Eigen 模板
 # 在 -O3 下全部展开，-O 级别几乎不影响），最重的 component_subscribers.cpp
@@ -146,10 +125,8 @@ WIRELESS_IGNORED=()
 LOCAL_IPS=()          # 本机所有 IPv4，用来把“自己”从雷达候选里剔掉
 LIDAR_IP=""
 LIDAR_MODEL=""
-LIDAR_DEV_TYPE=""
 LIDAR_SN=""
 LIDAR_IFACE=""
-LIDAR_IP_CHANGED=false   # 用户在本轮显式改过雷达 IP：不再自动迁移网段
 SERIAL_DEV=""
 SERIAL_VID=""
 SERIAL_PID=""
@@ -204,19 +181,18 @@ usage() {
   cat <<EOF
 ${SCRIPT_NAME} — nav_1 一键部署（单文件）
 
-流程：检查依赖 → 安装缺失依赖 → 获取雷达和主机 IP（发现后可选择经 SDK
-      修改雷达 IP）→ 写入雷达配置（含按型号切换 MID-360 / MID-360S 驱动
-      launch）→ 获取串口 → 编写 udev 规则 → 编译 → 配置 DDS（可选）→ 输出结果
+流程：检查依赖 → 安装缺失依赖 → 获取雷达和主机 IP → 写入雷达配置
+      （含按型号切换 MID-360 / MID-360S 驱动 launch）→ 获取串口
+      → 编写 udev 规则 → 编译 → 配置 DDS（可选）→ 输出结果
 
 用法：
   ./${SCRIPT_NAME} [选项]
-  source ./${SCRIPT_NAME} [选项]     # 在当前 Bash 终端自动应用所选 DDS
-
-直接运行时，若修改了 DDS，请在原终端执行脚本输出的 export 命令。
 
 选项：
-  -y, --yes             所有确认都取默认值（雷达 IP 修改、DDS 配置取“不修改”）
+  -y, --yes             所有确认都取默认值（可选 DDS 配置取“不修改”）
       --check           只检查依赖，不安装、不写配置、不编译
+      --build-only      检查并安装依赖、编译，跳过雷达/串口/DDS 配置
+      --clean           备份并清理 build/install/log 等缓存后重新编译
       --dry-run         只打印将要执行的动作，不改系统
       --host-ip <ip>    主机在雷达网段的 IP（不填则现场探测或询问）
       --lidar-ip <ip>   雷达 IP（不填则现场发现或询问，网段由它推导）
@@ -227,8 +203,6 @@ ${SCRIPT_NAME} — nav_1 一键部署（单文件）
   -h, --help            显示本帮助
 
 网络：各有线接口并行广播发现，不限制雷达 IPv4 网段（不跨路由器）。
-      侦测到雷达 IP 后会询问是否修改：选择“是”需输入目标 IP；同网段直接
-      经 SDK 改写并验证，跨网段会一并迁移有线主机地址并持久化。
       雷达网段与任一无线网卡网段相同时，询问是否把雷达和有线主机一起迁移到
       未占用的私有 /24 网段（优先 192.168.10.x）；有线连接通过 NetworkManager
       持久化，无线保持不变。
@@ -237,6 +211,7 @@ ${SCRIPT_NAME} — nav_1 一键部署（单文件）
 示例：
   ./${SCRIPT_NAME}                                   # 正常部署，逐步确认
   ./${SCRIPT_NAME} --check                           # 只体检
+  ./${SCRIPT_NAME} --build-only                      # 迁移后先验证编译
   ./${SCRIPT_NAME} -y --dry-run                      # 演练
   ./${SCRIPT_NAME} --lidar-ip <雷达IP> --host-ip <本机在雷达网段的IP>
 EOF
@@ -247,6 +222,8 @@ parse_args() {
     case "$1" in
       -y|--yes) ASSUME_YES=true; shift ;;
       --check) CHECK_ONLY=true; shift ;;
+      --build-only) BUILD_ONLY=true; shift ;;
+      --clean) CLEAN_BUILD=true; shift ;;
       --dry-run) DRY_RUN=true; shift ;;
       --host-ip) HOST_IP_ARG="${2:?--host-ip 需要 IP}"; shift 2 ;;
       --lidar-ip) LIDAR_IP_ARG="${2:?--lidar-ip 需要 IP}"; shift 2 ;;
@@ -496,6 +473,8 @@ pip_install() {
     pkgs+=("${PY_PIP_NAME[$m]:-$m}")
   done
   (( ${#pkgs[@]} )) || return 0
+  # 每次解析新依赖都保留 NumPy 1.x 的 ABI 约束。
+  [[ " ${pkgs[*]} " == *" numpy==1.24.4 "* ]] || pkgs+=("numpy==1.24.4")
   if $DRY_RUN; then
     act "[dry-run] python3 -m pip install --user -i ${PIP_INDEX} ${pkgs[*]}"
     return 0
@@ -508,6 +487,26 @@ pip_install() {
   fi
   PIP_INSTALLED=${#pkgs[@]}
   ok "pip 安装完成：${#pkgs[@]} 个包"
+}
+
+prepare_livox_sdk_source() {
+  # 固定 SDK 提交的 RapidJSON 把诊断选项格式化成了 "array - bounds"，
+  # GCC 会将其视为未知警告选项。还原选项拼写，不屏蔽编译器诊断。
+  python3 - "$1" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+for path in (Path(sys.argv[1]) / "3rdparty" / "rapidjson").rglob("*.h"):
+    original = path.read_text()
+    patched = re.sub(
+        r"(RAPIDJSON_DIAG_OFF\()([^\n)]+)(\))",
+        lambda match: match[1] + re.sub(r"\s+", "", match[2]) + match[3],
+        original,
+    )
+    if patched != original:
+        path.write_text(patched)
+PY
 }
 
 install_livox_sdk() {
@@ -540,8 +539,9 @@ install_livox_sdk() {
   ok "下载成功：$got"
   mkdir -p "$tmp/src"
   tar -xzf "$tmp/sdk.tar.gz" -C "$tmp/src" --strip-components=1
+  prepare_livox_sdk_source "$tmp/src"
   cmake -S "$tmp/src" -B "$tmp/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
-  cmake --build "$tmp/build" -j"$JOBS" >/dev/null
+  cmake --build "$tmp/build" -j"$(safe_make_jobs)" >/dev/null
   ensure_sudo
   run_root cmake --install "$tmp/build" >/dev/null
   run_root ldconfig || true
@@ -1444,196 +1444,6 @@ migrate_lidar_network() {
   info "迁移目标：雷达 $LIDAR_IP，主机 $HOST_IP（${HOST_IFACE:-待发现的有线接口}）"
 }
 
-livox_ports_free() { # SDK 发现/控制要用的 UDP 端口必须空闲
-  [[ -z "$(ss -H -lun '( sport = :56000 or sport = :56101 or sport = :56201 or sport = :56301 or sport = :56401 or sport = :56501 )')" ]]
-}
-
-private_subnet() { # <a.b.c>：跨网段迁移只允许私有 /24（与迁移记录校验一致）
-  python3 -c 'import ipaddress, sys; sys.exit(0 if ipaddress.ip_network(sys.argv[1] + ".0/24").is_private else 1)' "$1"
-}
-
-refresh_lidar_identity() { # 按当前 LIDAR_IP 重新扫描，补全 SN / 型号 / 有线网卡
-  local ip dev sn iface
-  local -a matches=() scan_ifaces=()
-  [[ -n ${LIDAR_IFACE:-} ]] && scan_ifaces+=("$LIDAR_IFACE")
-  ensure_sudo
-  while IFS='|' read -r ip dev sn iface; do
-    [[ -n $ip ]] || continue
-    [[ $ip == "$LIDAR_IP" ]] && matches+=("$ip|$dev|$sn|$iface")
-  done < <(scan_all_radars "${scan_ifaces[@]}")
-  if (( ${#matches[@]} != 1 )); then
-    warn "无法唯一确认 ${LIDAR_IP} 对应的雷达（匹配 ${#matches[@]} 个）"
-    return 1
-  fi
-  IFS='|' read -r ip dev sn iface <<<"${matches[0]}"
-  LIDAR_IFACE="$iface"; LIDAR_SN="$sn"; LIDAR_DEV_TYPE="$dev"
-  LIDAR_MODEL="$(model_name "$dev")"
-  if [[ $dev != 9 && $dev != 35 ]]; then
-    warn "自动改 IP 仅支持 MID360/MID360S（检测到 dev_type=${dev}）"
-    return 1
-  fi
-  ok "已核验雷达：$(lidar_label "$ip|$dev|$sn")，网卡 ${LIDAR_IFACE}"
-}
-
-default_migration_host() { # <新网段前缀> <新雷达IP> → 新网段主机地址
-  local new_sub="$1" new_lidar="$2" new_host="$1.5"
-  if [[ -n ${HOST_IP_ARG:-} ]] && valid_ipv4 "$HOST_IP_ARG" \
-     && [[ ${HOST_IP_ARG%.*} == "$new_sub" && $HOST_IP_ARG != "$new_lidar" ]]; then
-    new_host="$HOST_IP_ARG"
-  fi
-  [[ $new_host == "$new_lidar" ]] && new_host="$new_sub.6"
-  [[ $new_host == "$new_lidar" ]] && new_host="$new_sub.7"
-  printf '%s' "$new_host"
-}
-
-change_lidar_ip_same_subnet() ( # <iface> <old_ip> <serial> <dev> <new_ip>
-  # 同网段改写：只动雷达 IP，主机地址/路由保持不变；SDK 重启后按 SN 验证。
-  local iface="$1" old_ip="$2" serial="$3" dev="$4" new_ip="$5"
-  local dir host="" cidr candidate rc existing_route
-  local added_host=false route_added=false write_started=false complete=false
-  [[ -f $LIVOX_HEADER && -f $LIVOX_STATIC_LIB ]] || {
-    err "缺少 Livox-SDK2，不能写入雷达 IP"; return 1;
-  }
-  livox_ports_free || {
-    err "Livox UDP 端口已占用，请先停止雷达驱动或其他 SDK 程序"; return 1;
-  }
-  dir="$(mktemp -d)" || return 1
-  same_subnet_cleanup() {
-    # 写雷达前失败只清理本轮临时地址；写后失败则保留，便于确认雷达落在哪个 IP。
-    if ! $write_started; then
-      if $route_added; then run_root ip route del "$old_ip/32" dev "$iface" >/dev/null 2>&1 || true; fi
-      if $added_host; then run_root ip addr del "$host/32" dev "$iface" >/dev/null 2>&1 || true; fi
-    elif ! $complete; then
-      err "写入未完成：雷达可能位于 ${old_ip} 或 ${new_ip}（SN ${serial}）。"
-      err "保留 ${iface} 上的临时地址以便恢复；请确认雷达状态后重试。"
-    fi
-    rm -rf -- "$dir"
-  }
-  trap same_subnet_cleanup EXIT
-  build_lidar_ip_setter "$dir" || return 1
-  while read -r cidr; do
-    cidr="${cidr%/*}"
-    if [[ $cidr == "$SUBNET".* && $cidr != "$old_ip" && $cidr != "$new_ip" ]]; then
-      host="$cidr"; break
-    fi
-  done < <(ip -4 -o addr show dev "$iface" | awk '$3 == "inet" {print $4}')
-  if [[ -z $host ]]; then
-    for candidate in 5 6 250 251 252 253 254; do
-      candidate="$SUBNET.$candidate"
-      [[ $candidate == "$old_ip" || $candidate == "$new_ip" ]] && continue
-      if local_ips | grep -qx "$candidate"; then continue; fi
-      rc=0
-      run_root arping -D -q -c 2 -w 2 -I "$iface" "$candidate" || rc=$?
-      if (( rc == 0 )); then host="$candidate"; break; fi
-      (( rc == 1 )) || { err "ARP 地址检查失败"; return 1; }
-    done
-    [[ -n $host ]] || { err "同网段没有可用的临时主机地址"; return 1; }
-    run_root ip addr add "$host/32" dev "$iface" || return 1
-    added_host=true
-  fi
-  # 主机路由把去往旧雷达 IP 的流量固定在有线口，避免走 Wi-Fi 的同网段路由。
-  existing_route="$(ip -4 route show exact "$old_ip/32")" || return 1
-  if [[ -z $existing_route ]]; then
-    run_root ip route add "$old_ip/32" dev "$iface" src "$host" || return 1
-    route_added=true
-  fi
-  run_root arping -D -q -c 2 -w 2 -I "$iface" "$new_ip" || {
-    err "目标地址 ${new_ip} 已占用或 ARP 检查失败"; return 1;
-  }
-  python3 - "$dir/config.json" "$dev" "$host" "$old_ip" <<'PY_CFG'
-import json, sys
-path, dev, host, lidar = sys.argv[1:]
-ports = {"cmd_data_port": 56100, "push_msg_port": 56200, "point_data_port": 56300,
-         "imu_data_port": 56400, "log_data_port": 56500}
-host_ports = {k: v + 1 for k, v in ports.items()}
-block = "Mid360s" if dev == "35" else "MID360"
-host_info = [dict(host_ip=host, lidar_ip=[lidar], **host_ports)]
-with open(path, "w") as output:
-    json.dump({block: {"lidar_net_info": ports, "host_net_info": host_info},
-               "lidar_configs": [{"ip": lidar, "pcl_data_type": 1, "pattern_mode": 0}]}, output)
-PY_CFG
-  write_started=true
-  "$dir/set_ip" "$dir/config.json" "$old_ip" "$serial" "$new_ip" "$SUBNET.1" || return 1
-  verify_migrated_lidar "$new_ip" "$serial" "$iface" || return 1
-  complete=true
-  if $route_added; then run_root ip route del "$old_ip/32" dev "$iface" >/dev/null 2>&1 || true; fi
-  if $added_host; then run_root ip addr del "$host/32" dev "$iface" >/dev/null 2>&1 || true; fi
-  return 0
-)
-
-maybe_change_lidar_ip() { # 侦测到雷达 IP 后询问是否经 SDK 改写
-  local target target_sub new_host tries=0
-  [[ -n ${LIDAR_IP:-} ]] || return 0
-  if ! confirm "是否修改雷达 IP（当前 ${LIDAR_IP}）？" N; then
-    info "保持雷达 IP：${LIDAR_IP}"
-    return 0
-  fi
-  while (( tries < 3 )); do
-    target="$(ask "请输入新的雷达 IP（当前 ${LIDAR_IP}）: " "")"
-    if ! valid_ipv4 "$target"; then
-      warn "不是合法的 IPv4：${target:-（空）}"
-    elif [[ $target =~ (^|\.)0[0-9] ]]; then
-      warn "IP 不能包含前导零：$target"
-    elif [[ $target == "$LIDAR_IP" ]]; then
-      warn "新 IP 与当前 IP 相同：$target"
-    elif [[ ${target##*.} == 0 || ${target##*.} == 255 ]]; then
-      warn "不能使用网络地址或广播地址：$target"
-    elif local_ips | grep -qx "$target"; then
-      warn "新 IP 是本机地址：$target"
-    else
-      target_sub="$(subnet_of "$target")"
-      if [[ $target_sub != "$SUBNET" ]] && ! private_subnet "$target_sub"; then
-        warn "跨网段目标必须是私有网段：$target"
-      else
-        break
-      fi
-    fi
-    target=""; tries=$((tries + 1))
-  done
-  if [[ -z $target ]]; then
-    warn "未获得有效的新雷达 IP，保持 ${LIDAR_IP}"
-    return 0
-  fi
-  target_sub="$(subnet_of "$target")"
-  if $DRY_RUN; then
-    if [[ $target_sub == "$SUBNET" ]]; then
-      info "[dry-run] 通过 SDK 将雷达 ${LIDAR_IP} → ${target}（同网段），重启后按 SN 验证"
-    else
-      new_host="$(default_migration_host "$target_sub" "$target")"
-      info "[dry-run] 通过 SDK 将雷达 ${LIDAR_IP} → ${target}；主机 ${new_host}/24；nmcli 持久化"
-      HOST_IP="$new_host"; HOST_CIDR="$new_host/24"
-    fi
-    LIDAR_IP="$target"; SUBNET="$target_sub"; LIDAR_IP_CHANGED=true
-    return 0
-  fi
-  ensure_sudo
-  if ! refresh_lidar_identity; then
-    err "无法确认雷达身份，取消修改并停止部署；雷达 IP 保持 ${LIDAR_IP}"
-    return 1
-  fi
-  if [[ $target_sub == "$SUBNET" ]]; then
-    act "同网段修改雷达 IP：${LIDAR_IP} → ${target}"
-    if ! change_lidar_ip_same_subnet "$LIDAR_IFACE" "$LIDAR_IP" "$LIDAR_SN" "$LIDAR_DEV_TYPE" "$target"; then
-      err "雷达 IP 修改失败，停止部署；仍为 ${LIDAR_IP}"
-      return 1
-    fi
-  else
-    new_host="$(default_migration_host "$target_sub" "$target")"
-    if [[ -n $(wifi_on_subnet "$target_sub" || true) ]]; then
-      warn "新网段 ${target_sub}.0/24 与 Wi-Fi 重叠；按指定 IP 继续，但雷达数据可能走错接口"
-    fi
-    act "跨网段修改雷达 IP：${LIDAR_IP} → ${target}，主机 ${new_host}/24"
-    if ! migration_transaction "$LIDAR_IFACE" "$LIDAR_IP" "$LIDAR_SN" "$LIDAR_DEV_TYPE" \
-         "$target_sub" "$new_host" "$target"; then
-      err "雷达 IP 修改失败，停止部署；雷达可能位于 ${LIDAR_IP} 或 ${target}"
-      return 1
-    fi
-    HOST_IP="$new_host"; HOST_CIDR="$new_host/24"
-  fi
-  LIDAR_IP="$target"; SUBNET="$target_sub"; LIDAR_IP_CHANGED=true
-  ok "雷达 IP 已修改：${LIDAR_IP}（SN ${LIDAR_SN}）"
-}
-
 ask_radar_ip() { # 手动输入雷达 IP；成功设置 LIDAR_IP / SUBNET
   if $ASSUME_YES || [[ ! -t 0 ]]; then return 1; fi
   local ans tries=0
@@ -1775,7 +1585,6 @@ get_ips() {
       LIDAR_IP="${pick%%|*}"
       IFS='|' read -r LIDAR_IP dev LIDAR_SN LIDAR_IFACE <<<"$pick"
       LIDAR_MODEL="$(model_name "$dev")"
-      LIDAR_DEV_TYPE="$dev"
       SUBNET="$(subnet_of "$LIDAR_IP")"
     else
       warn "未扫描到雷达"
@@ -1785,11 +1594,6 @@ get_ips() {
       fi
       info "雷达 IP（手动）：$LIDAR_IP"
     fi
-  fi
-
-  # ---- 侦测到雷达 IP 后：询问是否经 SDK 修改（需先停止驱动） ----
-  if ! maybe_change_lidar_ip; then
-    return 1
   fi
 
   # ---- 雷达网段与 Wi-Fi 网段相同：先询问，再决定是否迁移雷达和有线主机 IP ----
@@ -1805,16 +1609,12 @@ get_ips() {
       [[ -n $wifi_ifc ]] && printf '    - %s  %s\n' "$wifi_ifc" "$wifi_cidr"
     done <<<"$wifi_hits"
     info "同一网段同时出现在有线和无线网卡上会造成路由冲突，雷达数据可能走错接口。"
-    if $LIDAR_IP_CHANGED; then
-      warn "你已手动指定雷达 IP；保留该网段，不再自动迁移。"
-      SKIPPED+=("雷达/有线 IP 迁移（用户已手动修改雷达 IP）")
-    elif confirm "是否把雷达和有线主机 IP 一起迁移到其它未占用网段？" Y; then
+    if confirm "是否把雷达和有线主机 IP 一起迁移到其它未占用网段？" Y; then
       migrate_lidar_network
       return $?
-    else
-      warn "保留当前网段；若雷达数据异常，请重新运行并选择迁移。"
-      SKIPPED+=("雷达/有线 IP 迁移（用户跳过，与 Wi-Fi 网段冲突）")
     fi
+    warn "保留当前网段；若雷达数据异常，请重新运行并选择迁移。"
+    SKIPPED+=("雷达/有线 IP 迁移（用户跳过，与 Wi-Fi 网段冲突）")
   fi
 
   # ---- 主机 IP：已有就用；没有就问 ----
@@ -2135,14 +1935,65 @@ $rule"
 # ----------------------------------------------------------------------------
 # 步骤 7：编译
 # ----------------------------------------------------------------------------
+build_environment_id() {
+  # 不执行缓存内容；指纹覆盖同路径换电脑、目录迁移、架构和工具链变化。
+  printf 'format=1\nworkspace=%s\narchitecture=%s\n' "$WS" "$(uname -m)"
+  if [[ -r /etc/machine-id ]]; then
+    printf 'machine=%s\n' "$(cksum < /etc/machine-id)"
+  else
+    printf 'machine=%s\n' "$(hostname)"
+  fi
+  printf 'compiler=%s\n' "${CXX:-c++}"
+  "${CXX:-c++}" -dumpmachine 2>/dev/null || true
+  "${CXX:-c++}" -dumpfullversion 2>/dev/null || true
+  cmake --version | head -n 1
+  python3 --version
+  [[ ! -r /etc/os-release ]] || cat /etc/os-release
+}
+
+prepare_build_workspace() {
+  local fingerprint marker="$WS/build/.nav-build-environment" backup dir entry
+  local -a old_logs=()
+  fingerprint="$(build_environment_id)"
+  if ! $CLEAN_BUILD && [[ -f $marker ]] && [[ $(cat "$marker") == "$fingerprint" ]]; then
+    return 0
+  fi
+
+  # init_log 已经打开本次日志；只移动旧日志，保留正在写入的文件。
+  for entry in "$WS"/log/* "$WS"/log/.[!.]* "$WS"/log/..?*; do
+    [[ -e $entry || -L $entry ]] || continue
+    [[ $entry == "$LOG_FILE" || $entry == "$WS/log/COLCON_IGNORE" ]] && continue
+    old_logs+=("$entry")
+  done
+  if [[ -e $WS/build || -L $WS/build || -e $WS/install || -L $WS/install ||
+        -e $WS/.pytest_cache || ${#old_logs[@]} -gt 0 ]]; then
+    if $DRY_RUN; then
+      act "[dry-run] 备份并清理 build/、install/、旧 log/、.pytest_cache/ 后重新编译"
+      return 0
+    fi
+    mkdir -p "$WS/.build-backups"
+    touch "$WS/.build-backups/COLCON_IGNORE"
+    backup="$(mktemp -d "$WS/.build-backups/$(date +%Y%m%d-%H%M%S).XXXXXX")"
+    for dir in build install .pytest_cache; do
+      if [[ -e $WS/$dir || -L $WS/$dir ]]; then
+        mv -- "$WS/$dir" "$backup/" || return 1
+      fi
+    done
+    if (( ${#old_logs[@]} )); then
+      mkdir -p "$backup/log"
+      mv -- "${old_logs[@]}" "$backup/log/" || return 1
+    fi
+    info "已清理旧构建及日志缓存，备份至：$backup"
+  fi
+  $DRY_RUN && return 0
+  mkdir -p "$WS/build"
+  printf '%s\n' "$fingerprint" > "$marker"
+  CLEAN_BUILD=false
+}
+
 run_build() {
   step 7 9 "编译工作空间"
-  act "加载 ROS 2 Humble 环境"
-  set +u
-  # shellcheck disable=SC1091
-  source /opt/ros/humble/setup.bash
-  set -u
-  ok "ROS 环境已加载"
+  prepare_build_workspace || return 1
 
   local -a pkgs=()
   local p d
@@ -2167,34 +2018,38 @@ run_build() {
   livox_ok || warn "Livox-SDK2 静态库仍缺失，livox_ros_driver2 很可能编译失败"
   gtsam_ok || warn "GTSAM 仍缺失，fastlio_lc_pgo 很可能编译失败"
 
-  local make_jobs pkg_workers
+  local make_jobs pkg_workers=1
   make_jobs="$(safe_make_jobs)"
-  pkg_workers="$JOBS"
+  # make 并行度已经按整机可用内存计算，不能再乘以同时构建的包数。
   if (( make_jobs < JOBS )); then
-    pkg_workers=1
-    warn "可用内存有限：make 并行度 ${JOBS} → ${make_jobs}，包并行度 → 1（单个定位组件 TU 峰值约 3 GiB）"
+    info "按可用内存调整 make 并行度：${JOBS} → ${make_jobs}，包并行度为 1"
   fi
 
   if $DRY_RUN; then
-    act "[dry-run] MAKEFLAGS=-j${make_jobs} colcon build --symlink-install --packages-select ${pkgs[*]} --parallel-workers ${pkg_workers} --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF"
+    act "[dry-run] 加载独立 ROS 环境；MAKEFLAGS=-j${make_jobs} colcon build --base-paths $WS/src --symlink-install --packages-select ${pkgs[*]} --parallel-workers ${pkg_workers} --cmake-args -DCMAKE_BUILD_TYPE=Release"
     BUILD_RESULT="dry-run（未编译）"
     return 0
   fi
 
   act "colcon build（make 并行 ${make_jobs}，包并行 ${pkg_workers}）"
   cd "$WS"
-  local rc=0 saved_makeflags="${MAKEFLAGS-}"
-  # 显式设置 MAKEFLAGS 后，colcon 不再自行追加 -j$(nproc)；make 会采用该值。
-  export MAKEFLAGS="-j${make_jobs}"
-  colcon build --symlink-install --packages-select "${pkgs[@]}" \
+  local rc=0
+  # 只在子进程加载系统 ROS，避免已 source 的旧 install/ 或其它工作空间
+  # 污染迁移后的依赖发现；不改变调用者的 shell 环境。
+  env -u AMENT_PREFIX_PATH -u CMAKE_PREFIX_PATH -u COLCON_PREFIX_PATH \
+    -u ROS_PACKAGE_PATH -u PYTHONPATH -u LD_LIBRARY_PATH \
+    -u ROS_DISTRO -u ROS_VERSION -u ROS_PYTHON_VERSION \
+    -u CMAKE_BUILD_PARALLEL_LEVEL \
+    MAKEFLAGS="-j${make_jobs}" COLCON_DEFAULTS_FILE=/dev/null \
+    bash --noprofile --norc -c '
+      set -eo pipefail
+      source /opt/ros/humble/setup.bash
+      exec colcon "$@"
+    ' nav-build build --base-paths "$WS/src" \
+    --symlink-install --packages-select "${pkgs[@]}" \
     --parallel-workers "$pkg_workers" \
-    --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+    --cmake-args -DCMAKE_BUILD_TYPE=Release \
     --event-handlers console_cohesion+ || rc=$?
-  if [[ -n $saved_makeflags ]]; then
-    export MAKEFLAGS="$saved_makeflags"
-  else
-    unset MAKEFLAGS
-  fi
 
   if (( rc == 0 )); then
     ok "编译完成"
@@ -2218,7 +2073,6 @@ run_build() {
 DDS_RC_BEGIN="# >>> bw_nav DDS (install.sh) >>>"
 DDS_RC_END="# <<< bw_nav DDS (install.sh) <<<"
 DDS_RESULT="未修改"
-DDS_SELECTED_RMW=""
 
 dds_setting_label() { # rmw 包名 → 展示名
   case "$1" in
@@ -2277,7 +2131,7 @@ configure_dds() {
   printf '\n'
   printf '    1) fastdds      rmw_fastrtps_cpp（ROS 2 Humble 默认）\n'
   printf '    2) cyclonedds   rmw_cyclonedds_cpp\n'
-  ans="$(ask '选择 DDS [1/2，默认 2]: ' 2)"
+  ans="$(ask '选择 DDS [1/2，默认 1]: ' 1)"
 
   case "$ans" in
     2|cyclone*|Cyclone*|cyc*|Cyc*)
@@ -2285,8 +2139,8 @@ configure_dds() {
     1|fast*|Fast*)
       label=fastdds; rmw=rmw_fastrtps_cpp; pkg=ros-humble-rmw-fastrtps-cpp ;;
     *)
-      warn "无法识别「${ans}」，默认使用 cyclonedds"
-      label=cyclonedds; rmw=rmw_cyclonedds_cpp; pkg=ros-humble-rmw-cyclonedds-cpp ;;
+      warn "无法识别「${ans}」，默认使用 fastdds"
+      label=fastdds; rmw=rmw_fastrtps_cpp; pkg=ros-humble-rmw-fastrtps-cpp ;;
   esac
 
   if pkg_installed "$pkg"; then
@@ -2326,19 +2180,8 @@ configure_dds() {
     return 0
   fi
   ok "已写入 ${rc_updated[*]}：RMW_IMPLEMENTATION=$rmw"
-  DDS_SELECTED_RMW="$rmw"
+  info "新开终端生效；当前终端可执行 source ${rc_updated[0]}（必要时先 ros2 daemon stop）"
   DDS_RESULT="$label（$rmw）"
-}
-
-finish_dds() {
-  [[ -n $DDS_SELECTED_RMW ]] || return 0
-  info '若 ROS 2 CLI 仍使用旧 DDS，切换后可执行 ros2 daemon stop。'
-  if [[ ${BW_NAV_INSTALL_REPORT_DDS:-} == 1 ]]; then
-    printf '%s\n' "$DDS_SELECTED_RMW" >&3
-  else
-    info '请在运行安装脚本的同一终端执行以下命令，使 DDS 立即生效：'
-    printf '    export RMW_IMPLEMENTATION=%s\n' "$DDS_SELECTED_RMW"
-  fi
 }
 
 # ----------------------------------------------------------------------------
@@ -2452,18 +2295,23 @@ main() {
   fi
 
   install_missing
-  get_ips
-  write_ip_config
-  select_driver_launch
-  get_serial
-  setup_udev
+  # 在访问复制来的 install/ 配置符号链接之前，先隔离旧构建产物。
+  prepare_build_workspace
+  if ! $BUILD_ONLY; then
+    get_ips
+    write_ip_config
+    select_driver_launch
+    get_serial
+    setup_udev
+  fi
   run_build
-  configure_dds
+  if ! $BUILD_ONLY; then configure_dds; fi
   print_result
-  finish_dds
 
   (( ${#ERRORS[@]} == 0 )) || exit 1
   exit 0
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

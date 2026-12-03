@@ -262,6 +262,14 @@ if(pybind11_FOUND AND Python3_Development.Module_FOUND)
     LIBRARY DESTINATION lib/${PROJECT_NAME})
   set(G2_NDT_SCORE_BUILT TRUE)
   message(STATUS "lidar_localization: building optional g2_ndt_score pybind11 backend")
+  # pybind11 adds bare -flto on GCC. Use GCC 10+'s automatic LTO scheduling
+  # instead of the implicit serial fallback, keeping release optimization.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+      CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 10)
+    foreach(backend bbs_cpp g2_ndt_score)
+      target_link_libraries(${backend} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-flto=auto>")
+    endforeach()
+  endif()
 else()
   message(STATUS "lidar_localization: pybind11/Python3 Development.Module not found; bbs_cpp backend disabled (Python fallback)")
 endif()
@@ -607,14 +615,14 @@ if(BUILD_TESTING)
     COMMAND test_twist_gtsam_smoother
   )
 
-  add_executable(bbs_branch_and_bound_regression
-    test/bbs_branch_and_bound_regression.cpp)
-  # The regression includes bbs_golden_fixtures.inc from the test/ directory.
-  target_include_directories(bbs_branch_and_bound_regression PRIVATE
+  add_executable(test_bbs_branch_and_bound
+    test/test_bbs_branch_and_bound.cpp)
+  # The test includes bbs_golden_fixtures.inc from the test/ directory.
+  target_include_directories(test_bbs_branch_and_bound PRIVATE
     include test)
   add_test(
     NAME bbs_branch_and_bound
-    COMMAND bbs_branch_and_bound_regression
+    COMMAND test_bbs_branch_and_bound
   )
 
   add_executable(test_initial_pose_bridge_reset test/test_initial_pose_bridge_reset.cpp)
