@@ -14,7 +14,9 @@ def generate_launch_description():
     fast_lio_share = get_package_share_directory("fast_lio")
     livox_share = get_package_share_directory("livox_ros_driver2")
     integration_share = get_package_share_directory("bw_fastlio_nav2")
-    workspace = Path(integration_share).resolve().parents[3]
+    workspace = next((p for p in Path(integration_share).resolve().parents
+                      if (p / "src").is_dir() and (p / "install.sh").is_file()),
+                     Path(integration_share).resolve().parents[3])
     save_directory = LaunchConfiguration("save_directory")
     rviz = LaunchConfiguration("rviz")
     obstacle_grid = LaunchConfiguration("obstacle_grid")

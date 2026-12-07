@@ -23,7 +23,7 @@ __pycache__/
 *.mcap
 
 # 上游 FAST_LIO 文档动图与 PDF（约 128M，非运行必需）
-/src/FAST_LIO/doc/
+/src/perception/FAST_LIO/doc/
 
 # 本地工具与内部文档（不上传到公开仓库）
 /manual.md

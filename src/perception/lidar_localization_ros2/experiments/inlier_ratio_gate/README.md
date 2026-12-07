@@ -190,7 +190,7 @@ both look like the cause. With the background rebuild, neither changes 0.8.
 ```bash
 source /opt/ros/jazzy/setup.bash
 python3 experiments/inlier_ratio_gate/export_scans.py KOIDE_DATA /tmp/scans 100 190
-g++ -O3 -DNDEBUG -std=c++17 -fopenmp -I"$WS/src/ndt_omp_ros2/include" \
+g++ -O3 -DNDEBUG -std=c++17 -fopenmp -I"$WS/src/perception/ndt_omp_ros2/include" \
   -I/usr/include/pcl-1.14 -I/usr/include/eigen3 \
   experiments/inlier_ratio_gate/koide_probe.cpp -o /tmp/koide_probe \
   -lpcl_common -lpcl_filters -lpcl_kdtree -lpcl_search -lpcl_registration

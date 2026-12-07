@@ -68,8 +68,8 @@ MIGRATION_STATE="$WS/.lidar-network-migration.json"
 # msg_MID360s_launch.py），两者读取的配置块也不同。识别出型号后改写这两个
 # launch 里的驱动引用，避免 360 被 360S 的 launch 按 360S 初始化而收不到点云。
 LIDAR_DRIVER_LAUNCH_FILES=(
-  "$WS/src/bw_fastlio_nav2/launch/mid360_nav2_localization.launch.py"
-  "$WS/src/bw_fastlio_nav2/launch/mid360_pgo_mapping.launch.py"
+  "$WS/src/decision/bw_fastlio_nav2/launch/mid360_nav2_localization.launch.py"
+  "$WS/src/decision/bw_fastlio_nav2/launch/mid360_pgo_mapping.launch.py"
 )
 
 # ----------------------------------------------------------------------------
@@ -683,7 +683,7 @@ PY
 
 livox_config_files() {
   local d f
-  for d in "$WS/src/livox_ros_driver2/config" "$WS/install/livox_ros_driver2/share/livox_ros_driver2/config"; do
+  for d in "$WS/src/communication/livox_ros_driver2/config" "$WS/install/livox_ros_driver2/share/livox_ros_driver2/config"; do
     [[ -d $d ]] || continue
     for f in MID360s_config.json MID360_config.json; do
       [[ -f "$d/$f" ]] && printf '%s\n' "$d/$f"
@@ -693,7 +693,7 @@ livox_config_files() {
 
 first_config() {
   local d
-  for d in "$WS/src/livox_ros_driver2/config" "$WS/install/livox_ros_driver2/share/livox_ros_driver2/config"; do
+  for d in "$WS/src/communication/livox_ros_driver2/config" "$WS/install/livox_ros_driver2/share/livox_ros_driver2/config"; do
     [[ -f "$d/MID360s_config.json" ]] && { printf '%s' "$d/MID360s_config.json"; return 0; }
   done
   return 1
@@ -874,7 +874,7 @@ select_driver_launch() {
     [[ -f $f ]] && files+=("$f")
   done
   if (( ${#files[@]} == 0 )); then
-    warn "没有找到驱动 launch 文件（$WS/src/bw_fastlio_nav2/launch）"
+    warn "没有找到驱动 launch 文件（$WS/src/decision/bw_fastlio_nav2/launch）"
     SKIPPED+=("驱动 launch 选择（文件缺失）")
     return 0
   fi

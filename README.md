@@ -9,7 +9,7 @@
 - 三维点云到 Nav2 二维栅格（PGM）生成
 - 基于 Nav2 的定位、路径规划与自主导航
 - 命名点位记录与一键导航
-- [多边形禁行区](src/bw_planning_zones/README.md)：独立 GUI 和 ROS 服务编辑，全局规划硬障碍，RViz 红色填充
+- [多边形禁行区](src/decision/bw_planning_zones/README.md)：独立 GUI 和 ROS 服务编辑，全局规划硬障碍，RViz 红色填充
 
 ## 环境要求
 
@@ -44,7 +44,7 @@ MAKEFLAGS=-j3 colcon build --parallel-workers 1 \
 
 MINCO 模式使用纯 C++ 轨迹优化和差速 MPC；模型自滤除、ROGMap/ESDF、
 独立恢复速度仲裁、Pro 模型反馈及 Foxglove 碰撞轮廓见
-[导航配置说明](src/bw_fastlio_nav2/README.md)。
+[导航配置说明](src/decision/bw_fastlio_nav2/README.md)。
 
 > 使用 bash 时，下文所有 `source install/setup.zsh` 请替换为 `source install/setup.bash`。
 
@@ -187,11 +187,22 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/bw_bringup` | 系统启动与 bringup |
-| `src/bw_fastlio_nav2` | FAST-LIO2 + Nav2 集成，建图/PGO/栅格生成 launch |
-| `src/bw_interface` | 自定义消息与服务接口 |
-| `src/bw_serial` | 底盘串口通信 |
-| `src/bw_utils` | 通用工具库 |
-| `src/bw_std_description` | 机器人 URDF 与网格模型 |
-| `src/fastlio_lc_pgo` | Scan Context + GTSAM 回环检测与位姿图优化 |
+| `src/decision/bw_bringup` | 系统启动与 bringup |
+| `src/decision/bw_fastlio_nav2` | FAST-LIO2 + Nav2 集成，建图/PGO/栅格生成 launch |
+| `src/communication/bw_interface` | 自定义消息与服务接口 |
+| `src/communication/bw_serial` | 底盘串口通信 |
+| `src/communication/bw_utils` | 通用工具库 |
+| `src/control/bw_std_description` | 机器人 URDF 与网格模型 |
+| `src/perception/fastlio_lc_pgo` | Scan Context + GTSAM 回环检测与位姿图优化 |
 | `install.sh` | 一键部署脚本 |
+
+## Source groups
+
+- `src/perception`: FAST-LIO, localization, PGO, registration, model self-filtering and ROGMap/ESDF.
+- `src/control`: native MINCO/MPC and robot model descriptions.
+- `src/communication`: serial and LiDAR device transport, message interfaces and shared utilities.
+- `src/decision`: Nav2 orchestration, behavior trees, planning zones and system bringup.
+
+ROS package names and package resource URIs are unchanged. Colcon discovers
+packages recursively under `src`. Build in a fresh build/install overlay after
+this path-only reorganization to avoid stale CMake source paths or symlinks.

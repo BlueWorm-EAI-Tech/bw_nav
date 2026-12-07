@@ -1205,7 +1205,9 @@ def _launch_setup(context):
 
 def generate_launch_description():
     package_share = get_package_share_directory("bw_fastlio_nav2")
-    workspace = Path(package_share).resolve().parents[3]
+    workspace = next((p for p in Path(package_share).resolve().parents
+                      if (p / "src").is_dir() and (p / "install.sh").is_file()),
+                     Path(package_share).resolve().parents[3])
     return LaunchDescription([
         # Fast DDS shared-memory endpoints can survive an unclean shutdown and
         # silently drop local lifecycle service replies. Keep this all-local

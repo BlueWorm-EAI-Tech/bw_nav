@@ -126,7 +126,7 @@ of its scans are smaller than the dense stretch above.
 ```bash
 source /opt/ros/jazzy/setup.bash
 python3 experiments/ndt_alignment_cost/export_scans.py FIXTURE /tmp/boreas_scans
-g++ -O3 -DNDEBUG -std=c++17 -fopenmp -Iinclude -I"$WS/src/ndt_omp_ros2/include" \
+g++ -O3 -DNDEBUG -std=c++17 -fopenmp -Iinclude -I"$WS/src/perception/ndt_omp_ros2/include" \
   -I/usr/include/pcl-1.14 -I/usr/include/eigen3 \
   experiments/ndt_alignment_cost/boreas_ndt_bench.cpp -o /tmp/boreas_ndt_bench \
   -lpcl_common -lpcl_filters -lpcl_kdtree -lpcl_search -lpcl_registration

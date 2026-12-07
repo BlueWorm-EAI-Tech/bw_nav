@@ -216,7 +216,9 @@ def _launch(context):
 
 def generate_launch_description():
     share = get_package_share_directory("bw_fastlio_nav2")
-    workspace = Path(share).resolve().parents[3]
+    workspace = next((p for p in Path(share).resolve().parents
+                      if (p / "src").is_dir() and (p / "install.sh").is_file()),
+                     Path(share).resolve().parents[3])
     return LaunchDescription([
         DeclareLaunchArgument(
             "pcd_map",
