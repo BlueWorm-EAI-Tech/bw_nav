@@ -199,7 +199,6 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 ## Source groups
 
 - `src/perception`: FAST-LIO, localization, PGO, registration and model self-filtering.
-- `src/control`: reserved for standalone control packages; current MINCO/MPC is a Nav2 plugin.
 - `src/description`: Pro and STD robot model descriptions.
 - `src/plugins`: native MINCO/MPC and ROGMap/ESDF with Nav2 recovery plugins.
 - `src/communication`: serial and LiDAR device transport, message interfaces and shared utilities.
