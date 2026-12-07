@@ -9,7 +9,7 @@
 - 三维点云到 Nav2 二维栅格（PGM）生成
 - 基于 Nav2 的定位、路径规划与自主导航
 - 命名点位记录与一键导航
-- [多边形禁行区](src/bw_planning_zones/README.md)：独立 GUI 和 ROS 服务编辑，全局规划高代价避让，RViz 红色填充
+- [多边形禁行区](src/decision/bw_planning_zones/README.md)：独立 GUI 和 ROS 服务编辑，全局规划硬障碍，RViz 红色填充
 
 ## 环境要求
 
@@ -34,14 +34,17 @@ cd ~/nav
 4. 执行 `colcon build` 编译工作空间
 5. 可选配置 DDS（fastdds / cyclonedds）
 
-`install.sh` 会显式使用 `Release` 和 `-DBUILD_TESTING=OFF`，跳过测试目标。
-手动运行 `colcon build` 时，如需与安装脚本保持一致，请显式传入这两个参数。
-需要构建测试时，显式开启：
+此生产分支不分发测试文件，CMake 不编译或注册测试目标。
+手动构建可使用：
 
 ```bash
 MAKEFLAGS=-j3 colcon build --parallel-workers 1 \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
+
+MINCO 模式使用纯 C++ 轨迹优化和差速 MPC；模型自滤除、ROGMap/ESDF、
+独立恢复速度仲裁、Pro 模型反馈及 Foxglove 碰撞轮廓见
+[导航配置说明](src/decision/bw_fastlio_nav2/README.md)。
 
 > 使用 bash 时，下文所有 `source install/setup.zsh` 请替换为 `source install/setup.bash`。
 
@@ -149,6 +152,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | 参数 | 说明 |
 | --- | --- |
 | `enable_motion` | 是否允许底盘运动 |
+| `controller_mode` | `rpp`（默认，原行为）或 `minco`（MINCO + MPC；重启导航后切换） |
 | `protocol_version` | 底盘协议版本，当前为 `v3` |
 | `robot_version` | 机器人版本，当前为 `2.0` |
 | `mantis_protocol_version` | 单底盘为 `v3_chassis`，整机为 `v3` |
@@ -157,6 +161,14 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `serial_frequency` | 串口通信频率 `1000` |
 | `start_serial` | 是否启动 `mantis_comm_node`，默认 `true`；串口节点已由其它 launch 启动，或只跑定位/Nav2 时设为 `false` |
 | `rviz` | 是否启动 RViz |
+
+### V6 实车：RPP / MINCO 切换
+
+沿用当前能运行的实车 launch 命令，地图、机器人序列号、串口等参数不变，只把 `controller_mode:=rpp` 换成 `controller_mode:=minco`。省略该参数仍走原 RPP。切换前取消目标并停稳，退出旧 launch 后再启动，不在任务执行中切换。
+
+- `minco` 复用已有 Nav2 规划器、路径平滑器、定位与行为树，使用其路径生成有时间的 MINCO 曲线，由差速 MPC 跟踪。MINCO 跟踪器上限为 `0.20 m/s`、`0.55 rad/s`，只输出前进与转向；速度仍由 Nav2 经原 velocity smoother 和底盘 relay 下发。MINCO 模式不启动独立 `escape_node`；既有 Nav2 恢复动作仍会运行，跟踪器的速度上限不约束这些独立动作。
+- 首次启动先保留默认 `enable_motion:=false`，确认定位就绪、`/controller_server` 已激活，且 `ros2 param get /controller_server FollowPath.plugin` 显示 `bw_minco_navigation/MincoController`。确认后只在空旷场地沿用原来的运动使能参数启动，发同起点、同终点、带一个缓弯的短目标；用平常的 RViz 或 `./points`，不需要另起仿真或测试节点。
+- 实车首轮保留现有到点容差与底盘标定，不套用仿真的 5 cm / 5°。记录 Nav2 结果、是否有停车或恢复，以及 `/nav2_odom` 的实际速度；若规划拒绝、轨迹偏差过大或恢复反复触发，取消目标、停稳并用 `controller_mode:=rpp` 重启。首轮保持急停可用；本次接入未做实车验收。
 
 ### 6. 点位记录与导航
 
@@ -175,11 +187,23 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/bw_bringup` | 系统启动与 bringup |
-| `src/bw_fastlio_nav2` | FAST-LIO2 + Nav2 集成，建图/PGO/栅格生成 launch |
-| `src/bw_interface` | 自定义消息与服务接口 |
-| `src/bw_serial` | 底盘串口通信 |
-| `src/bw_utils` | 通用工具库 |
-| `src/bw_std_description` | 机器人 URDF 与网格模型 |
-| `src/fastlio_lc_pgo` | Scan Context + GTSAM 回环检测与位姿图优化 |
+| `src/decision/bw_bringup` | 系统启动与 bringup |
+| `src/decision/bw_fastlio_nav2` | FAST-LIO2 + Nav2 集成，建图/PGO/栅格生成 launch |
+| `src/communication/bw_interface` | 自定义消息与服务接口 |
+| `src/communication/bw_serial` | 底盘串口通信 |
+| `src/communication/bw_utils` | 通用工具库 |
+| `src/description/bw_std_description` | 机器人 URDF 与网格模型 |
+| `src/perception/fastlio_lc_pgo` | Scan Context + GTSAM 回环检测与位姿图优化 |
 | `install.sh` | 一键部署脚本 |
+
+## Source groups
+
+- `src/perception`: FAST-LIO, localization, PGO, registration and model self-filtering.
+- `src/description`: Pro and STD robot model descriptions.
+- `src/plugins`: native MINCO/MPC and ROGMap/ESDF with Nav2 recovery plugins.
+- `src/communication`: serial and LiDAR device transport, message interfaces and shared utilities.
+- `src/decision`: Nav2 orchestration, behavior trees, planning zones and system bringup.
+
+ROS package names and package resource URIs are unchanged. Colcon discovers
+packages recursively under `src`. Build in a fresh build/install overlay after
+this path-only reorganization to avoid stale CMake source paths or symlinks.

@@ -23,7 +23,7 @@ __pycache__/
 *.mcap
 
 # 上游 FAST_LIO 文档动图与 PDF（约 128M，非运行必需）
-/src/FAST_LIO/doc/
+/src/perception/FAST_LIO/doc/
 
 # 本地工具与内部文档（不上传到公开仓库）
 /manual.md
@@ -31,6 +31,7 @@ __pycache__/
 /tools/
 /tests/
 /src/rqt_bw_map_tuner/
+/src/bw_minco_sim/
 /bw_nav_debug_gui.py
 
 # 编辑器/备份临时文件
@@ -40,3 +41,9 @@ __pycache__/
 *~
 .DS_Store
 *.swp
+
+# Tests and local verification are not distributed in the production branch.
+**/test/
+**/tests/
+**/test_*
+**/*_test.cpp

@@ -1,0 +1,4 @@
+
+# Preserve upstream source/license/patch bytes verbatim.
+src/plugins/esdf_rogmap/vendor/** -whitespace
+src/perception/robot_self_filter/** -whitespace

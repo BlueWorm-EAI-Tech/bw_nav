@@ -1,0 +1,1 @@
+<package format="3"><name>mantis25_light_description</name><version>0.1.0</version><description>Offline conservative collision candidate; original visuals retained</description><maintainer email="local@example.invalid">local</maintainer><license>Proprietary</license><buildtool_depend>ament_cmake</buildtool_depend><export><build_type>ament_cmake</build_type></export></package>

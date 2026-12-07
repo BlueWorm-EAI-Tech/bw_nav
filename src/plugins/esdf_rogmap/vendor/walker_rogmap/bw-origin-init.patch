@@ -1,0 +1,16 @@
+--- a/include/rog_map/rog_map_core/sliding_map.h
++++ b/include/rog_map/rog_map_core/sliding_map.h
+@@ -81,8 +81,11 @@
+             int map_vox_num{0};
+         } sc_;
+ 
+-        Vec3f local_map_origin_d_, local_map_bound_min_d_, local_map_bound_max_d_;
+-        Vec3i local_map_origin_i_, local_map_bound_min_i_, local_map_bound_max_i_;
++        // BW adapter: define origin before the first sliding update (Eigen leaves it uninitialized).
++        Vec3f local_map_origin_d_{Vec3f::Zero()}, local_map_bound_min_d_{Vec3f::Zero()},
++              local_map_bound_max_d_{Vec3f::Zero()};
++        Vec3i local_map_origin_i_{Vec3i::Zero()}, local_map_bound_min_i_{Vec3i::Zero()},
++              local_map_bound_max_i_{Vec3i::Zero()};
+ 
+         virtual void resetLocalMap() = 0;
+ 

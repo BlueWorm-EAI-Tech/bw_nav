@@ -1,0 +1,30 @@
+{
+  "left_wrist_old_from_new": [
+    [
+      0.9986919773733816,
+      0.04648606516237015,
+      -0.02129272354035937,
+      0.0
+    ],
+    [
+      -0.04650776522972299,
+      0.9989177905882256,
+      -0.0005248044165439928,
+      0.0
+    ],
+    [
+      0.02124528426223674,
+      0.0015143949480091181,
+      0.9997731465210293,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "source_urdf": "/home/lanchong/hermes_work/mantis25_light_collision/mantis25_light_description/urdf/Mantis2.5_light_collision.urdf",
+  "scope": "L_Wrist_Yaw_Link orientation only; all-joint zero alignment"
+}
