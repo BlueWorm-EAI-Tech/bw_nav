@@ -111,12 +111,6 @@ def generate_launch_description():
                 "resolution": 0.05,
                 "min_obstacle_neighbors": 3,
                 "min_update_period_sec": 0.10,
-                "self_filter_enabled": False,
-                "fov_filter_enabled": False,
-                "self_filter_min_x": -0.50,
-                "self_filter_max_x": 0.17,
-                "self_filter_min_y": -0.35,
-                "self_filter_max_y": 0.35,
             }
         ],
     )

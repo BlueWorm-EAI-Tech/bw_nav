@@ -1,4 +1,3 @@
-#include "bw_fastlio_nav2/fov_filter.hpp"
 #include "bw_fastlio_nav2/patchwork_ground_segmentation.hpp"
 
 #include <nav_msgs/msg/occupancy_grid.hpp>
@@ -48,42 +47,11 @@ class LaserMapGroundGridNode : public rclcpp::Node {
     declare_parameter<double>("free_radius", 0.25);
     declare_parameter<int>("min_obstacle_neighbors", 2);
     declare_parameter<double>("min_update_period_sec", 0.5);
-    // The upstream cloud carries the LiDAR clock, which is not aligned with the
-    // host clock. Consumers such as nav2_collision_monitor compare the header
-    // stamp against their own now() and silently drop the source when the
-    // offset exceeds source_timeout, so publish with the receive time instead.
+    // Standalone consumers may opt into receive-time headers. Navigation sets
+    // this false so model filtering and TF consumers retain acquisition time.
     declare_parameter<bool>("restamp_output_to_now", true);
-    // The FOV copy is consumed by the two costmaps, whose layers resolve their
-    // transforms with tf2's MessageFilter at the *message* stamp. FAST-LIO
-    // stamps camera_init->body with lidar_end_time, so the cloud must stay on
-    // the LiDAR clock: a host-clock restamp is ~18 h ahead of the TF cache and
-    // every message is dropped before it reaches the voxel/obstacle layer.
-    // Only /obstacle_points_live (collision_monitor, which compares the stamp
-    // against now()) needs host time. This knob exists for a host-clock
-    // consumer of the FOV topic; it must stay false for the costmaps.
-    declare_parameter<bool>("restamp_fov_output_to_now", false);
     declare_parameter<bool>("log_stamp_delay", true);
     declare_parameter<double>("stamp_delay_log_period_sec", 1.0);
-    declare_parameter<bool>("self_filter_enabled", false);
-    declare_parameter<double>("self_filter_min_x", -0.46);
-    declare_parameter<double>("self_filter_max_x", 0.26);
-    declare_parameter<double>("self_filter_min_y", -0.34);
-    declare_parameter<double>("self_filter_max_y", 0.34);
-    // Second-stage field-of-view gate. It runs on the already ground- and
-    // self-filtered obstacle cloud and publishes on its own topic, so the
-    // original topics keep their unmodified content.
-    declare_parameter<bool>("fov_filter_enabled", true);
-    declare_parameter<std::string>("fov_obstacle_topic",
-                                   "/obstacle_points_fov");
-    declare_parameter<double>("fov_min_azimuth_deg", -135.0);
-    declare_parameter<double>("fov_max_azimuth_deg", 135.0);
-    declare_parameter<double>("fov_min_elevation_deg", -90.0);
-    declare_parameter<double>("fov_max_elevation_deg", 0.0);
-    declare_parameter<double>("fov_min_range", 0.05);
-    declare_parameter<double>("fov_max_range", 15.0);
-    declare_parameter<double>("fov_mount_roll_deg", 0.0);
-    declare_parameter<double>("fov_mount_pitch_deg", 0.0);
-    declare_parameter<double>("fov_mount_yaw_deg", 0.0);
 
     config_.voxel_leaf_size = get_parameter("voxel_leaf_size").as_double();
     config_.sensor_height = get_parameter("sensor_height").as_double();
@@ -125,39 +93,9 @@ class LaserMapGroundGridNode : public rclcpp::Node {
     min_update_period_ = rclcpp::Duration::from_seconds(
         get_parameter("min_update_period_sec").as_double());
     restamp_output_to_now_ = get_parameter("restamp_output_to_now").as_bool();
-    restamp_fov_output_to_now_ =
-        get_parameter("restamp_fov_output_to_now").as_bool();
     log_stamp_delay_ = get_parameter("log_stamp_delay").as_bool();
     stamp_delay_log_period_sec_ = std::max(
         0.1, get_parameter("stamp_delay_log_period_sec").as_double());
-    self_filter_enabled_ = get_parameter("self_filter_enabled").as_bool();
-    self_filter_min_x_ = get_parameter("self_filter_min_x").as_double();
-    self_filter_max_x_ = get_parameter("self_filter_max_x").as_double();
-    self_filter_min_y_ = get_parameter("self_filter_min_y").as_double();
-    self_filter_max_y_ = get_parameter("self_filter_max_y").as_double();
-    if (self_filter_enabled_ &&
-        (self_filter_min_x_ >= self_filter_max_x_ ||
-         self_filter_min_y_ >= self_filter_max_y_)) {
-      throw std::runtime_error("invalid self-filter bounds");
-    }
-    fov_config_.enabled = get_parameter("fov_filter_enabled").as_bool();
-    fov_config_.min_azimuth_deg =
-        get_parameter("fov_min_azimuth_deg").as_double();
-    fov_config_.max_azimuth_deg =
-        get_parameter("fov_max_azimuth_deg").as_double();
-    fov_config_.min_elevation_deg =
-        get_parameter("fov_min_elevation_deg").as_double();
-    fov_config_.max_elevation_deg =
-        get_parameter("fov_max_elevation_deg").as_double();
-    fov_config_.min_range = get_parameter("fov_min_range").as_double();
-    fov_config_.max_range = get_parameter("fov_max_range").as_double();
-    fov_config_.mount_roll_deg =
-        get_parameter("fov_mount_roll_deg").as_double();
-    fov_config_.mount_pitch_deg =
-        get_parameter("fov_mount_pitch_deg").as_double();
-    fov_config_.mount_yaw_deg =
-        get_parameter("fov_mount_yaw_deg").as_double();
-    validate_fov_config(fov_config_);
     validate_patchwork_config(config_);
     patchwork_ = std::make_unique<patchwork::PatchWorkpp>(
         make_patchwork_params(config_));
@@ -169,11 +107,6 @@ class LaserMapGroundGridNode : public rclcpp::Node {
         get_parameter("ground_topic").as_string(), 2);
     obstacle_publisher_ = create_publisher<sensor_msgs::msg::PointCloud2>(
         get_parameter("obstacle_topic").as_string(), 2);
-    if (fov_config_.enabled) {
-      fov_obstacle_publisher_ =
-          create_publisher<sensor_msgs::msg::PointCloud2>(
-              get_parameter("fov_obstacle_topic").as_string(), 2);
-    }
     subscription_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         get_parameter("input_topic").as_string(), rclcpp::SensorDataQoS(),
         std::bind(&LaserMapGroundGridNode::cloud_callback, this,
@@ -187,30 +120,6 @@ class LaserMapGroundGridNode : public rclcpp::Node {
         get_parameter("grid_topic").as_string().c_str(),
         config_.sensor_height, config_.min_range, config_.max_range,
         grid_config_.resolution);
-    if (self_filter_enabled_) {
-      RCLCPP_INFO(
-          get_logger(),
-          "Self-filter enabled in input frame: x=[%.2f, %.2f] y=[%.2f, %.2f] m",
-          self_filter_min_x_, self_filter_max_x_, self_filter_min_y_,
-          self_filter_max_y_);
-    }
-    if (fov_config_.enabled) {
-      RCLCPP_INFO(
-          get_logger(),
-          "FOV filter: azimuth=[%.1f, %.1f] deg elevation=[%.1f, %.1f] deg "
-          "range=[%.2f, %.2f] m mount rpy=[%.1f, %.1f, %.1f] deg -> %s",
-          fov_config_.min_azimuth_deg, fov_config_.max_azimuth_deg,
-          fov_config_.min_elevation_deg, fov_config_.max_elevation_deg,
-          fov_config_.min_range, fov_config_.max_range,
-          fov_config_.mount_roll_deg, fov_config_.mount_pitch_deg,
-          fov_config_.mount_yaw_deg,
-          get_parameter("fov_obstacle_topic").as_string().c_str());
-    } else {
-      RCLCPP_WARN(
-          get_logger(),
-          "FOV filter disabled: %s is not published",
-          get_parameter("fov_obstacle_topic").as_string().c_str());
-    }
   }
 
  private:
@@ -244,49 +153,18 @@ class LaserMapGroundGridNode : public rclcpp::Node {
     if (restamp_output_to_now_) {
       output_header.stamp = receive_time;
     }
-    // The costmap consumer needs the LiDAR stamp; see the parameter comment.
-    std_msgs::msg::Header fov_header = message->header;
-    if (restamp_fov_output_to_now_) {
-      fov_header.stamp = receive_time;
-    }
 
     try {
       Cloud input;
       pcl::fromROSMsg(*message, input);
-      Cloud segmentation_input;
-      segmentation_input.reserve(input.size());
-      std::size_t self_points_removed = 0;
-      for (const auto &point : input) {
-        if (self_filter_enabled_) {
-          const bool inside_robot =
-              point.x >= self_filter_min_x_ && point.x <= self_filter_max_x_ &&
-              point.y >= self_filter_min_y_ && point.y <= self_filter_max_y_;
-          if (inside_robot) {
-            ++self_points_removed;
-            continue;
-          }
-        }
-        segmentation_input.push_back(point);
-      }
-      segmentation_input.width = segmentation_input.size();
-      segmentation_input.height = 1;
-      segmentation_input.is_dense = input.is_dense;
       const auto segmented =
-          segment_ground_patchwork(segmentation_input, *patchwork_, config_);
+          segment_ground_patchwork(input, *patchwork_, config_);
       const auto projected =
           project_xy(*segmented.ground, *segmented.obstacles, grid_config_);
 
       publish_cloud(*segmented.ground, output_header, ground_publisher_);
       publish_cloud(*segmented.obstacles, output_header, obstacle_publisher_);
 
-      std::size_t fov_points_removed = 0;
-      std::size_t fov_points_kept = 0;
-      if (fov_config_.enabled) {
-        const Cloud::Ptr fov_obstacles = filter_cloud_by_fov(
-            *segmented.obstacles, fov_config_, fov_points_removed);
-        fov_points_kept = fov_obstacles->size();
-        publish_cloud(*fov_obstacles, fov_header, fov_obstacle_publisher_);
-      }
 
       nav_msgs::msg::OccupancyGrid grid;
       grid.header = output_header;
@@ -314,13 +192,12 @@ class LaserMapGroundGridNode : public rclcpp::Node {
       RCLCPP_INFO_THROTTLE(
           get_logger(), *get_clock(), 5000,
           "Patchwork++ %.2f ms: filtered=%zu ground=%zu obstacles=%zu "
-          "self_removed=%zu range_removed=%zu fov_kept=%zu fov_removed=%zu "
+          "range_removed=%zu "
           "grid=%ux%u occupied/free=%zu/%zu",
           segmented.algorithm_time_ms,
           segmented.filtered->size(), segmented.ground->size(),
-          segmented.obstacles->size(), self_points_removed,
-          segmented.range_filtered_points, fov_points_kept,
-          fov_points_removed, grid.info.width, grid.info.height,
+          segmented.obstacles->size(), segmented.range_filtered_points,
+          grid.info.width, grid.info.height,
           occupied_count, free_count);
     } catch (const std::exception &error) {
       RCLCPP_WARN_THROTTLE(
@@ -368,11 +245,10 @@ class LaserMapGroundGridNode : public rclcpp::Node {
       RCLCPP_INFO(
           get_logger(),
           "Cloud stamp delay: latest=%+.3f s avg=%+.3f s min=%+.3f s "
-          "max=%+.3f s over %zu frames (frame=%s, restamp=%s, fov_restamp=%s)",
+          "max=%+.3f s over %zu frames (frame=%s, restamp=%s)",
           delay_sec, average, stamp_delay_min_, stamp_delay_max_,
           stamp_delay_count_, frame_id.c_str(),
-          restamp_output_to_now_ ? "on" : "off",
-          restamp_fov_output_to_now_ ? "on" : "off");
+          restamp_output_to_now_ ? "on" : "off");
       last_stamp_delay_log_time_ = receive_time;
       stamp_delay_count_ = 0;
       stamp_delay_sum_ = 0.0;
@@ -384,15 +260,8 @@ class LaserMapGroundGridNode : public rclcpp::Node {
   PatchworkSegmentationConfig config_;
   std::unique_ptr<patchwork::PatchWorkpp> patchwork_;
   GridProjectionConfig grid_config_;
-  bool self_filter_enabled_{false};
-  double self_filter_min_x_{-0.46};
-  double self_filter_max_x_{0.26};
-  double self_filter_min_y_{-0.34};
-  double self_filter_max_y_{0.34};
-  FovFilterConfig fov_config_;
   rclcpp::Duration min_update_period_{0, 0};
   bool restamp_output_to_now_{true};
-  bool restamp_fov_output_to_now_{false};
   bool log_stamp_delay_{true};
   double stamp_delay_log_period_sec_{1.0};
   rclcpp::Time last_processed_time_{0, 0, RCL_ROS_TIME};
@@ -408,8 +277,6 @@ class LaserMapGroundGridNode : public rclcpp::Node {
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr ground_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
       obstacle_publisher_;
-  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
-      fov_obstacle_publisher_;
 };
 
 }  // namespace bw_fastlio_nav2

@@ -34,14 +34,17 @@ cd ~/nav
 4. 执行 `colcon build` 编译工作空间
 5. 可选配置 DDS（fastdds / cyclonedds）
 
-`install.sh` 会显式使用 `Release` 和 `-DBUILD_TESTING=OFF`，跳过测试目标。
-手动运行 `colcon build` 时，如需与安装脚本保持一致，请显式传入这两个参数。
-需要构建测试时，显式开启：
+此生产分支不分发测试文件，CMake 不编译或注册测试目标。
+手动构建可使用：
 
 ```bash
 MAKEFLAGS=-j3 colcon build --parallel-workers 1 \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
+
+MINCO 模式使用纯 C++ 轨迹优化和差速 MPC；模型自滤除、ROGMap/ESDF、
+独立恢复速度仲裁、Pro 模型反馈及 Foxglove 碰撞轮廓见
+[导航配置说明](src/bw_fastlio_nav2/README.md)。
 
 > 使用 bash 时，下文所有 `source install/setup.zsh` 请替换为 `source install/setup.bash`。
 

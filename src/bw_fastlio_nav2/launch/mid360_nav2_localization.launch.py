@@ -697,48 +697,6 @@ def _launch_setup(context):
             # Orin (4 Hz under full load), so the obstacle stream must not be
             # rate-limited here. One frame costs ~3 ms.
             "min_update_period_sec": 0.0,
-            # Ground segmentation precedes the model self-filter; no legacy self crop.
-            "self_filter_enabled": False,
-            "self_filter_min_x": -0.50,
-            "self_filter_max_x": 0.17,
-            "self_filter_min_y": -0.35,
-            "self_filter_max_y": 0.35,
-            "fov_filter_enabled": False,
-            # Must stay in sync with the costmap sources in nav2_omni.yaml.
-            "fov_obstacle_topic": LaunchConfiguration("fov_obstacle_topic"),
-            "fov_min_azimuth_deg": ParameterValue(
-                LaunchConfiguration("fov_min_azimuth_deg"), value_type=float
-            ),
-            "fov_max_azimuth_deg": ParameterValue(
-                LaunchConfiguration("fov_max_azimuth_deg"), value_type=float
-            ),
-            "fov_min_elevation_deg": ParameterValue(
-                LaunchConfiguration("fov_min_elevation_deg"), value_type=float
-            ),
-            "fov_max_elevation_deg": ParameterValue(
-                LaunchConfiguration("fov_max_elevation_deg"), value_type=float
-            ),
-            "fov_min_range": ParameterValue(
-                LaunchConfiguration("fov_min_range"), value_type=float
-            ),
-            "fov_max_range": ParameterValue(
-                LaunchConfiguration("fov_max_range"), value_type=float
-            ),
-            # Must stay false: the costmaps look the transform up at this
-            # cloud's stamp, and FAST-LIO's TF is stamped with LiDAR time.
-            "restamp_fov_output_to_now": ParameterValue(
-                LaunchConfiguration("restamp_fov_output_to_now"),
-                value_type=bool,
-            ),
-            "fov_mount_roll_deg": ParameterValue(
-                LaunchConfiguration("fov_mount_roll_deg"), value_type=float
-            ),
-            "fov_mount_pitch_deg": ParameterValue(
-                LaunchConfiguration("fov_mount_pitch_deg"), value_type=float
-            ),
-            "fov_mount_yaw_deg": ParameterValue(
-                LaunchConfiguration("fov_mount_yaw_deg"), value_type=float
-            ),
         }],
     )
 
@@ -1409,32 +1367,5 @@ def generate_launch_description():
         DeclareLaunchArgument("body_to_base_yaw", default_value="0.0"),
         DeclareLaunchArgument("live_outlier_radius", default_value="0.20"),
         DeclareLaunchArgument("live_outlier_min_neighbors", default_value="2"),
-        # Legacy diagnostic arguments retained for command-line compatibility.
-        # This launch forces the old point-cloud FOV crop off.
-        DeclareLaunchArgument("fov_filter_enabled", default_value="false"),
-        DeclareLaunchArgument(
-            "fov_obstacle_topic", default_value="/obstacle_points_fov"),
-        DeclareLaunchArgument("fov_min_azimuth_deg", default_value="-90.0"),
-        DeclareLaunchArgument("fov_max_azimuth_deg", default_value="90.0"),
-        DeclareLaunchArgument("fov_min_elevation_deg", default_value="-90.0"),
-        # Elevation gate in the sensor frame. What actually keeps ceilings,
-        # table tops and signage out of the costmap is the ground-relative
-        # band on the segmentation node (obstacle_min/max_height 0.03..0.30 m,
-        # the height of this chassis: 0.220 m body, lidar at 0.18 m), not this
-        # gate. This one only has to cover the near field, where the band is
-        # not reached yet: a 20 deg cap sees 0.18 + tan(20)*d, i.e. 0.36 m at
-        # 0.5 m, so it never limits what the band allows beyond half a metre.
-        # A cap of 0.0 would admit only 0.18 m and below and make people
-        # invisible again; 90.0 removes the gate entirely (the band still
-        # applies).
-        DeclareLaunchArgument("fov_max_elevation_deg", default_value="20.0"),
-        DeclareLaunchArgument("fov_min_range", default_value="0.05"),
-        DeclareLaunchArgument("fov_max_range", default_value="15.0"),
-        # Self-filter output keeps its original acquisition stamp.
-        DeclareLaunchArgument(
-            "restamp_fov_output_to_now", default_value="false"),
-        DeclareLaunchArgument("fov_mount_roll_deg", default_value="0.0"),
-        DeclareLaunchArgument("fov_mount_pitch_deg", default_value="0.0"),
-        DeclareLaunchArgument("fov_mount_yaw_deg", default_value="0.0"),
         OpaqueFunction(function=_launch_setup),
     ])

@@ -75,12 +75,7 @@ not expire by design.
 Humble build: CMake minimum/policy is compatible with Ubuntu 22.04 and the
 unused ROS `filters` base-class dependency has been removed. Existing direct
 SelfFilter methods remain; FilterBase polymorphism is no longer exported.
-Node-spawning smoke tests are opt-in via `-DSELF_FILTER_NODE_SMOKE_TEST=ON`.
-Pure offline tests can be run without starting any ROS nodes:
-
-```bash
-ctest --test-dir BUILD_DIR -R '^(test_point_cloud2_subset|test_acquisition_tf|test_bodies)$' --output-on-failure
-```
+This production snapshot does not distribute or build tests.
 
 ## Overview
 
@@ -277,18 +272,7 @@ Version 1.1.0 was measured against baseline revision `8910134` on the same Intel
 
 Aggregate geometric-mean improvement: **27.4%**, with identical classification checksums in every case.
 
-```bash
-colcon build --packages-select robot_self_filter \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-colcon test --packages-select robot_self_filter --return-code-on-test-failure
-colcon test-result --verbose
-
-python3 src/robot_self_filter/test/compare_benchmarks.py \
-  src/robot_self_filter/benchmark/results/baseline_8910134.csv \
-  src/robot_self_filter/benchmark/results/optimized_v1.1.0.csv
-```
-
-The suite covers geometry boundaries, NaNs, organized/inverted outputs, every supported custom point layout, installed-node ROS behavior, clean shutdown, sanitizers, and downstream target consumption. Full release evidence is recorded in [`RESULT.md`](RESULT.md).
+The upstream benchmark claims above refer to upstream release evidence, not tests shipped in this production snapshot.
 
 ## Contributing
 

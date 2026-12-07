@@ -184,7 +184,7 @@ not itself proof of better NDT pose accuracy.
 
 ### MINCO + ROGMap / ESDF
 
-In the existing MID360 launch, `controller_mode:=minco` keeps `bw_minco_navigation/MincoController` and activates ROGMap / ESDF. Both normal controller modes now use `FAST-LIO /cloud_registered_body -> ground segmentation /obstacle_points_live -> robot_self_filter -> /cloud_self_filtered`. FAST-LIO `preprocess.blind` and the self-filter's `min_sensor_dist` are zero. Costmap observation sources, Collision Monitor, the legacy bridge default and the Foxglove live-cloud display directly consume `/cloud_self_filtered`; ROGMap uses `input_mode=direct_stamped` on the same topic. Old rectangular self removal and FOV point cropping are disabled. Patchwork removes ground first; its non-ground /obstacle_points_live retains the LiDAR acquisition header and is the input to model self-filtering. Ground/grid outputs are diagnostic only. ROGMap still has its own obstacle-height projection band; Costmap height parameters remain their own independent settings.
+In the existing MID360 launch, `controller_mode:=minco` keeps `bw_minco_navigation/MincoController` and activates ROGMap / ESDF. Both normal controller modes now use `FAST-LIO /cloud_registered_body -> ground segmentation /obstacle_points_live -> robot_self_filter -> /cloud_self_filtered`. FAST-LIO `preprocess.blind` and the self-filter's `min_sensor_dist` are zero. Costmap observation sources, Collision Monitor, the legacy bridge default and the Foxglove live-cloud display directly consume `/cloud_self_filtered`; ROGMap uses `input_mode=direct_stamped` on the same topic. Old rectangular self removal and FOV point cropping have been removed. Patchwork removes ground first; its non-ground /obstacle_points_live retains the LiDAR acquisition header and is the input to model self-filtering. Ground/grid outputs are diagnostic only. ROGMap still has its own obstacle-height projection band; Costmap height parameters remain their own independent settings.
 
 The self-filter uses each selected URDF link's collision mesh, not the whole navigation footprint. It performs containment-only filtering and preserves every surviving PointCloud2 record, fields and acquisition header. Missing acquisition-time collision TF stops output rather than using an old arm pose. Pro V3 feedback is sampled when `/nav2_odom` advances and is stamped in its LiDAR domain, provided feedback was received within 200 ms. This is bounded receive-time posture alignment, not per-beam arm sensing; calibration, feedback signs/zero and actual motion latency must still be validated. No observations or free rays are fabricated. See the [mapper contract](../esdf_rogmap/README.md).
 
@@ -271,7 +271,7 @@ Check the stationary system before enabling chassis output:
 ```bash
 ros2 topic hz /cloud_registered_body
 ros2 topic hz /obstacle_points_live
-ros2 topic hz /obstacle_points_fov
+ros2 topic hz /cloud_self_filtered
 ros2 topic echo /localization/pose_with_covariance --once
 ros2 run tf2_ros tf2_echo map camera_init
 ros2 run tf2_ros tf2_echo map base_footprint
@@ -283,25 +283,15 @@ seconds under concurrent mapping load. Poses and `map -> camera_init` keep the
 accepted scan timestamp; they are not re-stamped with wall time.
 
 Nav2 uses the CSF occupancy map as its static bottom layer. Patchwork++ runs on
-each `/cloud_registered_body` scan and publishes the ground/self-filtered
-`/obstacle_points_live`. That cloud is then trimmed by a field-of-view gate and
-published as `/obstacle_points_fov`, which feeds the `obstacle_layer` of both
-the global and the local costmap above the static map. The gate keeps only
-returns at or below the LiDAR plane (`fov_min/max_elevation_deg`, default
--90..0 deg) and inside +-135 deg of the forward axis
-(`fov_min/max_azimuth_deg`), so the rear quarter and overhead returns never
-reach a costmap while `/obstacle_points_live` keeps the full filtered cloud.
-Each costmap source keeps the 2D thresholds (0.05 m cells, 8 m range,
-0.5 s observation persistence); transient objects never modify the static map.
-
-All gate limits are exposed by `mid360_nav2_localization.launch.py`:
-`fov_filter_enabled`, `fov_obstacle_topic`, `fov_min_azimuth_deg`,
-`fov_max_azimuth_deg`, `fov_min_elevation_deg`, `fov_max_elevation_deg`,
-`fov_min_range`, `fov_max_range` and the limiting-frame orientation
-`fov_mount_roll_deg`, `fov_mount_pitch_deg`, `fov_mount_yaw_deg`. For example,
-`fov_max_azimuth_deg:=180.0 fov_min_azimuth_deg:=-180.0` restores a full-circle
-gate. `collision_monitor` keeps consuming the unfiltered
-`/obstacle_points_live`.
+each `/cloud_registered_body` scan and publishes the non-ground
+`/obstacle_points_live`, preserving the acquisition header. The model-based
+`robot_self_filter` removes robot geometry and publishes `/cloud_self_filtered`.
+Both costmaps and Collision Monitor consume that model-filtered cloud directly;
+there is no rectangular self-body crop, angular/FOV crop, or separate FOV output.
+Ground segmentation, its range/height settings, and independent costmap height
+thresholds remain unchanged. Transient objects never modify the static map.
+MINCO recovery retains its separate physical forward-motion/sensor-frame gate;
+removing point-cloud cropping does not relax recovery direction limits.
 
 Only after the PCD alignment, TF direction, footprint, global/local costmaps and
 planned path are correct:

@@ -2,8 +2,6 @@
 #include "mapping_core.hpp"
 #include "direct_stamped.hpp"
 #include "point_cloud_input.hpp"
-#include "scan_provenance.hpp"
-#include "writer_epoch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +17,6 @@
 
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
-#include <rcl/subscription.h>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <tf2/exceptions.h>
@@ -34,8 +31,6 @@ using Cloud = sensor_msgs::msg::PointCloud2;
 using Field = sensor_msgs::msg::PointField;
 using Grid = nav_msgs::msg::OccupancyGrid;
 using Odom = nav_msgs::msg::Odometry;
-using WriterGuard = WriterEpoch<RMW_GID_STORAGE_SIZE>;
-constexpr char kCycloneRmw[] = "rmw_cyclonedds_cpp";
 
 template<class T>
 int64_t ns(T time) { return std::chrono::duration_cast<std::chrono::nanoseconds>(time).count(); }
@@ -92,14 +87,7 @@ bool has_listeners(const rclcpp::Publisher<Cloud> &publisher) {
   return publisher.get_subscription_count() || publisher.get_intra_process_subscription_count();
 }
 
-struct Sample {
-  Publication pub;
-  Steady::time_point arrival;
-  std::vector<PointKey> keys;
-};
-
 struct Pair {
-  Publication live;
   int64_t acquisition_ns;
   Steady::time_point arrival;
   std::vector<PointKey> points;
@@ -123,20 +111,13 @@ class MapperNode final : public rclcpp::Node {
       return static_cast<int64_t>(std::llround(parameter * 1e9));
     };
     const auto mode = declare_parameter<std::string>("input_mode", "direct_stamped");
-    if (mode != "direct_stamped" && mode != "legacy_witness") {
-      throw std::invalid_argument("input_mode must be direct_stamped or legacy_witness");
+    if (mode != "direct_stamped") {
+      throw std::invalid_argument("input_mode must be direct_stamped");
     }
-    direct_stamped_ = mode == "direct_stamped";
     max_age_ns_ = seconds("cloud_max_age", 0.50, 2.0);
     odom_gap_ns_ = seconds("odom_max_gap", 0.12, 0.25);
-    if (!direct_stamped_) {
-      pair_window_ns_ = seconds("pair_window", 0.015, 0.030);
-      raw_window_ns_ = seconds("registered_window", 0.075, 0.090);
-      settle_ns_ = seconds("association_settle", 0.045, 0.150);
-    }
     if (fixed_frame_.empty() || base_frame_.empty() || cloud_frame_.empty() ||
-        origin.size() != 3 || (!direct_stamped_ &&
-         (settle_ns_ < pair_window_ns_ || settle_ns_ + raw_window_ns_ >= max_age_ns_))) {
+        origin.size() != 3) {
       throw std::invalid_argument("invalid frame, laser origin or observation timing");
     }
     laser_origin_ = Eigen::Vector3d(origin[0], origin[1], origin[2]);
@@ -162,55 +143,24 @@ class MapperNode final : public rclcpp::Node {
       throw std::invalid_argument("visualization_rate must be in (0, 50] Hz");
     }
     viz_period_ = std::chrono::duration_cast<Steady::duration>(std::chrono::duration<double>(1.0 / viz_rate));
-    const auto cloud = declare_parameter<std::string>("cloud_topic", direct_stamped_ ? "/cloud_self_filtered" : "/obstacle_points_live");
-    const auto fov = declare_parameter<std::string>("stamp_topic", "/obstacle_points_fov");
-    const auto registered = declare_parameter<std::string>("registered_cloud_topic", "/cloud_registered_body");
+    const auto cloud = declare_parameter<std::string>("cloud_topic", "/cloud_self_filtered");
     const auto odom = declare_parameter<std::string>("odom_topic", "/nav2_odom");
     const auto output_qos = rclcpp::QoS(1).reliable().durability_volatile();
     field_ = create_publisher<Grid>("/esdf_work/field", output_qos);
     visibility_ = create_publisher<Grid>("/esdf_work/visibility", output_qos);
     voxels_ = create_publisher<Cloud>("/esdf_work/viz/occupied_voxels", output_qos);
     distance_ = create_publisher<Cloud>("/esdf_work/viz/esdf", output_qos);
-    const auto input_qos = rclcpp::QoS(12).reliable().durability_volatile();
-    if (direct_stamped_) {
-      // A best-effort reader matches both reliable and best-effort filters.
-      live_ = create_subscription<Cloud>(cloud, rclcpp::SensorDataQoS().keep_last(2),
-        [this](Cloud::ConstSharedPtr msg) { receive_direct(*msg); });
-    } else {
-      live_ = create_subscription<Cloud>(cloud, input_qos,
-        [this](Cloud::ConstSharedPtr msg, const rclcpp::MessageInfo &info) {
-          receive(*msg, info, WriterTopic::live, live_queue_);
-        });
-      fov_ = create_subscription<Cloud>(fov, input_qos,
-        [this](Cloud::ConstSharedPtr msg, const rclcpp::MessageInfo &info) {
-          receive(*msg, info, WriterTopic::fov, fov_queue_);
-        });
-      registered_ = create_subscription<Cloud>(registered, input_qos,
-        [this](Cloud::ConstSharedPtr msg, const rclcpp::MessageInfo &info) {
-          receive(*msg, info, WriterTopic::registered, registered_queue_);
-        });
-      const auto *rmw = rcl_subscription_get_rmw_handle(live_->get_subscription_handle().get());
-      if (!rmw || !rmw->implementation_identifier) {
-        throw std::runtime_error("Cannot identify provenance subscription RMW");
-      }
-      rmw_id_ = rmw->implementation_identifier;
-      writer_epoch_ = WriterGuard(rmw_id_ == kCycloneRmw);
-      if (std::string(live_->get_topic_name()) == fov_->get_topic_name() ||
-          std::string(live_->get_topic_name()) == registered_->get_topic_name() ||
-          std::string(fov_->get_topic_name()) == registered_->get_topic_name()) {
-        throw std::invalid_argument("provenance requires three different topics");
-      }
-    }  // legacy witness subscriptions
+    // A best-effort reader matches both reliable and best-effort filters.
+    live_ = create_subscription<Cloud>(cloud, rclcpp::SensorDataQoS().keep_last(2),
+      [this](Cloud::ConstSharedPtr msg) { receive_direct(*msg); });
     odom_ = create_subscription<Odom>(odom, rclcpp::SensorDataQoS().keep_last(30),
       [this](Odom::ConstSharedPtr msg) {
         if (msg->header.frame_id != fixed_frame_ || msg->child_frame_id != base_frame_ ||
             stamp_ns(msg->header.stamp) <= 0) return;
         // Keep receipt order too, so a rewind invalidates the old odometry epoch.
         if (!odometry_.empty() && stamp_ns(msg->header.stamp) < stamp_ns(odometry_.back()->header.stamp)) {
-          if (direct_stamped_) {
-            clear_map();
-            buffer_.clear();
-          }
+          clear_map();
+          buffer_.clear();
           odometry_.clear();
         }
         if (odometry_.empty() || stamp_ns(msg->header.stamp) != stamp_ns(odometry_.back()->header.stamp)) {
@@ -219,16 +169,11 @@ class MapperNode final : public rclcpp::Node {
         }
       });
     timer_ = create_wall_timer(20ms, [this] { tick(); });
-    if (direct_stamped_) {
-      RCLCPP_INFO(get_logger(), "Using direct acquisition-stamped %s in %s (no FOV/raw witness)",
-        live_->get_topic_name(), fixed_frame_.c_str());
-    } else RCLCPP_INFO(get_logger(), "Using %s points, %s stamps and %s provenance in %s",
-      live_->get_topic_name(), fov_->get_topic_name(), registered_->get_topic_name(), fixed_frame_.c_str());
+    RCLCPP_INFO(get_logger(), "Using direct acquisition-stamped %s in %s",
+      live_->get_topic_name(), fixed_frame_.c_str());
   }
 
  private:
-  using Queue = std::deque<Sample>;
-
   void receive_direct(const Cloud &cloud) {
     const int64_t stamp = stamp_ns(cloud.header.stamp);
     if (cloud.header.frame_id != cloud_frame_ || stamp <= 0) return;
@@ -251,7 +196,7 @@ class MapperNode final : public rclcpp::Node {
     const auto arrival = Steady::now();
     if (!direct_source_fresh(0, stamp, latest_odom_stamp(), max_age_ns_)) return;
     last_paired_stamp_ = stamp;
-    pending_ = Pair{{0, stamp}, stamp, arrival, std::move(keys)};
+    pending_ = Pair{stamp, arrival, std::move(keys)};
   }
 
   int64_t latest_odom_stamp() const {
@@ -260,126 +205,6 @@ class MapperNode final : public rclcpp::Node {
 
   bool source_fresh(Steady::time_point steady, Steady::time_point arrival, int64_t source) const {
     return direct_source_fresh(ns(steady - arrival), source, latest_odom_stamp(), max_age_ns_);
-  }
-
-  void receive(const Cloud &cloud, const rclcpp::MessageInfo &info, WriterTopic topic, Queue &queue) {
-    const auto &meta = info.get_rmw_message_info();
-    const int64_t header = stamp_ns(cloud.header.stamp);
-    // Lightweight metadata validation also prevents delayed DDS samples refreshing the steady watchdog.
-    if (cloud.header.frame_id != cloud_frame_ || header <= 0 || meta.from_intra_process ||
-        meta.source_timestamp <= 0 || !meta.publisher_gid.implementation_identifier ||
-        rmw_id_ != meta.publisher_gid.implementation_identifier) return;
-    const int64_t write_age = ns(std::chrono::system_clock::now().time_since_epoch()) - meta.source_timestamp;
-    if (write_age < 0 || write_age > max_age_ns_) return;
-    const auto arrival = Steady::now() - std::chrono::nanoseconds(write_age);
-    // Do not learn a token from a DDS sample written before we verified this
-    // graph epoch. It may be a late delivery from a disconnected publisher.
-    if (!refresh_writers() || meta.source_timestamp <= graph_observed_ns_) return;
-    WriterGuard::Gid token;
-    std::copy_n(meta.publisher_gid.data, token.size(), token.begin());
-    const auto admission = writer_epoch_.admit(topic, token);
-    if (admission == WriterAdmission::conflict) {
-      discard_provenance();
-      RCLCPP_WARN(get_logger(), "Conflicting Cyclone publisher token; waiting for that graph writer to change");
-    }
-    if (admission != WriterAdmission::accept) return;
-    Sample sample{{meta.source_timestamp, header}, arrival, {}};
-    try {
-      if (topic != WriterTopic::registered) sample.keys = point_keys(cloud);
-    } catch (const std::invalid_argument &error) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2500, "Malformed obstacle provenance: %s", error.what());
-      return;
-    }
-    const auto position = std::lower_bound(queue.begin(), queue.end(), sample.pub.write_ns,
-      [](const Sample &entry, int64_t stamp) { return entry.pub.write_ns < stamp; });
-    queue.insert(position, std::move(sample));
-    if (queue.size() > 32) queue.pop_front();
-  }
-
-  std::optional<WriterGuard::Graph> writers() {
-    const auto live = get_publishers_info_by_topic(live_->get_topic_name());
-    const auto fov = get_publishers_info_by_topic(fov_->get_topic_name());
-    const auto raw = get_publishers_info_by_topic(registered_->get_topic_name());
-    if (live.size() != 1 || fov.size() != 1 || raw.size() != 1 ||
-        live[0].node_name().empty() || live[0].node_name() == "_NODE_NAME_UNKNOWN_" ||
-        live[0].node_namespace().empty() || live[0].node_namespace() == "_NODE_NAMESPACE_UNKNOWN_" ||
-        live[0].node_name() != fov[0].node_name() || live[0].node_namespace() != fov[0].node_namespace() ||
-        live_->get_publisher_count() != 1 || fov_->get_publisher_count() != 1 ||
-        registered_->get_publisher_count() != 1) return {};
-    return WriterGuard::Graph{live[0].endpoint_gid(), fov[0].endpoint_gid(), raw[0].endpoint_gid()};
-  }
-
-  bool refresh_writers() {
-    const auto graph = writers();
-    if (writer_epoch_.observe_graph(graph)) {
-      discard_provenance();
-      graph_observed_ns_ = ns(std::chrono::system_clock::now().time_since_epoch());
-    }
-    if (!graph) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2500,
-        "Waiting for unique matched live/FOV sibling publishers and registered cloud publisher");
-    }
-    return writer_epoch_.ready();
-  }
-
-  void discard_provenance() {
-    clear_map();
-    live_queue_.clear();
-    fov_queue_.clear();
-    registered_queue_.clear();
-    last_live_write_ = 0;
-  }
-
-  void associate(Steady::time_point steady) {
-    if (!refresh_writers()) return;
-    auto trim = [&](Queue &queue) {
-      while (!queue.empty() && ns(steady - queue.front().arrival) > max_age_ns_ + raw_window_ns_) queue.pop_front();
-    };
-    trim(live_queue_);
-    trim(fov_queue_);
-    trim(registered_queue_);
-    if (live_queue_.empty() || live_queue_.back().pub.write_ns <= last_live_write_) return;
-
-    std::vector<Publication> fov_meta, raw_meta;
-    std::vector<const Sample *> siblings;
-    for (const auto &s : fov_queue_) {
-      fov_meta.push_back(s.pub);
-      siblings.push_back(&s);
-    }
-    for (const auto &s : registered_queue_) raw_meta.push_back(s.pub);
-    for (const auto &live : live_queue_) {
-      const auto age = ns(steady - live.arrival);
-      if (live.pub.write_ns <= last_live_write_ || age < settle_ns_) continue;
-      // Wait for cross-topic callback reordering; use the live header only for host-age validation.
-      last_live_write_ = live.pub.write_ns;
-      if (age > max_age_ns_ || live.keys.empty()) continue;
-      const auto live_ros_age = now().nanoseconds() - live.pub.header_ns;
-      if (live_ros_age < 0 || live_ros_age > max_age_ns_) continue;
-      std::vector<Publication> other_live;
-      for (const auto &other : live_queue_) {
-        if (&live != &other) other_live.push_back(other.pub);
-      }
-      const auto match = stamp_candidate(live.pub, other_live, fov_meta, raw_meta,
-        pair_window_ns_, raw_window_ns_, !get_clock()->ros_time_is_active());
-      if (!match || !ordered_subset(siblings[*match]->keys, live.keys)) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2500,
-          "Rejected unproven live obstacle scan: no unique causal registered/FOV acquisition witness");
-        continue;
-      }
-      const auto acquisition = siblings[*match]->pub.header_ns;
-      // Across coherent live publications only: a sensor rewind must not mix epochs.
-      if (acquisition == last_paired_stamp_) continue;
-      if (acquisition < last_paired_stamp_) {
-        clear_map();
-        // Stamped poses from the old sensor epoch must not be used to place new returns.
-        buffer_.clear();
-        odometry_.clear();
-        RCLCPP_WARN(get_logger(), "Obstacle acquisition clock moved backwards; cleared map and pose history");
-        continue;
-      }
-      last_paired_stamp_ = acquisition;
-      pending_ = Pair{live.pub, acquisition, live.arrival, live.keys};
-    }
   }
 
   void clear_map() {
@@ -412,18 +237,9 @@ class MapperNode final : public rclcpp::Node {
 
   bool integrate(Steady::time_point steady, GridPair &map) {
     if (!pending_) return false;
-    if (direct_stamped_) {
-      if (!source_fresh(steady, pending_->arrival, pending_->acquisition_ns)) {
-        pending_.reset();
-        return false;
-      }
-    } else {
-      const auto ros_age = now().nanoseconds() - pending_->live.header_ns;
-      if (ns(steady - pending_->arrival) > max_age_ns_ || ros_age > max_age_ns_) {
-        pending_.reset();
-        return false;
-      }
-      if (ros_age < 0) return false;
+    if (!source_fresh(steady, pending_->arrival, pending_->acquisition_ns)) {
+      pending_.reset();
+      return false;
     }
     try {
       const rclcpp::Time stamp(pending_->acquisition_ns, RCL_ROS_TIME);
@@ -443,9 +259,8 @@ class MapperNode final : public rclcpp::Node {
       }
       // Direct observations and decay share a monotonic local clock. Acquisition
       // time is used only for TF/source metadata, never host epoch arithmetic.
-      const double receipt_seconds = direct_stamped_ ?
-        std::chrono::duration<double>(pending_->arrival.time_since_epoch()).count() :
-        double(pending_->live.header_ns) * 1e-9;
+      const double receipt_seconds =
+        std::chrono::duration<double>(pending_->arrival.time_since_epoch()).count();
       const bool updated = core_->integrate(endpoints(pending_->points), cloud, laser, base.translation(), receipt_seconds, map);
       if (updated) {
         acquisition_ns_ = pending_->acquisition_ns;
@@ -468,16 +283,14 @@ class MapperNode final : public rclcpp::Node {
     const auto clock = now();
     if (clock.nanoseconds() <= 0) return;
     if (last_clock_ && clock < *last_clock_) {
-      discard_provenance();
+      clear_map();
       odometry_.clear();
       buffer_.clear();
     }
     last_clock_ = clock;
-    if (!direct_stamped_) associate(steady);
     GridPair map;
     const bool updated = integrate(steady, map);
-    const double evaluation = direct_stamped_ ?
-      std::chrono::duration<double>(steady.time_since_epoch()).count() : clock.seconds();
+    const double evaluation = std::chrono::duration<double>(steady.time_since_epoch()).count();
     const bool aged = core_->advance_time(evaluation, map);
     if (updated || aged) publish_map(std::move(map), clock, steady);
   }
@@ -493,8 +306,7 @@ class MapperNode final : public rclcpp::Node {
     field.info.origin.position.y = map.origin_y;
     field.info.origin.position.z = map.plane_z;
     field.info.origin.orientation.w = 1.0;
-    if (grid_source_ && (direct_stamped_ ? source_fresh(steady, *grid_source_, acquisition_ns_) :
-        ns(steady - *grid_source_) <= max_age_ns_)) {
+    if (grid_source_ && source_fresh(steady, *grid_source_, acquisition_ns_)) {
       Grid visibility = field;
       field.data = std::move(map.field);
       visibility.data = map.visibility;
@@ -542,23 +354,18 @@ class MapperNode final : public rclcpp::Node {
   tf2_ros::Buffer buffer_;
   tf2_ros::TransformListener listener_;
   std::unique_ptr<MappingCore> core_;
-  bool direct_stamped_{true};
   std::string fixed_frame_, base_frame_, cloud_frame_, laser_frame_;
   Eigen::Vector3d laser_origin_;
-  int64_t max_age_ns_{}, odom_gap_ns_{}, pair_window_ns_{}, raw_window_ns_{}, settle_ns_{};
-  int64_t last_live_write_{}, last_paired_stamp_{}, acquisition_ns_{};
+  int64_t max_age_ns_{}, odom_gap_ns_{};
+  int64_t last_paired_stamp_{}, acquisition_ns_{};
   std::optional<rclcpp::Time> last_clock_;
   std::optional<Steady::time_point> grid_source_, last_viz_;
   Steady::duration viz_period_{};
-  std::string rmw_id_;
-  WriterGuard writer_epoch_;
-  int64_t graph_observed_ns_{};
   std::optional<Pair> pending_;
-  Queue live_queue_, fov_queue_, registered_queue_;
   std::deque<Odom::ConstSharedPtr> odometry_;
   rclcpp::Publisher<Grid>::SharedPtr field_, visibility_;
   rclcpp::Publisher<Cloud>::SharedPtr voxels_, distance_;
-  rclcpp::Subscription<Cloud>::SharedPtr live_, fov_, registered_;
+  rclcpp::Subscription<Cloud>::SharedPtr live_;
   rclcpp::Subscription<Odom>::SharedPtr odom_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

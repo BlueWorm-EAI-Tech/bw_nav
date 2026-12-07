@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
-#include "scan_provenance.hpp"
+#include <cstdint>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -10,6 +10,8 @@
 #include <Eigen/Geometry>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 namespace esdf_work {
+// Raw IEEE-754 XYZI words (no PCL padding or float comparisons).
+using PointKey = std::array<uint32_t, 4>;
 using Cloud = sensor_msgs::msg::PointCloud2;
 using Field = sensor_msgs::msg::PointField;
 inline bool native_big_endian() {

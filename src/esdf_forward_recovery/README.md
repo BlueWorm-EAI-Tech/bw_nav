@@ -27,14 +27,11 @@ Remap the Behavior Server's relative `cmd_vel` (`geometry_msgs/msg/Twist`) into 
 - Route selection and the second-leg recheck use a continuous polygon sweep against every intersected cell, including the footprint interior. Unknown space is inadmissible except for the portion already continuously covered by the original chassis. The exception never applies to an obstacle, negative ESDF, or off-grid space.
 - The behavior does not recheck a braking envelope before each velocity command. A new obstacle during a leg is not independently vetoed by this behavior's planner. The target-distance braking speed cap, exclusive command arbitration, downstream protections, cancellation, deadline, input freshness, FoV and fixed-heading tracking limits are unchanged. Route and stop decisions are logged by the Behavior Server.
 
-## Verification
+## Production build
 
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --base-paths esdf_work/recovery --packages-select esdf_forward_recovery \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release
-colcon test --packages-select esdf_forward_recovery --return-code-on-test-failure
-colcon test-result --verbose
+colcon build --packages-select esdf_forward_recovery --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
 
-Planner tests exercise geometric checks directly. The ROS launch test activates the real Humble Behavior Server and controls the map, TF, odometry and an ideal planar test plant to exercise the registered action. This isolates the recovery logic; it does not replace calibration or end-to-end testing with the target drivetrain and real sensor coverage.
+This production branch does not distribute or register tests.
