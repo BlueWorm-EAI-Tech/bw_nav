@@ -9,7 +9,7 @@
 - 三维点云到 Nav2 二维栅格（PGM）生成
 - 基于 Nav2 的定位、路径规划与自主导航
 - 命名点位记录与一键导航
-- [多边形禁行区](src/decision/bw_planning_zones/README.md)：独立 GUI 和 ROS 服务编辑，作为全局规划硬障碍，RViz 红色填充
+- [多边形禁行区](src/plugins/bw_planning_zones/README.md)：独立 GUI 和 ROS 服务编辑，作为全局规划硬障碍，RViz 红色填充
 
 ## 环境要求
 
@@ -174,11 +174,6 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
     │   ├── bw_serial               # 底盘串口通信
     │   ├── bw_utils                # 公共工具
     │   └── livox_ros_driver2       # Livox 雷达驱动
-    ├── decision/                   # 系统启动、导航编排与规划
-    │   ├── bw_bringup              # 系统启动
-    │   ├── bw_bt                   # 行为树任务执行
-    │   ├── bw_fastlio_nav2          # 建图、栅格生成、定位与 Nav2 启动
-    │   └── bw_planning_zones       # 规划区与禁行区管理
     ├── description/                # URDF 与网格模型
     │   ├── bw_pro_description      # Pro 模型
     │   └── bw_std_description      # STD 模型
@@ -188,7 +183,12 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
     │   ├── lidar_localization_ros2 # 激光定位与重定位
     │   ├── ndt_omp_ros2            # 点云配准
     │   └── robot_self_filter       # 模型自滤除
-    └── plugins/                    # 导航插件
-        ├── bw_minco_navigation     # MINCO 轨迹优化与差速 MPC
-        └── esdf_rogmap             # ROGMap、ESDF 与导航恢复插件
+    ├── plugins/                    # 导航插件与规划区管理
+    │   ├── bw_minco_navigation     # MINCO 轨迹优化与差速 MPC
+    │   ├── bw_planning_zones       # 规划区与禁行区管理
+    │   └── esdf_rogmap             # ROGMap、ESDF 与导航恢复插件
+    └── system/                     # 系统启动与导航编排
+        ├── bw_bringup              # 系统启动
+        ├── bw_bt                   # 行为树任务执行
+        └── bw_fastlio_nav2          # 建图、栅格生成、定位与 Nav2 启动
 ```

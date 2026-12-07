@@ -5,7 +5,7 @@ Prints, once per second, what the *controller* thinks the path direction is and
 what it is commanding. Nothing is published, nothing is commanded; it only
 reads topics and TF. Run it next to a normal navigation session:
 
-    python3 ~/nav/src/decision/bw_fastlio_nav2/scripts/path_heading_check.py
+    python3 ~/nav/src/system/bw_fastlio_nav2/scripts/path_heading_check.py
 
 One line per second:
 

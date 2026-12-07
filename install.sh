@@ -67,8 +67,8 @@ MIGRATION_STATE="$WS/.lidar-network-migration.json"
 # MID-360、MID-360S、MID-360L 各有独立的驱动 launch 和配置块。
 # 识别型号后，更新导航和建图 launch 的驱动引用。
 LIDAR_DRIVER_LAUNCH_FILES=(
-  "$WS/src/decision/bw_fastlio_nav2/launch/mid360_nav2_localization.launch.py"
-  "$WS/src/decision/bw_fastlio_nav2/launch/mid360_pgo_mapping.launch.py"
+  "$WS/src/system/bw_fastlio_nav2/launch/mid360_nav2_localization.launch.py"
+  "$WS/src/system/bw_fastlio_nav2/launch/mid360_pgo_mapping.launch.py"
 )
 
 # ----------------------------------------------------------------------------
@@ -893,7 +893,7 @@ select_driver_launch() {
     [[ -f $f ]] && files+=("$f")
   done
   if (( ${#files[@]} == 0 )); then
-    warn "没有找到驱动 launch 文件（$WS/src/decision/bw_fastlio_nav2/launch）"
+    warn "没有找到驱动 launch 文件（$WS/src/system/bw_fastlio_nav2/launch）"
     SKIPPED+=("驱动 launch 选择（文件缺失）")
     return 0
   fi
