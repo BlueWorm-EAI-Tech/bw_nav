@@ -186,7 +186,6 @@ def _esdf_sensor_actions(context, fast_lio_share, use_sim_time):
     # No FOV cloud is used as timestamp witness. The self-filter preserves the
     # FAST-LIO acquisition header; recovery retains its independent forward gate.
     get_package_share_directory('esdf_rogmap')
-    get_package_share_directory('esdf_forward_recovery')
     cfg = yaml.safe_load((Path(fast_lio_share) / 'config/mid360.yaml').read_text())
     mapping = cfg['/**']['ros__parameters']['mapping']
     if mapping['extrinsic_est_en']:

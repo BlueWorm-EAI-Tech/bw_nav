@@ -33,7 +33,6 @@
   <exec_depend>esdf_rogmap</exec_depend>
   <exec_depend>robot_self_filter</exec_depend>
   <exec_depend>bw_pro_description</exec_depend>
-  <exec_depend>esdf_forward_recovery</exec_depend>
   <exec_depend>action_msgs</exec_depend>
 
   <exec_depend>fast_lio</exec_depend>

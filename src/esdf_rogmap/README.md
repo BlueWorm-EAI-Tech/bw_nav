@@ -32,3 +32,16 @@ source /opt/ros/humble/setup.bash
 colcon build --packages-select esdf_rogmap --cmake-args -DBUILD_TESTING=OFF
 source install/setup.bash
 ```
+
+## Nav2 recovery component
+
+This package also builds the fixed-heading ESDF recovery and its BT action plugin.
+See [recovery documentation](RECOVERY.md). The mapper is a separate process;
+`esdf_forward_recovery/ForwardRecovery` remains the plugin class ID, with
+`esdf_forward_recovery_behavior` and `esdf_forward_recovery_bt_node` library names
+unchanged. All existing `/esdf_work/*` topics and action names are preserved.
+The standalone `esdf_forward_recovery` ROS package has been removed.
+When upgrading an existing workspace, use a clean install overlay or remove the
+obsolete recovery package's old build/install artifacts before sourcing the new
+workspace: otherwise pluginlib may still discover a second copy of the same
+behavior class from the retired package.

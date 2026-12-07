@@ -1,6 +1,6 @@
 # ESDF forward recovery for Nav2 Humble
 
-`esdf_forward_recovery` is an `ament_cmake` package for an **omnidirectional** base. It registers `esdf_forward_recovery/ForwardRecovery` with `nav2_core` and serves `nav2_msgs/action/DriveOnHeading` from the existing lifecycle-managed Nav2 Behavior Server. No separate velocity publisher node is required.
+The recovery component of `esdf_rogmap` is built in the same `ament_cmake` package for an **omnidirectional** base. It registers `esdf_forward_recovery/ForwardRecovery` with `nav2_core` and serves `nav2_msgs/action/DriveOnHeading` from the existing lifecycle-managed Nav2 Behavior Server. No separate velocity publisher node is required.
 
 ## Integration
 
@@ -31,7 +31,7 @@ Remap the Behavior Server's relative `cmd_vel` (`geometry_msgs/msg/Twist`) into 
 
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --packages-select esdf_forward_recovery --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon build --packages-select esdf_rogmap --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
 
 This production branch does not distribute or register tests.

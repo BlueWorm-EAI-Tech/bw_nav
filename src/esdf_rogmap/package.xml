@@ -2,7 +2,7 @@
 <package format="3">
   <name>esdf_rogmap</name>
   <version>0.1.0</version>
-  <description>MID360 navigation adapter for pinned ROG-Map 3D occupancy and a signed 2D distance field.</description>
+  <description>MID360 navigation adapter for pinned ROG-Map 3D occupancy and a signed 2D distance field, with Nav2 recovery and BT plugins.</description>
   <maintainer email="bw-nav-sim@example.org">BW navigation simulation maintainers</maintainer>
   <license>LGPL-3.0-or-later</license>
   <license>Apache-2.0</license>
@@ -12,6 +12,13 @@
   <depend>fmt</depend>
   <depend>libpcl-all-dev</depend>
   <depend>rcl</depend>
+  <depend>behaviortree_cpp_v3</depend>
+  <depend>nav2_behavior_tree</depend>
+  <depend>nav2_core</depend>
+  <depend>nav2_msgs</depend>
+  <depend>pluginlib</depend>
+  <depend>rclcpp_action</depend>
+  <depend>rclcpp_lifecycle</depend>
   <depend>rclcpp</depend>
   <depend>nav2_util</depend>
   <depend>geometry_msgs</depend>
