@@ -192,14 +192,16 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `src/communication/bw_interface` | 自定义消息与服务接口 |
 | `src/communication/bw_serial` | 底盘串口通信 |
 | `src/communication/bw_utils` | 通用工具库 |
-| `src/control/bw_std_description` | 机器人 URDF 与网格模型 |
+| `src/description/bw_std_description` | 机器人 URDF 与网格模型 |
 | `src/perception/fastlio_lc_pgo` | Scan Context + GTSAM 回环检测与位姿图优化 |
 | `install.sh` | 一键部署脚本 |
 
 ## Source groups
 
-- `src/perception`: FAST-LIO, localization, PGO, registration, model self-filtering and ROGMap/ESDF.
-- `src/control`: native MINCO/MPC and robot model descriptions.
+- `src/perception`: FAST-LIO, localization, PGO, registration and model self-filtering.
+- `src/control`: reserved for standalone control packages; current MINCO/MPC is a Nav2 plugin.
+- `src/description`: Pro and STD robot model descriptions.
+- `src/plugins`: native MINCO/MPC and ROGMap/ESDF with Nav2 recovery plugins.
 - `src/communication`: serial and LiDAR device transport, message interfaces and shared utilities.
 - `src/decision`: Nav2 orchestration, behavior trees, planning zones and system bringup.
 
