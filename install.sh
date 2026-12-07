@@ -10,7 +10,7 @@
 #    4. 写入雷达配置        先确认，再改 Livox 配置（.bak 备份）；按型号选择驱动 launch
 #    5. 获取底盘串口        自动发现 /dev/ttyACM*、/dev/ttyUSB*
 #    6. 编写串口 udev 规则  先确认，再写规则并立即生效
-#    7. 编译工作空间        colcon build（11 个包）
+#    7. 编译工作空间        colcon build（递归发现生产包）
 #    8. 配置 DDS（可选）    选择 fastdds / cyclonedds 并持久化
 #    9. 输出结果            汇总，并应用 DDS（source 模式）或打印切换命令
 #
@@ -73,15 +73,16 @@ LIDAR_DRIVER_LAUNCH_FILES=(
 )
 
 # ----------------------------------------------------------------------------
-# 依赖清单（由 src/ 下 11 个 package.xml + launch/脚本实扫汇总）
+# 依赖清单（适配 src/ 五分类生产包及其运行依赖）
 # ----------------------------------------------------------------------------
 BASE_APT=(
-  build-essential cmake git curl wget unzip pkg-config ca-certificates lsb-release
+  build-essential cmake git curl wget unzip pkg-config ca-certificates lsb-release util-linux
   iproute2 iputils-arping
   python3-pip python3-dev python3-setuptools python3-wheel python3-colcon-common-extensions
   python3-pil python3-shapely python3-tk python3-yaml
   pybind11-dev libeigen3-dev libpcl-dev libboost-all-dev libyaml-cpp-dev
   libapr1-dev libaprutil1-dev libopencv-dev python3-pyqt5
+  libbullet-dev libassimp-dev libfmt-dev libtinyxml2-dev
 )
 ROS_APT=(
   ros-humble-navigation2 ros-humble-nav2-bringup ros-humble-nav2-common
@@ -95,18 +96,21 @@ ROS_APT=(
   ros-humble-joint-state-publisher ros-humble-xacro ros-humble-urdf
   ros-humble-ros2launch ros-humble-rqt-gui ros-humble-rqt-gui-py
   ros-humble-python-qt-binding ros-humble-pybind11-vendor ros-humble-rosbag2
-  ros-humble-rosbag2-py ros-humble-ros-testing ros-humble-octomap-server
+  ros-humble-rosbag2-py ros-humble-octomap-server
+  ros-humble-foxglove-bridge ros-humble-resource-retriever ros-humble-tinyxml2-vendor
+  ros-humble-nav2-behavior-tree ros-humble-nav2-core ros-humble-nav2-msgs
 )
 
-PY_MODULES=(numpy scipy yaml PIL matplotlib rosbags PyQt5 pytest)
+PY_MODULES=(numpy scipy yaml PIL matplotlib rosbags PyQt5)
 declare -A PY_PIP_NAME=(
   [numpy]="numpy==1.24.4" [scipy]="scipy" [yaml]="PyYAML" [PIL]="Pillow"
-  [matplotlib]="matplotlib" [rosbags]="rosbags" [pytest]="pytest"
+  [matplotlib]="matplotlib" [rosbags]="rosbags"
 )
 
 BUILD_PACKAGES=(
   bw_interface bw_utils bw_bringup bw_serial fast_lio fastlio_lc_pgo ndt_omp_ros2
   lidar_localization_ros2 livox_ros_driver2 bw_planning_zones bw_fastlio_nav2 bw_std_description
+  bw_pro_description bw_minco_navigation esdf_rogmap robot_self_filter bw_bt
 )
 
 LIVOX_SDK_REF="08f523c"
@@ -2145,15 +2149,20 @@ run_build() {
   ok "ROS 环境已加载"
 
   local -a pkgs=()
-  local p d
+  local p discovered
+  # Colcon recursively discovers packages inside all five source categories.
+  if ! discovered="$(colcon list --base-paths "$WS/src" --names-only 2>/dev/null)"; then
+    err "无法递归发现源码包"
+    BUILD_RESULT="未执行（包发现失败）"
+    ERRORS+=("colcon list 失败")
+    return 0
+  fi
   for p in "${BUILD_PACKAGES[@]}"; do
-    for d in "$WS/src"/*/; do
-      [[ -f "$d/package.xml" ]] || continue
-      if grep -q "<name>[[:space:]]*${p}[[:space:]]*</name>" "$d/package.xml"; then
-        pkgs+=("$p")
-        break
-      fi
-    done
+    if [[ $'\n'"$discovered"$'\n' == *$'\n'"$p"$'\n'* ]]; then
+      pkgs+=("$p")
+    else
+      warn "未找到生产包：$p"
+    fi
   done
 
   if (( ${#pkgs[@]} == 0 )); then
@@ -2182,14 +2191,22 @@ run_build() {
   fi
 
   act "colcon build（make 并行 ${make_jobs}，包并行 ${pkg_workers}）"
+  info "终端仅显示包级进度与耗时；编译详情保存到 $WS/log/latest_build"
   cd "$WS"
   local rc=0 saved_makeflags="${MAKEFLAGS-}"
   # 显式设置 MAKEFLAGS 后，colcon 不再自行追加 -j$(nproc)；make 会采用该值。
   export MAKEFLAGS="-j${make_jobs}"
-  colcon build --symlink-install --packages-select "${pkgs[@]}" \
-    --parallel-workers "$pkg_workers" \
-    --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
-    --event-handlers console_cohesion+ || rc=$?
+  local -a build_cmd=(colcon build --base-paths "$WS/src" --symlink-install
+    --packages-select "${pkgs[@]}" --parallel-workers "$pkg_workers"
+    --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+    --event-handlers console_cohesion- console_direct- console_stderr-
+      console_start_end+ status+ desktop_notification- terminal_title-)
+  # init_log uses tee, so stdout is a pipe. A PTY keeps colcon's live package
+  # elapsed-time line active without revealing compiler output. util-linux
+  # script -e preserves the build exit code; package logs remain under log/.
+  local build_command
+  printf -v build_command '%q ' "${build_cmd[@]}"
+  script --quiet --return --command "$build_command" /dev/null || rc=$?
   if [[ -n $saved_makeflags ]]; then
     export MAKEFLAGS="$saved_makeflags"
   else
@@ -2207,7 +2224,7 @@ run_build() {
       BUILD_FAILED_PKGS="$(grep -oE 'Failed[[:space:]]+<<<[[:space:]]+[A-Za-z0-9_]+' "$LOG_FILE" 2>/dev/null \
         | awk '{print $3}' | sort -u | tr '\n' ' ' || true)"
     fi
-    [[ -n $BUILD_FAILED_PKGS ]] || BUILD_FAILED_PKGS="（见 $WS/log/latest_build 与上方 colcon 输出）"
+    [[ -n $BUILD_FAILED_PKGS ]] || BUILD_FAILED_PKGS="（见 $WS/log/latest_build 中各包 stderr.log）"
   fi
   return 0
 }
