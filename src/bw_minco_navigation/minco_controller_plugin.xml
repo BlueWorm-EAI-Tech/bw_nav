@@ -2,6 +2,6 @@
   <class name="bw_minco_navigation/MincoController"
          type="bw_minco_navigation::MincoController"
          base_class_type="nav2_core::Controller">
-    <description>Token-gated MINCO worker bridge with local costmap collision checks.</description>
+    <description>Native C++ MINCO trajectory optimization and differential MPC with terminal correction.</description>
   </class>
 </library>

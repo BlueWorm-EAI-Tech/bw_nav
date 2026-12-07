@@ -85,98 +85,12 @@ install(TARGETS mantis_comm_node
   RUNTIME DESTINATION lib/${PROJECT_NAME}
 )
 
-
 install(DIRECTORY include/
   DESTINATION include
 )
 
 install(DIRECTORY launch/
   DESTINATION share/${PROJECT_NAME}
-)
-
-if(BUILD_TESTING)
-  set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")
-  find_package(ament_cmake_gtest REQUIRED)
-  find_package(ament_cmake_pytest REQUIRED)
-  find_package(ament_lint_auto REQUIRED)
-  # the following line skips the linter which checks for copyrights
-  # comment the line when a copyright and license is added to all source files
-  set(ament_cmake_copyright_FOUND TRUE)
-  # the following line skips cpplint (only works in a git repo)
-  # comment the line when this package is in a git repo and when
-  # a copyright and license is added to all source files
-  set(ament_cmake_cpplint_FOUND TRUE)
-  ament_lint_auto_find_test_dependencies()
-
-  ament_add_gtest(v3_waist_safety_test
-    test/v3_waist_safety_test.cpp
-  )
-  if(TARGET v3_waist_safety_test)
-    target_include_directories(v3_waist_safety_test PUBLIC
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-      $<INSTALL_INTERFACE:include>
-    )
-    target_link_libraries(v3_waist_safety_test
-      mantis_comm_node_component
-    )
-  endif()
-
-  ament_add_gtest(v3_frame_codec_test
-    test/v3_frame_codec_test.cpp
-  )
-  if(TARGET v3_frame_codec_test)
-    target_include_directories(v3_frame_codec_test PUBLIC
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-      $<INSTALL_INTERFACE:include>
-    )
-    target_link_libraries(v3_frame_codec_test
-      mantis_comm_node_component
-    )
-  endif()
-
-  ament_add_gtest(pelvis_jog_controller_test
-    test/pelvis_jog_controller_test.cpp
-  )
-  if(TARGET pelvis_jog_controller_test)
-    target_include_directories(pelvis_jog_controller_test PUBLIC
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-      $<INSTALL_INTERFACE:include>
-    )
-    target_link_libraries(pelvis_jog_controller_test
-      mantis_comm_node_component
-    )
-  endif()
-
-  ament_add_gtest(waist_jog_controller_test
-    test/waist_jog_controller_test.cpp
-  )
-  if(TARGET waist_jog_controller_test)
-    target_include_directories(waist_jog_controller_test PUBLIC
-      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-      $<INSTALL_INTERFACE:include>
-    )
-    target_link_libraries(waist_jog_controller_test
-      mantis_comm_node_component
-    )
-  endif()
-
-  ament_add_pytest_test(v3_test_publisher
-    test/test_v3_test_publisher.py
-  )
-  ament_add_pytest_test(v3_control_flag
-    test/test_v3_control_flag.py
-  )
-  ament_add_pytest_test(v3_chassis_accel
-    test/test_v3_chassis_accel.py
-  )
-  ament_add_pytest_test(v3_hardware_shape_auto_detection
-    test/test_v3_hardware_shape_auto_detection.py
-  )
-endif()
-
-install(PROGRAMS
-  scripts/v3_test_publisher.py
-  DESTINATION lib/${PROJECT_NAME}
 )
 
 ament_package()

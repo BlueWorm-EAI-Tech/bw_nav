@@ -182,6 +182,29 @@ not itself proof of better NDT pose accuracy.
 
 ## Localization and Nav2
 
+### MINCO + ROGMap / ESDF
+
+In the existing MID360 launch, `controller_mode:=minco` keeps `bw_minco_navigation/MincoController` and activates ROGMap / ESDF. Both normal controller modes now use `FAST-LIO /cloud_registered_body -> ground segmentation /obstacle_points_live -> robot_self_filter -> /cloud_self_filtered`. FAST-LIO `preprocess.blind` and the self-filter's `min_sensor_dist` are zero. Costmap observation sources, Collision Monitor, the legacy bridge default and the Foxglove live-cloud display directly consume `/cloud_self_filtered`; ROGMap uses `input_mode=direct_stamped` on the same topic. Old rectangular self removal and FOV point cropping are disabled. Patchwork removes ground first; its non-ground /obstacle_points_live retains the LiDAR acquisition header and is the input to model self-filtering. Ground/grid outputs are diagnostic only. ROGMap still has its own obstacle-height projection band; Costmap height parameters remain their own independent settings.
+
+The self-filter uses each selected URDF link's collision mesh, not the whole navigation footprint. It performs containment-only filtering and preserves every surviving PointCloud2 record, fields and acquisition header. Missing acquisition-time collision TF stops output rather than using an old arm pose. Pro V3 feedback is sampled when `/nav2_odom` advances and is stamped in its LiDAR domain, provided feedback was received within 200 ms. This is bounded receive-time posture alignment, not per-beam arm sensing; calibration, feedback signs/zero and actual motion latency must still be validated. No observations or free rays are fabricated. See the [mapper contract](../esdf_rogmap/README.md).
+
+ESDF adds the obstacle-distance objective and its gradient to the existing MINCO fit, and an effective distance threshold to trajectory validation. Normal MINCO uses the distance field alone; it does not require an observed-free cell from the visibility grid or perform an ESDF check on every velocity arc. The original local Costmap footprint and arc guard is unchanged. ControllerServer remains the normal velocity owner; MINCO-specific single- and multi-goal trees use the ported `EsdfForwardRecovery` instead of reverse/spin and still consume the paired visibility grid. Recovery uses a separate stamped lease into the relay, not the legacy escape topic. The relay requires an explicit motion enable for the new mode. Hardware brake, transport timing, and coverage still require verification before driving.
+
+Add `foxglove:=true` to the usual launch arguments to expose the bridge at `ws://127.0.0.1:8765`. The terminal reports the installed [layout](config/mid360_nav2.foxglove.json) path. Use that layout in the existing Foxglove Desktop session: ROGMap shows `/esdf_work/viz/occupied_voxels`, and ESDF uses the float `distance_m` field on `/esdf_work/viz/esdf`. Both local views use `camera_init` and follow the robot position. No desktop process, login profile, or motion gate depends on the viewer.
+
+For full-body Mantis V3, `v3_arm_preset:=true` seeds both arms' outgoing `q_pos[0..7]` from the configured startup pose; the default is `false`. The preset does not request arm enable, change the precharge or watchdog, or copy feedback status bits, velocities or torques into commands. Valid incoming arm and gripper commands take precedence. With the Pro 2.0 URDF, the display reads `/<robot_serial>/joint_states_fdb_V3` through a read-only adapter for `robot_state_publisher`; it does not drive the robot or replace FAST-LIO pose. The adapter uses the protocol-to-URDF axis signs and a configurable `pelvis_zero_mm` (default `-100.0`) for the linear lift. The Pro model has no rotary waist joint, and unmeasured ear joints are shown at zero.
+
+The main Foxglove 3D panel shows closed outlines from the actual runtime polygons, not outlines reconstructed from the displayed arm pose:
+
+| Topic | Color | Actual source |
+| --- | --- | --- |
+| `/nav/viz/collision/local_costmap` | Green | `/local_costmap/published_footprint` used by the local controller |
+| `/nav/viz/collision/global_costmap` | Blue | `/global_costmap/published_footprint`, including its separate padding |
+| `/nav/viz/collision/radar_stop_zone` | Orange | `/radar_stop_zone` when published by Collision Monitor |
+| `/nav/viz/collision/recovery_footprint` | Yellow | ESDF behavior's convex hull after configuration (MINCO mode) |
+
+These are the polygons at the robot, not the swept regions along candidate trajectories. Arm animation does not change them. If using an already imported Foxglove layout, import the updated layout or enable these marker topics in the current 3D panel.
+
 The default single-goal and multi-goal behavior trees reuse the current global
 path. They check the untraversed centerline against `global_costmap/costmap_raw`
 at 4 Hz (the default full costmap is published at 2 Hz). A lethal cell (254),

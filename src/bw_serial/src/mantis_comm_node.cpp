@@ -1,5 +1,6 @@
 #include "bw_serial/mantis_comm_node.hpp"
 #include "bw_serial/v3_frame_codec.hpp"
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "rclcpp_components/register_node_macro.hpp"
 
 #include <algorithm>
@@ -288,6 +289,11 @@ namespace bw_serial
         this->declare_parameter("serial_frame_log_enabled", false);
         this->declare_parameter("serial_frame_log_interval_sec", 1.0);
         this->declare_parameter("auto_detect_hardware_shape", false);
+        rcl_interfaces::msg::ParameterDescriptor arm_preset_descriptor;
+        arm_preset_descriptor.read_only = true;
+        arm_preset_descriptor.description = "Seed full-body V3 arm positions at startup";
+        const bool v3_arm_preset = this->declare_parameter<bool>(
+            "v3_arm_preset", false, arm_preset_descriptor);
         this->declare_parameter("head_teleop_enabled", true);
         this->declare_parameter("waist_control_enabled", true);
         this->declare_parameter("v3_fixed_waist_pos_deg", 0.0);
@@ -436,6 +442,9 @@ namespace bw_serial
             this->protocol_version_ = MantisProtocolVersion::V1;
             RCLCPP_ERROR(this->get_logger(), "Invalid protocol version parameter: %s. Defaulting to v1.", protocol_version_str.c_str());
         }
+
+        this->v3_arm_startup_preset_ = V3ArmStartupPreset(
+            v3_arm_preset && this->protocol_version_ == MantisProtocolVersion::V3);
 
         const char *protocol_name = "v1";
         if (this->protocol_version_ == MantisProtocolVersion::V2)
@@ -710,6 +719,16 @@ namespace bw_serial
             transmit_cb_group_);
         RCLCPP_INFO(this->get_logger(), "wall_timer initialized successfully");
         async_receive_message(); // 进入异步接收
+    }
+
+    MantisCommNode::~MantisCommNode()
+    {
+        // Receive callbacks capture this. Join the worker before destroying
+        // the port, receive buffer, or publishers used by the callback.
+        if (io_context_)
+        {
+            io_context_->waitForExit();
+        }
     }
 
     bool MantisCommNode::decode_mantis_feedback(const std::vector<uint8_t> &frame)
@@ -1285,6 +1304,12 @@ namespace bw_serial
             }
             else if (this->protocol_version_ == MantisProtocolVersion::V3)
             {
+                // With auto-detection, seed only after the full-body probe succeeds.
+                if (!this->auto_detect_hardware_shape_ ||
+                    this->v3_hardware_shape_.load() == V3HardwareShape::FULL_BODY)
+                {
+                    this->v3_arm_startup_preset_.apply(this->mantis_command_v3_);
+                }
                 if (!this->has_logged_v3_control_flag_ ||
                     this->mantis_command_v3_.control_flag != this->last_logged_v3_control_flag_)
                 {
@@ -1489,6 +1514,7 @@ namespace bw_serial
                 "Fresh 14-axis hold command accepted; starting 10 ms V3 arm precharge");
         }
 
+        this->v3_arm_startup_preset_.accept_arm_command();
         this->last_joint_receive_time_ = std::chrono::steady_clock::now();
         this->has_joint_command_ = true;
         if (this->protocol_version_ == MantisProtocolVersion::V3 &&
@@ -1842,8 +1868,12 @@ namespace bw_serial
         this->mantis_command_v2_.left_joint_pos_7 = left_cmd;
         // 右夹爪对应right_joint_pos[7]
         this->mantis_command_v2_.right_joint_pos_7 = right_cmd;
-        this->mantis_command_v3_.left_joint_pos_7 = left_cmd;
-        this->mantis_command_v3_.right_joint_pos_7 = right_cmd;
+        {
+            std::lock_guard<std::mutex> cmd_lock(this->command_mutex_);
+            this->v3_arm_startup_preset_.accept_gripper_command();
+            this->mantis_command_v3_.left_joint_pos_7 = left_cmd;
+            this->mantis_command_v3_.right_joint_pos_7 = right_cmd;
+        }
         // 右夹爪速度对应right_joint_vel[7]
         // 更新V2协议的夹爪力矩
         // 左夹爪力矩对应left_joint_torque[7]
@@ -1968,7 +1998,7 @@ namespace bw_serial
         port->async_receive(
             [this](const std::vector<uint8_t> &data, const size_t &size)
             {
-                if (size > 0)
+                if (size > 0 && size <= data.size() && rclcpp::ok(this->get_node_base_interface()->get_context()))
                 {
                     this->v3_rx_callback_count_.fetch_add(1U, std::memory_order_relaxed);
                     this->v3_rx_byte_count_.fetch_add(size, std::memory_order_relaxed);
@@ -2155,8 +2185,9 @@ namespace bw_serial
                         }
                     }
                 }
-                // 继续监听新的数据
-                async_receive_message();
+                // SerialPort::async_receive_handler schedules the next read.
+                // Re-entering async_receive here replaces the executing callback
+                // and starts a second read on the same buffer.
             });
     }
 

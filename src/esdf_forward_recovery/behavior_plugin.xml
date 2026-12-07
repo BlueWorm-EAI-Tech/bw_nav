@@ -1,0 +1,7 @@
+<library path="esdf_forward_recovery_behavior">
+  <class name="esdf_forward_recovery/ForwardRecovery"
+         type="esdf_forward_recovery::ForwardRecovery"
+         base_class_type="nav2_core::Behavior">
+    <description>Fixed-heading non-reversing ESDF recovery with a swept-route check and a stopping-speed cap.</description>
+  </class>
+</library>

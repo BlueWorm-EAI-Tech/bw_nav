@@ -41,3 +41,9 @@ __pycache__/
 *~
 .DS_Store
 *.swp
+
+# Tests and local verification are not distributed in the production branch.
+**/test/
+**/tests/
+**/test_*
+**/*_test.cpp

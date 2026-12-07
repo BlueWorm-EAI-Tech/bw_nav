@@ -73,15 +73,12 @@ controller_server:
     goal_checker:
       stateful: true
       plugin: nav2_controller::SimpleGoalChecker
-      # The chassis cannot execute centimeter-scale corrections reliably due
-      # to static friction, so finish before the controller enters an endless
-      # trim cycle.
-      xy_goal_tolerance: 0.10
-      # 必须比 rotate_to_heading_min_angle(0.35=20°) 更宽，否则：RPP 转进 20°
-      # 就不再转（开始往前走去"够"终点），而 goal checker 要 17° 才算到点，
-      # 于是又回到绕圈。0.45=26° 保证"转到位的那一刻一定判到达"。
-      yaw_goal_tolerance: 0.2
+      # Arrival tolerance: 5 cm and 5 degrees (radians below).
+      xy_goal_tolerance: 0.05
+      yaw_goal_tolerance: 0.08726646259971647
     FollowPath:
+      # Used only by MincoController; RPP does not read this parameter.
+      smooth_pose: false
       # 控制器换成 Regulated Pure Pursuit（纯追踪）。为什么从 MPPI 换过来：
       # 14:37 的包里，车头最后停在 -10.7°，而它面前 0.6 m 处的路径方向是 -47°，
       # 也就是它对准的是路径开头那 10 cm 的"回弯段"（-9°），而不是路径本身。
@@ -454,10 +451,10 @@ global_costmap:
         track_unknown_space: false
         observation_sources: live_obstacles
         live_obstacles:
-          # FOV-limited copy of /obstacle_points_live: ground and body returns
+          # Model-filtered deskewed cloud; geometric/FOV crops are disabled.
           # removed first, then everything above the LiDAR plane and outside
           # +-135 deg of the forward axis.
-          topic: /obstacle_points_fov
+          topic: /cloud_self_filtered
           data_type: PointCloud2
           marking: true
           clearing: true
@@ -527,7 +524,7 @@ local_costmap:
       # now (padding 0.03, inflation 0.20), which only trips when the body is
       # genuinely ~3 cm from a mapped wall. If nav ever aborts immediately after
       # a goal here, that is the signal: drop local footprint_padding to 0.0.
-      plugins: [static_layer, obstacle_layer, voxel_layer, inflation_layer]
+      plugins: [static_layer, voxel_layer, inflation_layer]
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
         map_subscribe_transient_local: true
@@ -535,30 +532,7 @@ local_costmap:
         # would otherwise read as a collision to the critics below.
         track_unknown_space: false
         use_maximum: true
-      # 近场（<=1.2 m）用 2D 层单独兜住：它不做时间衰减，雷达还在看它就一直
-      # 在图上。体素层的 0.6 s 衰减对远处是优点（残影自动消失），对贴身的障碍
-      # 是危险：原地旋转时侧后方会扫出 ±135° 视场，那部分点 0.6 s 后就没了，
-      # 于是"刚才还在墙边，转一下墙就不见了"。两层都只在 <=1.2 m / >1.2 m 的
-      # 范围里标，互不打架，后接同一张膨胀层。
-      obstacle_layer:
-        plugin: nav2_costmap_2d::ObstacleLayer
-        enabled: true
-        min_obstacle_height: -0.35
-        max_obstacle_height: 2.00
-        footprint_clearing_enabled: true
-        observation_sources: near_field
-        near_field:
-          topic: /obstacle_points_fov
-          data_type: PointCloud2
-          marking: true
-          clearing: true
-          min_obstacle_height: -0.35
-          max_obstacle_height: 2.00
-          obstacle_max_range: 1.20
-          obstacle_min_range: 0.02
-          raytrace_max_range: 1.20
-          raytrace_min_range: 0.02
-          observation_persistence: 0.0
+      # Dynamic obstacles, including near-field returns, use the timed STVL layer.
       # 体素层（STVL）：3D 占据 + 按时间衰减。2D ObstacleLayer 的点只能靠
       # raytrace 清掉，扫不到的残影会一直留在地图里（走廊中间长出一颗"钉子"，
       # 控制器就绕它走、或者判自己撞上）。STVL 给每个 voxel 一个寿命，
@@ -578,8 +552,8 @@ local_costmap:
         track_unknown_space: false
         observation_sources: live_obstacles
         live_obstacles:
-          # FOV-limited copy of /obstacle_points_live, see global_costmap.
-          topic: /obstacle_points_fov
+          # Model-filtered deskewed cloud, same source as global_costmap.
+          topic: /cloud_self_filtered
           data_type: PointCloud2
           marking: true
           clearing: true
@@ -636,7 +610,7 @@ collision_monitor:
     observation_sources: [live_obstacles]
     live_obstacles:
       type: pointcloud
-      topic: /obstacle_points_live
+      topic: /cloud_self_filtered
       # The point cloud remains in the MID360/body frame. Ground is around
       # z=-0.35 m and Patchwork++ keeps obstacles from z=-0.25 m upward.
       # 原来是 -0.20：地面(约 -0.35)以上 15 cm 的东西对这道保险是完全隐形的

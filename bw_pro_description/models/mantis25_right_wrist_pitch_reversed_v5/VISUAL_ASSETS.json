@@ -1,0 +1,177 @@
+{
+  "repository": "BlueWorm-EAI-Tech/bw_pro_description",
+  "release": "mantis25-right-wrist-pitch-v5",
+  "asset": "mantis25-original-visuals.tar.gz",
+  "archive_sha256": "19bc986bfe5582d0d716c09d9923e966e4d8c46822a35cfeaa6acc39d5d57d00",
+  "archive_size": 350920400,
+  "files": [
+    {
+      "name": "Head_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/Head_Link.STL",
+      "size": 47197984,
+      "sha256": "68f9a7338cb1bd79a27155f1e5a0c2b4ebd795410f9962f1aa544ec1840f5e24"
+    },
+    {
+      "name": "L_Ear_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Ear_Link.STL",
+      "size": 825284,
+      "sha256": "93fe135a1a0e36c1382ee405b7938aec3c433361f6d5ddcea12e251bf2bc68f4"
+    },
+    {
+      "name": "L_Elbow_Pitch_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Elbow_Pitch_Link.STL",
+      "size": 5432884,
+      "sha256": "1e34cc7b3dd1593ee5634665b7579b963cac096482a6c4d458210d713bf0c9d2"
+    },
+    {
+      "name": "L_Hand_L_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Hand_L_Link.STL",
+      "size": 259384,
+      "sha256": "d6f452dacf766ab00c4953478d4b0c85381698757b5c3f95b5f99cb41896a608"
+    },
+    {
+      "name": "L_Hand_R_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Hand_R_Link.STL",
+      "size": 504584,
+      "sha256": "ea03fee47ae2768ce9a2ef4b592b235bea056b376c3d49234046a66252392f66"
+    },
+    {
+      "name": "L_Shoulder_Pitch_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Shoulder_Pitch_Link.STL",
+      "size": 45460184,
+      "sha256": "d3c8e4431057a16807b16c55572e50fd7a3a0e58f0c246943c1db7bfbc04c1e2"
+    },
+    {
+      "name": "L_Shoulder_Roll_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Shoulder_Roll_Link.STL",
+      "size": 57623484,
+      "sha256": "9e8c3d21588d16dc952feb5205b6ef394934e885dfb9d37842489741cf37fc6c"
+    },
+    {
+      "name": "L_Shoulder_Yaw_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Shoulder_Yaw_Link.STL",
+      "size": 52236784,
+      "sha256": "91024bce89bc924f17826b90437b9c2520a540b0a85fc5b8cff9eaf4e14d9e9d"
+    },
+    {
+      "name": "L_Wrist_Pitch_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Wrist_Pitch_Link.STL",
+      "size": 17667484,
+      "sha256": "a54ad4fb3cce2274fc0caad33c81699f166cab0a521ad0433c3b57da46780e16"
+    },
+    {
+      "name": "L_Wrist_Roll_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Wrist_Roll_Link.STL",
+      "size": 24201884,
+      "sha256": "f6899e97581bb85d5d0a8dbedfe067fc43346d3042bd74d1181b88adaa56f376"
+    },
+    {
+      "name": "L_Wrist_Yaw_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/L_Wrist_Yaw_Link.STL",
+      "size": 17498784,
+      "sha256": "b599ba56e87aa9a8474d50449b31725785a0015ef6b695e0e32208a197593dea"
+    },
+    {
+      "name": "Neck_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/Neck_Link.STL",
+      "size": 19233984,
+      "sha256": "f64f7b378a685bb1095876dd9de4db63bc48369292cc1b16f85a10132a95834d"
+    },
+    {
+      "name": "R_Ear_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Ear_Link.STL",
+      "size": 786384,
+      "sha256": "17b6707261a7233dd25ff154ef9722806c9f318985804831e3a5dc9cb42aeac8"
+    },
+    {
+      "name": "R_Elbow_Pitch_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Elbow_Pitch_Link.STL",
+      "size": 4958684,
+      "sha256": "0793981761c2b2214b5ed959fe0742fbe110e85dea9fe94436f5380cd43d72ef"
+    },
+    {
+      "name": "R_Hand_L_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Hand_L_Link.STL",
+      "size": 504584,
+      "sha256": "b24de6c5e3dc165a6caae64fda54b17a6ab73637a21dc1eeb1a26e38db044da4"
+    },
+    {
+      "name": "R_Hand_R_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Hand_R_Link.STL",
+      "size": 259384,
+      "sha256": "0d65f0a66785ec79d81520120bd4ee6dce7a8fa1cb4680b31d4820fe1fba8e22"
+    },
+    {
+      "name": "R_Shoulder_Pitch_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Shoulder_Pitch_Link.STL",
+      "size": 48105984,
+      "sha256": "20929c3aefd85e8d2f3def19f6e130032f1e2c463540101283ae5cb001d1a95a"
+    },
+    {
+      "name": "R_Shoulder_Roll_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Shoulder_Roll_Link.STL",
+      "size": 60946984,
+      "sha256": "c7b02a3f2bf752f64af7888d58c234289b1f5df12e698d6dccc07f412baa71a3"
+    },
+    {
+      "name": "R_Shoulder_Yaw_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Shoulder_Yaw_Link.STL",
+      "size": 44816184,
+      "sha256": "200f6c3dde5ada454827b8be7fe546535ad2e8e8a7fcb3f5cf2a7e512ecf4966"
+    },
+    {
+      "name": "R_Wrist_Pitch_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Wrist_Pitch_Link.STL",
+      "size": 17667484,
+      "sha256": "dcedb2b7ac0a92f5cff4a781e5ffa0c9262140483f9c9d50cee2c8757fd7e26e"
+    },
+    {
+      "name": "R_Wrist_Roll_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Wrist_Roll_Link.STL",
+      "size": 24322784,
+      "sha256": "56e449bef6fd5c23eddab03aacfeddc0ef06fe033b04d646091f4837410bdd4f"
+    },
+    {
+      "name": "R_Wrist_Yaw_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/R_Wrist_Yaw_Link.STL",
+      "size": 17731684,
+      "sha256": "d5797f6bee4741a1f51385083a2a67044861ce63dbdda9a2f91c40088e5f1c8a"
+    },
+    {
+      "name": "Waist_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/Waist_Link.STL",
+      "size": 165986384,
+      "sha256": "0975518214d71c07d1a339b1a59848969b1c9a9cc99c2419716e312de319c9a9"
+    },
+    {
+      "name": "Wheel_Back_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/Wheel_Back_Link.STL",
+      "size": 13313184,
+      "sha256": "5402aa12140c85acaf24be76bc509fc3570390255e2a5c02a5282c475b7552e2"
+    },
+    {
+      "name": "Wheel_Left_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/Wheel_Left_Link.STL",
+      "size": 13313184,
+      "sha256": "9732cb49453afbc471aaf6be381578b204ac55b53512116738286350942ad46f"
+    },
+    {
+      "name": "Wheel_Right_Link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/Wheel_Right_Link.STL",
+      "size": 13313184,
+      "sha256": "3acd50a576735fdd1e334d5c6c95863c5bff2514f1d2a0395c0d27357dbd4179"
+    },
+    {
+      "name": "base_link.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/base_link.STL",
+      "size": 58469484,
+      "sha256": "ff9a310dce9deff78ad887d3a2c03a25d29b0a0c88be126da46b5834adc3bac0"
+    },
+    {
+      "name": "front_cover_recovered.STL",
+      "archive_path": "workspace/mantis25_right_shoulder_yaw_mirrored_v4/model/mantis25_light_description/meshes/visual/front_cover_recovered.STL",
+      "size": 3339184,
+      "sha256": "5b70b134ef24983f43d5f721c7bb2600b07ca7386b6186cfba273a2c5abe9632"
+    }
+  ]
+}

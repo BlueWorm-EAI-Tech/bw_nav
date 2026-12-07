@@ -1,0 +1,12 @@
+{
+  "model_revision": "mantis25_right_wrist_pitch_reversed_v5",
+  "source_revision": "mantis25_left_wrist_aligned_right_shoulder_yaw_mirrored_v4",
+  "relative_joint_direction_signs": {"R_Wrist_Pitch_Joint": -1},
+  "coordinate_migration": "q_v5=-q_v4 only for R_Wrist_Pitch_Joint; likewise dq, ddq, jerk and generalized effort; all other joint coordinates unchanged",
+  "model_to_driver_mapping_changed": false,
+  "hardware_verified": false,
+  "offline_only": true,
+  "commandable": false,
+  "limits_note": "Right wrist pitch symmetric limits unchanged [-0.5620000000000001, 0.5620000000000001]",
+  "geometry_note": "All origins, zero poses, visual/collision geometry, inertia and other axes unchanged. Do not reinterpret historical v4 actions as v5 without explicit migration."
+}

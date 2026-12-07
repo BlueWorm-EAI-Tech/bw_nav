@@ -14,15 +14,21 @@ needs:
   2. request the V3 arm/lower-body enable once (``set_ctrl_src``), because the
      chassis powers up in "software off" and nothing else in the stack asks
      for it.
+
+The optional ESDF mode uses an ordered, stamped recovery lease rather than
+letting the legacy escape topic bypass the command watchdog and bumper.
 """
 
 import math
 import time
 
 import rclpy
-from geometry_msgs.msg import Twist
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import OccupancyGrid
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
+from rclpy.qos import qos_profile_action_status_default
 from rclpy.time import Time
 
 import tf2_ros
@@ -80,6 +86,138 @@ def corridor_clearance(data, width, height, resolution, origin_x, origin_y,
     return max_range
 
 
+_ACTIVE_GOAL = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
+                GoalStatus.STATUS_CANCELING)
+_TERMINAL_GOAL = (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED,
+                  GoalStatus.STATUS_ABORTED)
+# The single writer may increment equal ROS timestamps by a few nanoseconds
+# to order an active zero and its release in the same clock tick.
+_LEASE_FUTURE_TOLERANCE_NS = 1_000_000
+_NSEC = 1_000_000_000
+
+
+def stamp_ns(stamp):
+    return stamp.sec * _NSEC + stamp.nanosec
+
+
+def twist_values(twist):
+    return (twist.linear.x, twist.linear.y, twist.linear.z,
+            twist.angular.x, twist.angular.y, twist.angular.z)
+
+
+def valid_recovery_twist(twist):
+    vx, vy, vz, wx, wy, wz = twist_values(twist)
+    return (all(math.isfinite(value) for value in (vx, vy, vz, wx, wy, wz))
+            and vz == wx == wy == wz == 0.0
+            and (vx > 0.0 or (vx == 0.0 and vy == 0.0)))
+
+
+class RecoveryLease:
+    """An ordered velocity/ownership stream, independently gated by Action status."""
+
+    def __init__(self, frame, timeout):
+        self.frame = frame
+        self.timeout = timeout
+        self.timeout_ns = int(timeout * _NSEC)
+        self.goal = None  # (acceptance stamp, UUID, status)
+        self.release_required_after = 0
+        self.lease_active = False
+        self.lease_stamp = 0
+        self.release_stamp = 0
+        self.recovery_twist = None
+        self.recovery_receipt = None
+        self.ros_progress_stamp = 0
+        self.ros_progress_receipt = None
+
+    @property
+    def owned(self):
+        return (self.lease_active
+                or self.release_stamp < self.release_required_after
+                or (self.goal is not None and self.goal[2] in _ACTIVE_GOAL))
+
+    def observe_status(self, statuses):
+        candidates = []
+        for entry in statuses:
+            stamp = stamp_ns(entry.goal_info.stamp)
+            if entry.status in _ACTIVE_GOAL + _TERMINAL_GOAL and stamp > 0:
+                candidates.append((stamp, bytes(entry.goal_info.goal_id.uuid),
+                                   entry.status))
+        # An empty or older snapshot never releases ownership. Goal acceptance
+        # stamps order goals; within a UUID, only forward transitions are valid.
+        if not candidates:
+            return False
+        latest_stamp = max(goal[0] for goal in candidates)
+        if self.goal is not None and latest_stamp < self.goal[0]:
+            return False
+        latest = [goal for goal in candidates if goal[0] == latest_stamp]
+        if len({goal[1] for goal in latest}) > 1 or (
+                self.goal is not None and latest_stamp == self.goal[0]
+                and self.goal[1] != latest[0][1]):
+            # Distinct UUIDs with equal acceptance timestamps cannot be ordered.
+            # Don't choose an authority until a newer goal makes it unambiguous.
+            new_goal = (latest_stamp, None, GoalStatus.STATUS_ACCEPTED)
+        else:
+            new_goal = max(latest, key=lambda goal: goal[2])
+        if self.goal is not None and new_goal[:2] == self.goal[:2]:
+            previous_status = self.goal[2]
+            if previous_status in _TERMINAL_GOAL or new_goal[2] <= previous_status:
+                return False
+        self.goal = new_goal
+        if new_goal[2] in _ACTIVE_GOAL:
+            self.release_required_after = max(self.release_required_after, new_goal[0])
+        self.recovery_twist = None
+        return True
+
+    def observe_lease(self, msg, now, ros_now):
+        stamp = stamp_ns(msg.header.stamp)
+        if (stamp <= self.lease_stamp or ros_now <= 0
+                or msg.header.stamp.nanosec >= _NSEC
+                or stamp - ros_now > _LEASE_FUTURE_TOLERANCE_NS):
+            return False
+        is_active = msg.header.frame_id == self.frame
+        fresh = self.fresh_stamp(stamp, ros_now)
+        is_release = (fresh and not msg.header.frame_id
+                      and not any(twist_values(msg.twist)))
+        if not (is_active or is_release):
+            return False
+        was_active = self.lease_active
+        self.lease_stamp = stamp
+        self.lease_active = is_active
+        self.recovery_twist = None
+        if is_release:
+            self.release_stamp = stamp
+        elif (fresh and was_active and self.goal is not None
+              and self.goal[2] == GoalStatus.STATUS_EXECUTING
+              and self.release_stamp < self.goal[0] <= stamp
+              and valid_recovery_twist(msg.twist)):
+            self.recovery_twist = msg.twist
+            self.recovery_receipt = now
+        # Active zero and release both stop immediately. An active lease does
+        # not expire into normal motion: it remains an owner until release.
+        return (is_release or not was_active or self.recovery_twist is None
+                or not any(twist_values(msg.twist)))
+
+    def fresh_stamp(self, stamp, ros_now):
+        return (stamp > 0 and ros_now > 0 and
+                -_LEASE_FUTURE_TOLERANCE_NS <= ros_now - stamp < self.timeout_ns)
+
+    def command(self, now, ros_now):
+        if ros_now > self.ros_progress_stamp:
+            self.ros_progress_stamp = ros_now
+            self.ros_progress_receipt = now
+        if (self.recovery_twist is not None
+                and self.ros_progress_receipt is not None
+                and now - self.ros_progress_receipt < self.timeout
+                and ros_now >= self.ros_progress_stamp
+                and 0.0 <= now - self.recovery_receipt < self.timeout
+                and self.fresh_stamp(self.lease_stamp, ros_now)):
+            return self.recovery_twist
+        # A cached sample cannot resume merely because a stopped/jumped clock
+        # catches up. Only a new heartbeat can authorize further movement.
+        self.recovery_twist = None
+        return None
+
+
 class NavCmdRelay(Node):
     def __init__(self) -> None:
         super().__init__("nav_cmd_relay")
@@ -104,6 +242,12 @@ class NavCmdRelay(Node):
         self.declare_parameter("lateral_scale", 3.0)
         self.declare_parameter("publish_rate_hz", 20.0)
         self.declare_parameter("enable_motion", False)
+        self.declare_parameter("esdf_recovery_enabled", False)
+        self.declare_parameter("esdf_recovery_lease_topic", "/nav/esdf_recovery_lease")
+        self.declare_parameter(
+            "esdf_recovery_status_topic", "/esdf_forward_recovery/_action/status"
+        )
+        self.declare_parameter("esdf_recovery_command_timeout_sec", 0.15)
         self.declare_parameter("power_service", "set_ctrl_src")
         self.declare_parameter("power_value", 1)
         self.declare_parameter("power_retry_period_sec", 2.0)
@@ -143,6 +287,9 @@ class NavCmdRelay(Node):
         if self.lateral_scale <= 0.0:
             raise ValueError("lateral_scale must be positive")
         self.enable_motion = bool(self.get_parameter("enable_motion").value)
+        self.esdf_recovery_enabled = bool(
+            self.get_parameter("esdf_recovery_enabled").value
+        )
         self.power_value = int(self.get_parameter("power_value").value)
         self.power_retry_period = float(
             self.get_parameter("power_retry_period_sec").value
@@ -191,11 +338,39 @@ class NavCmdRelay(Node):
 
         self.publisher = self.create_publisher(Twist, output_topic, 10)
         self.subscription = self.create_subscription(
-            Twist, input_topic, self.on_command, 10
+            Twist, input_topic, self.on_command,
+            1 if self.esdf_recovery_enabled else 10,
         )
-        self.escape_subscription = self.create_subscription(
-            Twist, escape_topic, self.on_escape, 10
-        )
+        self.recovery = None
+        self.normal_resume = 0.0
+        if self.esdf_recovery_enabled:
+            recovery_timeout = float(
+                self.get_parameter("esdf_recovery_command_timeout_sec").value
+            )
+            if not math.isfinite(recovery_timeout) or recovery_timeout <= 0.0:
+                raise ValueError("esdf_recovery_command_timeout_sec must be positive and finite")
+            if not math.isfinite(self.command_timeout) or self.command_timeout <= 0.0:
+                raise ValueError("command_timeout_sec must be positive and finite")
+            if not all(math.isfinite(scale) for scale in
+                       (self.linear_scale, self.lateral_scale)):
+                raise ValueError("ESDF command scales must be finite")
+            self.recovery = RecoveryLease(self.bumper_base_frame, recovery_timeout)
+            self.recovery_subscription = self.create_subscription(
+                TwistStamped,
+                str(self.get_parameter("esdf_recovery_lease_topic").value),
+                self.on_recovery_lease,
+                10,
+            )
+            self.recovery_status_subscription = self.create_subscription(
+                GoalStatusArray,
+                str(self.get_parameter("esdf_recovery_status_topic").value),
+                self.on_recovery_status,
+                qos_profile_action_status_default,
+            )
+        else:
+            self.escape_subscription = self.create_subscription(
+                Twist, escape_topic, self.on_escape, 10
+            )
 
         self.tf_buffer = None
         if self.bumper_enabled:
@@ -214,7 +389,7 @@ class NavCmdRelay(Node):
         self.last_escape_monotonic = None
         self.stale_logged = False
 
-        self.armed = not self.enable_motion
+        self.armed = not self.enable_motion and not self.esdf_recovery_enabled
         self.power_pending = False
         self.last_power_attempt = 0.0
         self.power_client = None
@@ -224,7 +399,14 @@ class NavCmdRelay(Node):
             )
 
         rate = max(1.0, float(self.get_parameter("publish_rate_hz").value))
-        self.timer = self.create_timer(1.0 / rate, self.on_timer)
+        if self.esdf_recovery_enabled:
+            # Stop even when /clock stops (e.g. a suspended simulator or bag).
+            self.watchdog_clock = Clock(clock_type=ClockType.STEADY_TIME)
+            self.timer = self.create_timer(
+                1.0 / rate, self.on_timer, clock=self.watchdog_clock
+            )
+        else:
+            self.timer = self.create_timer(1.0 / rate, self.on_timer)
 
         self.get_logger().info(
             "nav_cmd_relay: %s -> %s, linear.x scaled by %.3f and linear.y by "
@@ -236,11 +418,42 @@ class NavCmdRelay(Node):
 
     # ------------------------------------------------------------------ input
     def on_command(self, msg: Twist) -> None:
+        now = time.monotonic()
+        if self.recovery is not None:
+            if (not self.enable_motion or not self.armed or self.recovery.owned
+                    or now < self.normal_resume):
+                return
+            if not all(math.isfinite(value) for value in twist_values(msg)):
+                self.clear_command()
+                self.publisher.publish(Twist())
+                return
         self.last_command = msg
-        self.last_command_monotonic = time.monotonic()
+        self.last_command_monotonic = now
         if self.stale_logged:
             self.stale_logged = False
             self.get_logger().info("command stream resumed")
+
+    def clear_command(self) -> None:
+        self.last_command = Twist()
+        self.last_command_monotonic = None
+
+    def on_recovery_status(self, msg: GoalStatusArray) -> None:
+        if self.recovery.observe_status(msg.status_list):
+            self.on_recovery_change()
+
+    def on_recovery_lease(self, msg: TwistStamped) -> None:
+        if self.recovery.observe_lease(
+                msg, time.monotonic(), self.get_clock().now().nanoseconds):
+            self.on_recovery_change()
+
+    def on_recovery_change(self) -> None:
+        self.clear_command()
+        self.publisher.publish(Twist())
+        if not self.recovery.owned:
+            # Humble cannot supply a source stamp for the normal Twist here.
+            # Discard callbacks for a full normal watchdog after release; the
+            # depth-one subscription drains the retired FollowPath publisher.
+            self.normal_resume = time.monotonic() + self.command_timeout
 
     def on_escape(self, msg: Twist) -> None:
         # A zero escape command means "I am not driving the base", so it must
@@ -279,6 +492,10 @@ class NavCmdRelay(Node):
             return
         if response.success:
             self.armed = True
+            if self.recovery is not None:
+                self.clear_command()
+                self.recovery.recovery_twist = None
+                self.publisher.publish(Twist())
             self.get_logger().warning(
                 f"chassis enable accepted (value={self.power_value}): "
                 f"{response.message}"
@@ -382,16 +599,42 @@ class NavCmdRelay(Node):
         out.angular.z = command.angular.z
         return out
 
+    def recovery_output(self, command: Twist) -> Twist:
+        # Both the bumper and throttle conversion must preserve the heading
+        # verified by ESDF. The legacy per-axis gain/clamp can rotate a vector.
+        safe = self.apply_bumper(command)
+        out = Twist()
+        if (not valid_recovery_twist(safe) or safe.linear.x == 0.0
+                or safe.linear.x > command.linear.x
+                or not math.isclose(math.atan2(safe.linear.y, safe.linear.x),
+                                    math.atan2(command.linear.y, command.linear.x),
+                                    rel_tol=0.0, abs_tol=1e-12)):
+            return out
+        largest = max(safe.linear.x, abs(safe.linear.y))
+        scale = min(self.linear_scale, 1.0 / largest)
+        out.linear.x = safe.linear.x * scale
+        out.linear.y = safe.linear.y * scale
+        return out
+
     # ------------------------------------------------------------------ timer
     def on_timer(self) -> None:
         now = time.monotonic()
         self.request_power(now)
 
-        # An escape command outranks the relayed velocity: during a stuck
-        # condition the bumper pins that command at zero by design and only
-        # this path can move the base away from the obstacle.
+        if self.recovery is not None:
+            if not self.enable_motion or not self.armed:
+                self.publisher.publish(Twist())
+                return
+            if self.recovery.owned:
+                command = self.recovery.command(now, self.get_clock().now().nanoseconds)
+                self.publisher.publish(
+                    self.recovery_output(command) if command is not None else Twist())
+                return
+
+        # In legacy mode an escape command outranks the relayed velocity:
+        # when the bumper pins that command at zero, this path can still move.
         if (
-            self.last_escape is not None
+            self.recovery is None and self.last_escape is not None
             and now - self.last_escape_monotonic <= self.escape_timeout
         ):
             self.publisher.publish(self.output_command(self.last_escape))

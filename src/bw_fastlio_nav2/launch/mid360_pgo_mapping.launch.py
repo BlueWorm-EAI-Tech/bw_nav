@@ -40,6 +40,7 @@ def generate_launch_description():
             PathJoinSubstitution([config_path, config_file]),
             {
                 "use_sim_time": use_sim_time,
+                "preprocess.blind": 0.0,
                 # Always save the map inside this workspace, even when the
                 # process is started from another directory.
                 "map_file_path": str(workspace / "maps" / "mid360_map.pcd"),
@@ -110,7 +111,8 @@ def generate_launch_description():
                 "resolution": 0.05,
                 "min_obstacle_neighbors": 3,
                 "min_update_period_sec": 0.10,
-                "self_filter_enabled": True,
+                "self_filter_enabled": False,
+                "fov_filter_enabled": False,
                 "self_filter_min_x": -0.50,
                 "self_filter_max_x": 0.17,
                 "self_filter_min_y": -0.35,

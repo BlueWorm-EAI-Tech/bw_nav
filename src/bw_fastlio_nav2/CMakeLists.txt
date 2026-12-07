@@ -131,6 +131,8 @@ install(DIRECTORY include/
 
 install(PROGRAMS
   scripts/fastlio_planar_odom.py
+  scripts/pro_feedback_joint_states.py
+  scripts/nav_collision_markers.py
   scripts/navigation_startup_gate.py
   scripts/publish_start_pose.py
   scripts/urdf_footprint.py
@@ -176,34 +178,5 @@ install(FILES
   vendor/freedom/UPSTREAM_COMMIT
   DESTINATION share/${PROJECT_NAME}/licenses/freedom
 )
-
-if(BUILD_TESTING)
-  find_package(ament_cmake_pytest REQUIRED)
-  find_package(ament_cmake_gtest REQUIRED)
-  ament_add_pytest_test(test_nav_motion test/test_nav_motion.py)
-  ament_add_gtest(test_on_demand_replanning test/test_on_demand_replanning.cpp)
-  ament_target_dependencies(test_on_demand_replanning
-    behaviortree_cpp_v3 geometry_msgs nav2_costmap_2d nav2_msgs nav_msgs rclcpp tf2_ros)
-  target_compile_definitions(test_on_demand_replanning PRIVATE
-    TEST_BT_PLUGIN="$<TARGET_FILE:bw_navigate_with_valid_path_bt_node>")
-  add_dependencies(test_on_demand_replanning bw_navigate_with_valid_path_bt_node)
-  set_tests_properties(test_on_demand_replanning PROPERTIES
-    ENVIRONMENT "ROS_DOMAIN_ID=184;ROS_LOCALHOST_ONLY=1")
-  ament_add_gtest(test_planning_zone_layer test/test_planning_zone_layer.cpp)
-  ament_target_dependencies(test_planning_zone_layer rclcpp nav_msgs nav2_costmap_2d pluginlib)
-  add_dependencies(test_planning_zone_layer bw_planning_zone_layer)
-  set_tests_properties(test_planning_zone_layer PROPERTIES
-    ENVIRONMENT "ROS_DOMAIN_ID=183;ROS_LOCALHOST_ONLY=1")
-  ament_add_pytest_test(test_planning_zone_planner test/test_planning_zone_planner.py TIMEOUT 45)
-  ament_add_pytest_test(test_fov_filter test/test_fov_filter.py)
-  ament_add_pytest_test(test_rebuild_pgo_freedom test/test_rebuild_pgo_freedom.py
-    ENV REBUILD_PGO_MAP=$<TARGET_FILE:rebuild_pgo_consistent_map>
-  )
-  ament_add_gtest(test_fov_filter_geometry test/test_fov_filter_geometry.cpp)
-  target_include_directories(test_fov_filter_geometry PRIVATE
-    include ${PCL_INCLUDE_DIRS}
-  )
-  target_link_libraries(test_fov_filter_geometry ${PCL_LIBRARIES} Eigen3::Eigen)
-endif()
 
 ament_package()

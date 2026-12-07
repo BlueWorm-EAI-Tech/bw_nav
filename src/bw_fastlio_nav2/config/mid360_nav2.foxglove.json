@@ -1,0 +1,418 @@
+{
+  "configById": {
+    "3D!mid360nav": {
+      "cameraState": {
+        "distance": 18,
+        "perspective": false,
+        "phi": 0,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "followTf": "map",
+      "fixedFrame": "map",
+      "followMode": "follow-none",
+      "scene": {
+        "backgroundColor": "#16181c",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": true,
+          "axisSize": 0.6
+        }
+      },
+      "transforms": {
+        "frame:map": {
+          "visible": true
+        },
+        "frame:camera_init": {
+          "visible": true
+        },
+        "frame:base_footprint": {
+          "visible": true
+        }
+      },
+      "topics": {
+        "/map": {
+          "visible": true,
+          "colorMode": "map",
+          "alpha": 0.75,
+          "drawBehind": true,
+          "frameLocked": true
+        },
+        "/global_costmap/costmap": {
+          "visible": true,
+          "colorMode": "costmap",
+          "alpha": 0.35,
+          "drawBehind": true,
+          "frameLocked": true
+        },
+        "/local_costmap/costmap": {
+          "visible": true,
+          "colorMode": "costmap",
+          "alpha": 0.8,
+          "drawBehind": false,
+          "frameLocked": true
+        },
+        "/waypoints": {
+          "visible": true
+        },
+        "/planning_zones/markers": {
+          "visible": true
+        },
+        "/plan": {
+          "visible": true,
+          "type": "line",
+          "lineWidth": 0.04,
+          "gradient": [
+            "#1478ff",
+            "#1478ff"
+          ]
+        },
+        "/received_global_plan": {
+          "visible": true,
+          "type": "line",
+          "lineWidth": 0.04,
+          "gradient": [
+            "#ff50dc",
+            "#ff50dc"
+          ]
+        },
+        "/local_plan": {
+          "visible": true,
+          "type": "line",
+          "lineWidth": 0.04,
+          "gradient": [
+            "#ff50dc",
+            "#ff50dc"
+          ]
+        },
+        "/localization/pose_with_covariance": {
+          "visible": true,
+          "type": "axis",
+          "axisScale": 0.8,
+          "showCovariance": false
+        },
+        "/cloud_self_filtered": {
+          "visible": true,
+          "colorMode": "flat",
+          "flatColor": "#f0412d",
+          "pointSize": 3,
+          "decayTime": 0
+        },
+        "/ground_points_live": {
+          "visible": false,
+          "colorMode": "flat",
+          "flatColor": "#28d246e6",
+          "pointSize": 2,
+          "decayTime": 0
+        },
+        "/cloud_registered": {
+          "visible": false,
+          "colorMode": "colormap",
+          "colorMap": "rainbow",
+          "colorField": "z",
+          "pointSize": 2,
+          "decayTime": 0
+        },
+        "/initial_map": {
+          "visible": false,
+          "colorMode": "flat",
+          "flatColor": "#aaaaaa59",
+          "pointSize": 1,
+          "decayTime": 0
+        },
+        "/cloud_registered_body": {
+          "visible": false
+        },
+        "/livox/lidar": {
+          "visible": false
+        },
+        "/nav/viz/collision/local_costmap": {
+          "visible": true
+        },
+        "/nav/viz/collision/global_costmap": {
+          "visible": true
+        },
+        "/nav/viz/collision/radar_stop_zone": {
+          "visible": true
+        },
+        "/nav/viz/collision/recovery_footprint": {
+          "visible": true
+        }
+      },
+      "publish": {
+        "type": "pose",
+        "poseTopic": "/goal_pose",
+        "pointTopic": "/clicked_point",
+        "poseEstimateTopic": "/initialpose",
+        "poseEstimateXDeviation": 0.5,
+        "poseEstimateYDeviation": 0.5,
+        "poseEstimateThetaDeviation": 0.26179939
+      },
+      "layers": {
+        "9d44d07a-8705-48bd-b1db-59ff3a80abfe": {
+          "visible": true,
+          "label": "Robot (live URDF/TF)",
+          "layerId": "foxglove.Urdf",
+          "instanceId": "9d44d07a-8705-48bd-b1db-59ff3a80abfe",
+          "sourceType": "topic",
+          "topic": "/robot_description",
+          "controlMode": "transforms",
+          "displayMode": "auto",
+          "order": 2
+        },
+        "0d073574-f8fa-4717-b988-aa669a0c6079": {
+          "visible": true,
+          "label": "1 m grid",
+          "layerId": "foxglove.Grid",
+          "instanceId": "0d073574-f8fa-4717-b988-aa669a0c6079",
+          "frameId": "map",
+          "size": 60,
+          "divisions": 60,
+          "lineWidth": 1,
+          "color": "#64646459",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0
+          ],
+          "order": 1
+        }
+      }
+    },
+    "Plot!mid360forward": {
+      "xAxisVal": "timestamp",
+      "yAxisLabel": "Forward speed (m/s)",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "top",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "paths": [
+        {
+          "id": "command-forward",
+          "value": "/cmd_vel.linear.x",
+          "label": "Nav2 command",
+          "color": "#ffab40",
+          "enabled": true,
+          "showLine": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "id": "odom-forward",
+          "value": "/nav2_odom.twist.twist.linear.x",
+          "label": "Nav2 odometry",
+          "color": "#42a5f5",
+          "enabled": true,
+          "showLine": true,
+          "timestampMethod": "receiveTime"
+        }
+      ]
+    },
+    "Plot!mid360yaw": {
+      "xAxisVal": "timestamp",
+      "yAxisLabel": "Yaw rate (rad/s)",
+      "isSynced": true,
+      "showLegend": true,
+      "legendDisplay": "top",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "paths": [
+        {
+          "id": "command-yaw",
+          "value": "/cmd_vel.angular.z",
+          "label": "Nav2 command",
+          "color": "#ffab40",
+          "enabled": true,
+          "showLine": true,
+          "timestampMethod": "receiveTime"
+        },
+        {
+          "id": "odom-yaw",
+          "value": "/nav2_odom.twist.twist.angular.z",
+          "label": "Nav2 odometry",
+          "color": "#42a5f5",
+          "enabled": true,
+          "showLine": true,
+          "timestampMethod": "receiveTime"
+        }
+      ]
+    },
+    "3D!navRogmap": {
+      "cameraState": {
+        "distance": 8,
+        "perspective": true,
+        "phi": 55,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "scene": {
+        "backgroundColor": "#16181c",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": true,
+          "axisSize": 0.6
+        }
+      },
+      "fixedFrame": "camera_init",
+      "followTf": "base_footprint",
+      "followMode": "follow-position",
+      "topics": {
+        "/esdf_work/viz/occupied_voxels": {
+          "visible": true,
+          "colorMode": "flat",
+          "flatColor": "#ff4351",
+          "pointSize": 4,
+          "decayTime": 0
+        },
+        "/esdf_work/recovery_path": {
+          "visible": true,
+          "type": "line",
+          "lineWidth": 0.04,
+          "gradient": [
+            "#ffe041",
+            "#ffe041"
+          ]
+        },
+        "/nav/viz/collision/recovery_footprint": {
+          "visible": true
+        }
+      }
+    },
+    "3D!navEsdf": {
+      "cameraState": {
+        "distance": 8,
+        "perspective": false,
+        "phi": 0,
+        "thetaOffset": 0,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 5000
+      },
+      "scene": {
+        "backgroundColor": "#16181c",
+        "meshUpAxis": "z_up",
+        "transforms": {
+          "showLabel": true,
+          "axisSize": 0.6
+        }
+      },
+      "fixedFrame": "camera_init",
+      "followTf": "base_footprint",
+      "followMode": "follow-position",
+      "topics": {
+        "/esdf_work/viz/occupied_voxels": {
+          "visible": true,
+          "colorMode": "flat",
+          "flatColor": "#ff4351",
+          "pointSize": 4,
+          "decayTime": 0
+        },
+        "/esdf_work/recovery_path": {
+          "visible": true,
+          "type": "line",
+          "lineWidth": 0.04,
+          "gradient": [
+            "#ffe041",
+            "#ffe041"
+          ]
+        },
+        "/esdf_work/viz/esdf": {
+          "visible": true,
+          "colorField": "distance_m",
+          "colorMode": "colormap",
+          "colorMap": "turbo",
+          "minValue": -0.05,
+          "maxValue": 1,
+          "pointSize": 3,
+          "decayTime": 0
+        },
+        "/nav/viz/collision/recovery_footprint": {
+          "visible": true
+        }
+      }
+    }
+  },
+  "layout": {
+    "first": {
+      "first": "3D!mid360nav",
+      "second": {
+        "first": "Plot!mid360forward",
+        "second": "Plot!mid360yaw",
+        "direction": "column",
+        "splitPercentage": 50
+      },
+      "direction": "row",
+      "splitPercentage": 72
+    },
+    "second": {
+      "first": "3D!navEsdf",
+      "second": "3D!navRogmap",
+      "direction": "column",
+      "splitPercentage": 50
+    },
+    "direction": "row",
+    "splitPercentage": 62
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  }
+}

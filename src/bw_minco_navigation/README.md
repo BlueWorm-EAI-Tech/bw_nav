@@ -1,45 +1,42 @@
-# 五次 MINCO + 差速 NMPC
+# 五次 MINCO + 差速 MPC
 
-面向 ROS 2 Humble，包含实车 Nav2 控制插件和独立仿真节点。借鉴 [navi_minco_bit](https://github.com/Walker152/navi_minco_bit) 的最小 jerk、分段时间和空间联合优化，以及 [differential-drive-robot](https://github.com/giulioturrisi/differential-drive-robot) 的 unicycle 模型和逐步时域参考。数值核心使用 NumPy / SciPy，不依赖 acados 或 ROGMap；本地闭环测试使用独立的 Gazebo 仿真包。
+`bw_minco_navigation` 为 ROS 2 Humble 提供纯 C++ 的 Nav2 `FollowPath` 控制插件 `bw_minco_navigation/MincoController`。它在 `controller_server` 进程内接收现有 Nav2 的路径，异步生成带时间参数的五次 MINCO 局部轨迹，并用差速 MPC 跟踪。插件使用 Nav2 的 TF、局部代价地图和 goal checker，巡航输出车体系 `vx` 和 `wz`，只在末端位置修正阶段允许输出 `vy`。插件不直接发布底盘速度；速度指令仍经过现有的 Nav2 速度平滑和底盘转发链路。
 
-```text
-guide_path (Path) → minco_planner → reference_trajectory (TimedTrajectory)
-                                                        ↓
-odom (Odometry) → diffdrive_controller → minco_cmd_vel (Twist: vx, wz)
-```
+## 末端对位
 
-- 优化器：二维五次分段 MINCO，固定首尾 P/V/A，优化中间点和段时长；考虑 jerk、总时间、路径吸引、圆障碍、速度、加速度及差速转向角速度，数值采样验收。
-- 控制器：根据明确的轨迹生效时间和逐点相对时间重建参考，逐预测步向 NMPC 提供 `[x, y, yaw, v, w]`。`yaw` 由前进方向的切线得到，`w` 由速度和加速度计算；控制量是车体系前进速度及 yaw rate，有幅值和变化率限制。控制器根据 **ROS 时间**推进，不按最近路径点丢弃时间设计。
-- ROS 节点输入要求 `guide_path`、`reference_trajectory`、`odom` 都使用同一个固定坐标系（默认 `odom`，节点不做 TF 自动转换）。轨迹话题使用可靠、Transient Local、深度 1；速度话题默认是 `minco_cmd_vel`，不会接管现有底盘话题。部署应保留一个明确的速度命令源和下游超时停车机制。
-- `minco_planner` 可从 `waypoints: [x0, y0, x1, y1, ...]` 参数启动，或接收 `guide_path`；`obstacles: [cx0, cy0, radius0, ...]` 为可选圆障碍，`clearance` 是额外余量（需要自行覆盖底盘外形）。这个独立规划节点不包含地图搜索或在线代价地图；圆障碍和约束验收不是连续碰撞证明。实车接入使用下节的 Nav2 插件。
-- `reference_trajectory` 中 `stop=true` 用于主动取消并减速；`stop_at_end=true` 要求终点速度与加速度为零。里程计超时、轨迹损坏或求解失败时停止跟踪并按限加速度降速。应在可控环境下验证上下游的速度指令时间、坐标系、停车响应和实际轮速上限。
+- 以原始 `base_footprint` 位姿到 Nav2 路径末点的平面距离判定。20 cm 之外保留五次 MINCO 和差速 MPC；进入 20 cm 后，先撤掉巡航指令，等平移降下来，再原地对正目标航向。
+- 航向误差进入 `0.6 × yaw_goal_tolerance`，且实测角速度降至 `0.08 rad/s` 以内后，启用六步预测的全向位置修正。平移阶段只微调目标航向，不转向目标点连线；若航向误差再次超过验收容差，停止平移并重新对正。
+- `FollowPath.terminal_radius` 默认 `0.20` m，可缩小，不可放大。对位期间超出半径或超时则停止当前控制并由 Nav2 处理失败，不在圈外横移。末端合成平移速度不超过 `0.10 m/s`，旋转速度不超过 `0.30 rad/s`，并受配置和 Nav2 限速约束。足迹预测检查完整 `vx/vy/wz`。
+- 末端控制使用 Nav2 路径末点及其时间戳（按 Humble GoalChecker 使用的变换方式）；验收仍以原始位姿同时满足位置和航向容差为准。诊断记录 `terminal_braking`、`terminal_heading`、`terminal_position` 阶段、`cmd_vy_mps` 和车体系位置误差。
 
-## 实车 Nav2 接入
+插件用局部代价地图检查车体轮廓和候选运动，不替代全局规划或 Nav2 恢复行为。MINCO 模式不启动独立的逃逸节点；默认 RPP 模式不变。
 
-用原 MID360 启动命令加 `controller_mode:=minco`；改为 `controller_mode:=rpp` 或省略参数恢复原控制器。切换需要退出并重启导航。MINCO 模式中 `bw_minco_navigation/MincoController` 接收现有 Nav2 路径，将其整体变换到局部代价地图坐标系 `camera_init`；`minco_nav2_worker` 使用 `/nav2_odom` 生成并跟踪五次时空曲线。它只向 Nav2 插件回传带路径标识的候选指令，不另发底盘速度。现有到点容差、路径规划、速度平滑、命令转换和串口配置不变。
+## MID360 Nav2 接入
 
-局部代价地图检查当前 footprint 和未来 0.6 s 的候选命令弧线。轨迹超时、不新鲜的命令、跟踪偏差过大或 footprint 检查不通过都会拒绝继续跟踪，交由 Nav2 原有机制处理。工作节点不是在线避障规划器：其优化仅依赖 Nav2 原路径，并限制偏离原路径；实车首轮使用短距离开阔路线，拒绝时先取消目标，不自动绕过故障。实车首轮步骤见[工作区说明](<../../README.md>)。
+在原 MID360 启动命令后加 `controller_mode:=minco`。省略参数或改为 `controller_mode:=rpp` 即使用原控制器，切换需要重启导航。MINCO 专用的启动参数仍配置 Nav2 的 goal checker：
 
-## 本地仿真
+| 参数 | 默认值 |
+| --- | --- |
+| `minco_xy_goal_tolerance` | `0.05` m |
+| `minco_yaw_goal_tolerance_deg` | `5`°（约 `0.08726646` rad） |
+| `minco_smooth_pose` | `false`；启用后只平滑 MINCO 的平面控制反馈 |
 
-轨迹接口由现有 `bw_interface` 提供：`bw_interface/msg/TimedTrajectory` 和 `bw_interface/msg/TimedTrajectoryPoint`。旧独立接口包已移除，现有发布者和订阅者应重新构建并加载新 overlay。
+`controller_mode:=minco` 默认使用 5 cm / 5°。如需显式指定，追加 `minco_xy_goal_tolerance:=0.05 minco_yaw_goal_tolerance_deg:=5`；旧命令中的显式容差仍会覆盖新默认值。RPP 模式不使用这些覆盖值。启动及实车检查步骤见[工作区说明](<../../README.md>)。
 
-`bw_minco_sim` 是本地 Gazebo Classic 11 仿真包，整个目录已加入 `.gitignore`，不随代码提交。复用 `bw_std_description` 中的 V6 底盘。V6 是三轮全向底盘；本例仍用差速 NMPC，只命令车体的 `vx` 和 `wz`（`vy=0`）。仿真中的里程计来自 Gazebo，规划器和控制器使用 Gazebo `/clock`。使用单独 overlay 构建，避免覆盖现有导航环境：
+追加 `minco_smooth_pose:=true` 可试用 C++ 自适应一阶平滑。小幅变化使用 0.22 s 时间常数，偏差增大时缩短至 0.035 s，输出与原始位姿最多相差 8 mm、约 0.8°。按 TF 时间戳更新；重规划、时间间隔异常或明显跳变时重新对齐原始位姿。不重新发布 TF，规划起点、碰撞检查、跟踪安全限值及 Nav2 到点验收仍使用原始数据。诊断增加 `pose_filter_enabled`、`pose_filter_xy_m` 和 `pose_filter_yaw_rad`。
 
-```bash
-source /opt/ros/humble/setup.bash
-colcon --log-base log/minco_gazebo build --build-base build/minco_gazebo \
-  --install-base install/minco_gazebo --packages-up-to bw_minco_sim --symlink-install
-source install/minco_gazebo/setup.bash
-export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=61 ROS_LOG_DIR="$PWD/log/minco_gazebo/ros"
-export GAZEBO_MASTER_URI=http://127.0.0.1:11461
-ros2 launch bw_minco_sim minco_sim.launch.py
-```
+## 可选 ESDF 优化
 
-启动时加 `gui:=true` 可打开 Gazebo 窗口。另一个终端加载同一 overlay、使用同一 ROS Domain，先启动被动验收节点，再运行仿真 launch：
+`FollowPath.esdf_enabled` 默认 `false`；MID360 的 MINCO 模式会开启。开启时局部代价地图需使用 `camera_init`。参数为 `esdf_timeout`（默认 `0.50` s）、`esdf_margin`（默认 `0.30` m，软优化目标）、`esdf_weight`（默认 `20.0`）和 `esdf_min_clearance`（默认 `0.20` m，轨迹中心线硬阈值）。
 
-```bash
-ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=61 ros2 run bw_minco_sim launch_check
-```
+- 正常 MINCO 只订阅 `/esdf_work/field`（带符号厘米，±100），不等待 `/esdf_work/visibility` 或额外的里程计时间戳配对。输入仍要有有效的帧、几何和距离值，并检查消息评估时间和接收时间是否过期。Mapper 自己的采集和停发规则不变；脱困仍独立使用可见性图。
+- 优化通过双线性距离/梯度、平滑间距代价和五次 Bézier 基函数，把距离梯度反向传播到现有 MINCO 内部路点。梯度迭代固定该初始解的分段时长；端点固定，原有走廊和动力学约束仍生效。全局引导路径只按滚动图的有效插值范围裁剪，不按可见性或净空提前裁剪。
+- 拟合轨迹按不超过 50 ms 且行进不超过一格的间隔采样验收；距离查询无效或不大于硬阈值时拒绝。跟踪时每 200 ms 复检剩余参考轨迹，不另做 ESDF 指令运动弧检查；原局部 Costmap 每周期的整车足迹和运动弧检查不变。地图范围不足时，前缀末端停稳后继续跟踪原 Nav2 目标；缺少有效 ESDF 不降级为无 ESDF 拟合。
 
-验收节点观测 `/minco_sim` 下的轨迹、速度指令、Gazebo 里程计以及控制器状态，不模拟底盘，也不发控制命令。
+## 录包与诊断
+
+从导航工作区根目录、在与导航相同的 ROS Domain / RMW 环境下运行 `scripts/record_minco_nav.sh`；`--check` 只检查录包环境，不开始录制。录包脚本保存 `controller_server` 和 `velocity_smoother` 的参数快照，并录制插件发布的路径 `/minco_guide`、带时间的参考轨迹 `/minco_reference`、控制指令 `/minco_command` 和诊断 `/minco_controller_diagnostics`（`diagnostic_msgs/msg/DiagnosticArray`）。
+
+## 构建依赖
+
+本包通过 `ament_cmake` 构建 Nav2 插件，使用 Eigen3 和系统线程库。原 Python 独立规划、控制演示与 Nav2 工作节点已移除，不再由本包安装或启动；本包也不再依赖 NumPy、SciPy 或 Python ROS 节点运行时。

@@ -3,11 +3,13 @@
 import os
 import sys
 import math
+import tempfile
+from xml.etree import ElementTree as ET
 from pathlib import Path
 
 import yaml
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from bw_utils import get_robot_sn
 from bw_utils.robot_profile import (
     load_robot_profile,
@@ -17,18 +19,20 @@ from bw_utils.robot_profile import (
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
+    GroupAction,
     IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
     SetEnvironmentVariable,
     TimerAction,
+    LogInfo,
 )
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
-from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.launch_description_sources import FrontendLaunchDescriptionSource, PythonLaunchDescriptionSource
 from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetRemap
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.descriptions import Parameter
 from nav2_common.launch import RewrittenYaml
@@ -36,6 +40,175 @@ from nav2_common.launch import RewrittenYaml
 
 def _as_bool(context, name):
     return LaunchConfiguration(name).perform(context).lower() in ("true", "1", "yes")
+
+
+def _visualization_actions(context, integration_share, use_sim_time):
+    if _as_bool(context, "foxglove"):
+        try:
+            bridge_share = get_package_share_directory("foxglove_bridge")
+        except PackageNotFoundError as exc:
+            raise RuntimeError(
+                "foxglove:=true requires foxglove_bridge; install ros-humble-foxglove-bridge."
+            ) from exc
+        # Scope the included XML's launch arguments to avoid overriding Nav2's.
+        return [Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
+                     name="nav_collision_markers", output="screen",
+                     parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}]),
+                LogInfo(msg=f"Foxglove layout: {integration_share}/config/mid360_nav2.foxglove.json"),
+                GroupAction(actions=[IncludeLaunchDescription(
+            FrontendLaunchDescriptionSource(os.path.join(
+                bridge_share, "launch", "foxglove_bridge_launch.xml"
+            )),
+            launch_arguments={
+                "address": "127.0.0.1", "port": "8765", "use_sim_time": use_sim_time,
+                # Allow only the description package mesh directories (V6
+                # also uses uppercase .STL). Pro paths include version dots.
+                "asset_uri_allowlist": (
+                    "['^package://bw_std_description/meshes/([A-Za-z0-9_-]+/)*"
+                    "[A-Za-z0-9_-]+[.]([sS][tT][lL]|dae|glb|gltf|obj)$', "
+                    "'^package://bw_pro_description/meshes/(1[.]0|2[.]0(_fast)?)/"
+                    "([A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+[.][sS][tT][lL]$']"
+                ),
+            }.items(),
+        )])]
+    if not _as_bool(context, "rviz"):
+        return []
+    return [Node(
+        package="rviz2",
+        executable="rviz2",
+        arguments=["-d", os.path.join(integration_share, "rviz", "mid360_nav2.rviz")],
+        output="screen",
+    )]
+
+
+def _minco_goal_overrides(context, params_path):
+    """Build scoped goal-checker and pose-feedback overrides for MINCO."""
+    def positive_arg(name, maximum=None):
+        raw = LaunchConfiguration(name).perform(context)
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"{name} must be a positive finite number, got {raw!r}") from exc
+        if not math.isfinite(value) or value <= 0.0 or (maximum is not None and value > maximum):
+            bound = f" and at most {maximum:g}" if maximum is not None else ""
+            raise RuntimeError(f"{name} must be positive, finite{bound}, got {raw!r}")
+        return value
+
+    xy = positive_arg("minco_xy_goal_tolerance")
+    yaw = math.radians(positive_arg("minco_yaw_goal_tolerance_deg", 180.0))
+    if yaw == 0.0:
+        raise RuntimeError("minco_yaw_goal_tolerance_deg is too small to convert to radians")
+
+    # Humble RewrittenYaml only replaces existing dotted paths. Reject incompatible
+    # custom parameter files rather than silently ignoring the goal checker overrides.
+    data = yaml.safe_load(params_path.read_text())
+    try:
+        controller = data["controller_server"]["ros__parameters"]
+        checker = controller["goal_checker"]
+        if ("goal_checker" not in controller["goal_checker_plugins"] or
+                controller["FollowPath"]["plugin"] is None or
+                checker["plugin"] not in ("nav2_controller::SimpleGoalChecker",
+                                          "nav2_controller/SimpleGoalChecker") or
+                not all(key in checker for key in ("xy_goal_tolerance", "yaw_goal_tolerance", "stateful"))):
+            raise KeyError("incompatible goal checker")
+    except (KeyError, TypeError) as exc:
+        raise RuntimeError(
+            f"MINCO requires {params_path} to define FollowPath and the SimpleGoalChecker "
+            "goal_checker with xy_goal_tolerance, yaw_goal_tolerance and stateful."
+        ) from exc
+
+    # Humble's converter recognizes a float only if the string contains a dot.
+    def float_text(value):
+        mantissa, separator, exponent = repr(value).partition("e")
+        if "." not in mantissa:
+            mantissa += ".0"
+        return mantissa + separator + exponent
+
+    prefix = "controller_server.ros__parameters."
+    overrides = {
+        prefix + "FollowPath.plugin": "bw_minco_navigation/MincoController",
+        prefix + "goal_checker.xy_goal_tolerance": float_text(xy),
+        prefix + "goal_checker.yaw_goal_tolerance": float_text(yaw),
+        prefix + "goal_checker.stateful": "false",
+    }
+    smooth = _as_bool(context, "minco_smooth_pose")
+    if "smooth_pose" in controller["FollowPath"]:
+        overrides[prefix + "FollowPath.smooth_pose"] = "true" if smooth else "false"
+    elif smooth:
+        raise RuntimeError(
+            f"{params_path} must define controller_server.ros__parameters.FollowPath.smooth_pose "
+            "to enable minco_smooth_pose (Humble only rewrites existing keys)."
+        )
+    return overrides
+
+
+def _costmap_footprint_rewrites(footprint):
+    # RewrittenYaml also matches leaf names. A bare `footprint` would overwrite
+    # the recovery plugin's double array with the Costmap2D polygon string.
+    return {f"{name}.{name}.ros__parameters.footprint": footprint
+            for name in ("global_costmap", "local_costmap")} if footprint else {}
+
+
+def _esdf_minco_params(params_path, footprint, fov_margin):
+    """Inject lists as typed YAML; Humble RewrittenYaml cannot add or rewrite them."""
+    data = yaml.safe_load(params_path.read_text())
+    local = data["local_costmap"]["local_costmap"]["ros__parameters"]
+    if (local['global_frame'], local['robot_base_frame']) != ('camera_init', 'base_footprint'):
+        raise RuntimeError('MINCO ESDF expects local costmap frames camera_init / base_footprint')
+    polygon = yaml.safe_load(footprint or local['footprint']) if isinstance(
+        footprint or local['footprint'], str) else local['footprint']
+    if (not isinstance(polygon, list) or len(polygon) < 3 or any(
+            not isinstance(point, list) or len(point) != 2 or
+            not all(isinstance(v, (int, float)) and math.isfinite(v) for v in point)
+            for point in polygon)):
+        raise RuntimeError('MINCO ESDF requires a valid measured costmap footprint')
+    data['controller_server']['ros__parameters']['FollowPath']['esdf_enabled'] = True
+    bt = data['bt_navigator']['ros__parameters']
+    bt['plugin_lib_names'] = list(dict.fromkeys([
+        *[x for x in bt['plugin_lib_names'] if x not in (
+            'nav2_spin_action_bt_node', 'nav2_back_up_action_bt_node', 'nav2_drive_on_heading_bt_node')],
+        'esdf_forward_recovery_bt_node']))
+    behavior = data['behavior_server']['ros__parameters']
+    behavior.update(local_frame='camera_init', robot_base_frame='base_footprint',
+                    cycle_frequency=20.0, behavior_plugins=['esdf_forward_recovery', 'wait'])
+    behavior['esdf_forward_recovery'] = {
+        'plugin': 'esdf_forward_recovery/ForwardRecovery', 'sensor_frame': 'esdf_recovery_fov',
+        'split_sensor_clock': True, 'lease_topic': '/nav/esdf_recovery_lease',
+        'odom_topic': '/nav2_odom', 'fov_margin_deg': fov_margin,
+        'footprint': [float(v) for xy in polygon for v in xy],
+    }
+    with tempfile.NamedTemporaryFile(mode='w', prefix='bw_esdf_minco_', suffix='.yaml', delete=False) as tmp:
+        yaml.safe_dump(data, tmp, sort_keys=False)
+        return tmp.name
+
+
+def _esdf_sensor_actions(context, fast_lio_share, use_sim_time):
+    # No FOV cloud is used as timestamp witness. The self-filter preserves the
+    # FAST-LIO acquisition header; recovery retains its independent forward gate.
+    get_package_share_directory('esdf_rogmap')
+    get_package_share_directory('esdf_forward_recovery')
+    cfg = yaml.safe_load((Path(fast_lio_share) / 'config/mid360.yaml').read_text())
+    mapping = cfg['/**']['ros__parameters']['mapping']
+    if mapping['extrinsic_est_en']:
+        raise RuntimeError('MINCO ESDF requires fixed calibrated laser extrinsics')
+    origin = [float(v) for v in mapping['extrinsic_T']]
+    if len(origin) != 3 or not all(math.isfinite(v) for v in origin):
+        raise RuntimeError('Invalid FAST-LIO laser origin')
+    quat = (0.0, 0.0, 0.0, 1.0)
+    actions = [
+        Node(package='tf2_ros', executable='static_transform_publisher', name='esdf_recovery_fov_tf',
+             arguments=[*sum(([flag, str(v)] for flag, v in zip(
+                 ('--x','--y','--z','--qx','--qy','--qz','--qw'), (*origin, *quat))), []),
+                 '--frame-id','body','--child-frame-id','esdf_recovery_fov']),
+        Node(package='esdf_rogmap', executable='esdf_mapper', name='esdf_mapper', output='screen',
+             parameters=[{'use_sim_time': ParameterValue(use_sim_time, value_type=bool),
+                          'input_mode': 'direct_stamped',
+                           'cloud_topic': '/cloud_self_filtered',
+                          # Only the translation is used by the mapper. This TF
+                          # shares the calibrated origin with the recovery FOV.
+                          'laser_frame': 'esdf_recovery_fov'}]),
+    ]
+    return actions, 5.0
 
 
 def _plugin_package(plugin):
@@ -100,11 +273,17 @@ def _robot_urdf_path(context):
     argument = LaunchConfiguration("robot_urdf").perform(context).strip()
     if argument:
         return Path(argument).expanduser()
-    urdf_dir = Path(get_package_share_directory("bw_std_description")) / "urdf"
-    # Prefer the navigation variant (ground-aligned base_footprint plus a
-    # livox_frame) and fall back to the vendor file when it is absent.
-    nav_urdf = urdf_dir / "std_v6_nav.urdf"
-    return nav_urdf if nav_urdf.is_file() else urdf_dir / "std_v6.urdf"
+    try:
+        pro_share = get_package_share_directory("bw_pro_description")
+    except PackageNotFoundError:
+        # Existing STD deployments do not require the optional Pro package.
+        urdf_dir = Path(get_package_share_directory("bw_std_description")) / "urdf"
+        nav_urdf = urdf_dir / "std_v6_nav.urdf"
+        return nav_urdf if nav_urdf.is_file() else urdf_dir / "std_v6.urdf"
+    pro_urdf = Path(pro_share) / "urdf" / "pro_2_0_fast.urdf"
+    if not pro_urdf.is_file():
+        raise RuntimeError(f"Pro description is installed but its URDF is missing: {pro_urdf}")
+    return pro_urdf
 
 
 _FOOTPRINT_MODULES = {}
@@ -251,18 +430,22 @@ def _launch_setup(context):
     }
     use_minco = LaunchConfiguration("controller_mode").perform(context) == "minco"
     if use_minco:
-        # Humble's full dotted key targets this plugin, not other plugin leaves.
-        rewrites["controller_server.ros__parameters.FollowPath.plugin"] = (
-            "bw_minco_navigation/MincoController"
-        )
-    # One string feeds both costmaps: RewrittenYaml walks every leaf key, so
-    # global_costmap and local_costmap pick up the same outline.
+        rewrites.update(_minco_goal_overrides(context, nav2_params))
     footprint = _costmap_footprint(context)
-    if footprint:
-        rewrites["footprint"] = footprint
+    rewrites.update(_costmap_footprint_rewrites(footprint))
+
+    use_sim_time = LaunchConfiguration("use_sim_time")
+    esdf_actions = []
+    nav_source = str(nav2_params)
+    if use_minco:
+        esdf_actions, margin = _esdf_sensor_actions(context, fast_lio_share, use_sim_time)
+        nav_source = _esdf_minco_params(nav2_params, footprint, margin)
+        for param, tree in (("default_nav_to_pose_bt_xml", "navigate_to_pose_esdf_minco.xml"),
+                            ("default_nav_through_poses_bt_xml", "navigate_through_poses_esdf_minco.xml")):
+            rewrites[param] = str(bt_share / tree)
 
     navigation_params = RewrittenYaml(
-        source_file=str(nav2_params),
+        source_file=nav_source,
         param_rewrites=rewrites,
         convert_types=True,
     )
@@ -295,13 +478,16 @@ def _launch_setup(context):
             "mantis_protocol_version must be one of v1, v2, v3, v3_chassis"
         )
 
+    arm_preset = _as_bool(context, "v3_arm_preset")
+    if arm_preset and mantis_protocol != "v3":
+        raise RuntimeError("v3_arm_preset requires mantis_protocol_version:=v3")
+
     robot_version = normalize_robot_version(
         LaunchConfiguration("robot_version").perform(context)
     )
     robot_profile = load_robot_profile(robot_version)
     pelvis_params = robot_profile_to_pelvis_params(robot_profile)
     robot_sn = str(get_robot_sn()).strip().strip("/")
-    use_sim_time = LaunchConfiguration("use_sim_time")
     auto_relocalization = LaunchConfiguration("auto_relocalization")
 
     # MID-360 and MID-360S ship different driver launches (and config blocks).
@@ -324,6 +510,7 @@ def _launch_setup(context):
             os.path.join(fast_lio_share, "config", "mid360.yaml"),
             {
                 "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                "preprocess.blind": 0.0,
                 # The mapping profile keeps these enabled to build the world
                 # map. Navigation only consumes odometry and the registered
                 # body cloud, while the single-threaded FAST-LIO node would
@@ -416,6 +603,15 @@ def _launch_setup(context):
         }.items(),
     )
 
+    if _as_bool(context, "foxglove"):
+        # The localizer's optional PointCloud2 input also advertises /map to
+        # DDS. Keep /map unambiguous for Foxglove and preserve Nav2's grid topic.
+        # This bringup still loads the PCD from map_path.
+        localization = GroupAction(actions=[
+            SetRemap(src="/map", dst="/localization/map_cloud"),
+            localization,
+        ])
+
     # Temporary start-up aid: publish the saved "start" point once so the
     # localizer has a deterministic initial pose before Nav2 starts.
     start_pose_publisher = Node(
@@ -457,6 +653,7 @@ def _launch_setup(context):
             "grid_topic": "/obstacle_grid_live",
             "ground_topic": "/ground_points_live",
             "obstacle_topic": "/obstacle_points_live",
+            "restamp_output_to_now": False,
             "voxel_leaf_size": 0.05,
             # ground_relative = z_body + sensor_height (patchwork hpp:144);
             # the livox sits 0.18 m above base_footprint, so use the real value
@@ -500,27 +697,13 @@ def _launch_setup(context):
             # Orin (4 Hz under full load), so the obstacle stream must not be
             # rate-limited here. One frame costs ~3 ms.
             "min_update_period_sec": 0.0,
-            # Input is in the MID360/body frame; base_footprint is 0.14 m
-            # behind it. The URDF collision hull is x=[-0.454, +0.091],
-            # y=[-0.313, +0.313] in this frame, and RadarStopZone is that hull
-            # grown by 5 cm. The self-filter must cover the whole hull: any
-            # surviving body surface point lands inside RadarStopZone, and
-            # collision_monitor then holds STOP forever. In STOP it only
-            # publishes zero velocity for stop_pub_timeout (0.5 s) and goes
-            # silent afterwards, so nav_cmd_relay times out and sends zeros to
-            # the chassis - the base never moves.
-            "self_filter_enabled": True,
+            # Ground segmentation precedes the model self-filter; no legacy self crop.
+            "self_filter_enabled": False,
             "self_filter_min_x": -0.50,
             "self_filter_max_x": 0.17,
             "self_filter_min_y": -0.35,
             "self_filter_max_y": 0.35,
-            # Second-stage field-of-view gate. /obstacle_points_live keeps the
-            # full ground- and self-filtered cloud; only the FOV-limited copy is
-            # consumed by the two costmaps. Defaults keep everything at or below
-            # the LiDAR plane inside +-135 deg of the forward axis.
-            "fov_filter_enabled": ParameterValue(
-                LaunchConfiguration("fov_filter_enabled"), value_type=bool
-            ),
+            "fov_filter_enabled": False,
             # Must stay in sync with the costmap sources in nav2_omni.yaml.
             "fov_obstacle_topic": LaunchConfiguration("fov_obstacle_topic"),
             "fov_min_azimuth_deg": ParameterValue(
@@ -794,24 +977,6 @@ def _launch_setup(context):
     )
 
     navigation_actions = [navigation, collision_monitor, collision_lifecycle]
-    if use_minco:
-        navigation_actions.insert(0, Node(
-            package="bw_minco_navigation",
-            executable="minco_nav2_worker",
-            name="minco_nav2_worker",
-            output="screen",
-            parameters=[{
-                "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
-                "frame_id": "camera_init",
-                "base_frame_id": "base_footprint",
-                "odom_topic": "/nav2_odom",
-                "dt": 0.10,
-                "max_speed": 0.20,
-                "max_yaw_rate": 0.55,
-                "max_accel": 0.45,
-                "max_yaw_accel": 1.0,
-            }],
-        ))
 
     def start_navigation_after_localization(event, launch_context):
         if launch_context.is_shutdown:
@@ -846,6 +1011,7 @@ def _launch_setup(context):
             "serial_command_diagnostics": True,
             "chassis_cmd_vel_timeout_sec": 0.25,
             "protocol_version": mantis_protocol,
+            "v3_arm_preset": arm_preset,
             "robot_version": robot_profile.robot_version,
             "pelvis_startup_init_enabled": False,
             **pelvis_params,
@@ -869,6 +1035,9 @@ def _launch_setup(context):
         parameters=[{
             "enable_motion": _as_bool(context, "enable_motion"),
             "input_topic": "/cmd_vel",
+            "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+            "esdf_recovery_enabled": use_minco,
+            "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
             "output_topic": "Teleop/cmd_vel",
             "power_service": "set_ctrl_src",
             "command_timeout_sec": 0.25,
@@ -933,49 +1102,72 @@ def _launch_setup(context):
         }],
     )
 
-    rviz = Node(
-        package="rviz2",
-        executable="rviz2",
-        arguments=[
-            "-d",
-            os.path.join(integration_share, "rviz", "mid360_nav2.rviz"),
-        ],
-        output="screen",
-        condition=IfCondition(LaunchConfiguration("rviz")),
-    )
+    visualization_actions = _visualization_actions(context, integration_share, use_sim_time)
 
-    # Optional robot body for RViz. The URDF only supplies the static link
-    # chain (base_footprint -> base_link -> wheels); the live pose still comes
-    # from the body -> base_footprint static TF above.
+    # The URDF supplies links below base_footprint; the navigation pose is
+    # independent of arm feedback and still comes from FAST-LIO.
     robot_state_publisher = None
     robot_joint_states = None
+    self_filter = None
     if _as_bool(context, "use_robot_model"):
         robot_description = ""
         urdf_path = None
         try:
             urdf_path = _robot_urdf_path(context)
             robot_description = urdf_path.read_text(encoding="utf-8")
+            model_name = ET.fromstring(robot_description).get("name")
         except Exception as exc:  # missing package or unreadable file
             get_logger("mid360_nav2_localization").warning(
                 "Robot model disabled (%s); RViz will show no robot body", exc
             )
         else:
+            collision_links = [link.get("name") for link in ET.fromstring(robot_description).findall("link")
+                               if link.find("collision") is not None]
+            self_filter_params = {
+                "robot_description": ParameterValue(robot_description, value_type=str),
+                "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+                "in_pointcloud_topic": "/obstacle_points_live",
+                "lidar_sensor_type": 0,
+                "sensor_frame": "",
+                "min_sensor_dist": 0.0,
+                "keep_organized": False,
+                "zero_for_removed_points": False,
+                "self_see_links.names": collision_links,
+                "max_queue_size": 1,
+                "transform_timeout": 0.1,
+            }
+            self_filter = Node(
+                package="robot_self_filter", executable="self_filter", name="self_filter",
+                output="screen", parameters=[self_filter_params],
+                remappings=[("/cloud_out", "/cloud_self_filtered")],
+            )
+            use_feedback = model_name == "pro_2_0" and mantis_protocol == "v3"
             robot_state_publisher = Node(
                 package="robot_state_publisher",
                 executable="robot_state_publisher",
                 name="robot_state_publisher",
                 output="screen",
-                parameters=[{"robot_description": robot_description}],
+                parameters=[{"robot_description": robot_description,
+                             "use_sim_time": ParameterValue(use_sim_time, value_type=bool)}],
+                remappings=[("joint_states", "/nav/robot_model_joint_states")] if use_feedback else [],
             )
-            # Continuous wheel joints need a source of /joint_states before
-            # robot_state_publisher will broadcast their transforms.
-            robot_joint_states = Node(
-                package="joint_state_publisher",
-                executable="joint_state_publisher",
-                name="joint_state_publisher",
-                output="screen",
-                arguments=[str(urdf_path)],
-            )
+            if use_feedback:
+                # A private input to robot_state_publisher prevents the old zero
+                # JointState publisher or a teleop stream overwriting feedback TF.
+                feedback_topic = f"/{robot_sn}/joint_states_fdb_V3" if robot_sn else "/joint_states_fdb_V3"
+                robot_joint_states = Node(
+                    package="bw_fastlio_nav2", executable="pro_feedback_joint_states.py",
+                    name="pro_feedback_joint_states", output="screen",
+                    parameters=[{"feedback_topic": feedback_topic, "align_to_odom": True}],
+                )
+            else:
+                robot_joint_states = Node(
+                    package="joint_state_publisher", executable="joint_state_publisher",
+                    name="joint_state_publisher", output="screen", arguments=[str(urdf_path)],
+                )
+
+    if self_filter is None:
+        raise RuntimeError("The model self-filter requires use_robot_model:=true and a valid URDF")
 
     # These are not a dependency graph: every node except Nav2 waits for its
     # topics, services or TF on its own.  The original 2/4/6/7/8 s staging kept
@@ -1004,7 +1196,7 @@ def _launch_setup(context):
             # are up even under a cold-start CPU spike.
             TimerAction(period=0.5, actions=[map_lifecycle]),
             navigation_startup_gate,
-            rviz,
+            *visualization_actions,
         ]
     else:
         startup_actions = [
@@ -1023,7 +1215,7 @@ def _launch_setup(context):
                 period=7.0,
                 actions=[map_server, map_lifecycle, navigation_startup_gate],
             ),
-            TimerAction(period=8.0, actions=[rviz]),
+            *([TimerAction(period=8.0, actions=visualization_actions)] if visualization_actions else []),
         ]
 
     planning_zones = IncludeLaunchDescription(
@@ -1040,6 +1232,8 @@ def _launch_setup(context):
         planning_zones,
         livox_driver,
         body_to_base,
+        *esdf_actions,
+        self_filter,
         *([robot_state_publisher] if robot_state_publisher else []),
         *([robot_joint_states] if robot_joint_states else []),
         planar_odom,
@@ -1098,6 +1292,20 @@ def generate_launch_description():
             description="Keep the configured RPP controller or select experimental MINCO.",
         ),
         DeclareLaunchArgument(
+            "minco_xy_goal_tolerance",
+            default_value="0.05",
+            description="MINCO-only goal position tolerance in meters.",
+        ),
+        DeclareLaunchArgument(
+            "minco_yaw_goal_tolerance_deg",
+            default_value="5",
+            description="MINCO-only goal heading tolerance in degrees.",
+        ),
+        DeclareLaunchArgument(
+            "minco_smooth_pose", default_value="false", choices=["true", "false"],
+            description="Smooth only MINCO's control feedback; keep raw TF and goal checking.",
+        ),
+        DeclareLaunchArgument(
             "pose_state_path",
             default_value="~/.ros/bw_fastlio_nav2/mid360_verified_pose.json",
         ),
@@ -1151,6 +1359,10 @@ def generate_launch_description():
         # wider than the one the base actually drives.
         DeclareLaunchArgument("linear_scale", default_value="3.0"),
         DeclareLaunchArgument("rviz", default_value="true"),
+        DeclareLaunchArgument(
+            "foxglove", default_value="false", choices=["true", "false"],
+            description="Start Foxglove Bridge on 127.0.0.1:8765 instead of RViz.",
+        ),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
         # The costmaps now run on a fixed 0.10 m planning radius from the YAML
@@ -1182,6 +1394,8 @@ def generate_launch_description():
         DeclareLaunchArgument("robot_version", default_value="2.0"),
         DeclareLaunchArgument("protocol_version", default_value="v3"),
         DeclareLaunchArgument("mantis_protocol_version", default_value="v3"),
+        DeclareLaunchArgument("v3_arm_preset", default_value="false", choices=["true", "false"],
+                              description="Seed full-body V3 TX arm positions; does not enable the arms."),
         DeclareLaunchArgument("port_name", default_value="/dev/ttyACM0"),
         # USB CDC ignores the UART baud, but 4 Mbps is the highest standard
         # termios value that can carry a 254-byte V2 frame within a 1 ms cycle.
@@ -1195,12 +1409,9 @@ def generate_launch_description():
         DeclareLaunchArgument("body_to_base_yaw", default_value="0.0"),
         DeclareLaunchArgument("live_outlier_radius", default_value="0.20"),
         DeclareLaunchArgument("live_outlier_min_neighbors", default_value="2"),
-        # Field-of-view gate applied after the ground and self filtering. Azimuth
-        # is measured around body +x (0 = forward, + = left), elevation from the
-        # body x/y plane, and the mount roll/pitch/yaw rotate the cloud into the
-        # limiting frame first. -90..0 deg elevation drops everything at or above
-        # the LiDAR plane; +-135 deg azimuth keeps the forward 270 deg window.
-        DeclareLaunchArgument("fov_filter_enabled", default_value="true"),
+        # Legacy diagnostic arguments retained for command-line compatibility.
+        # This launch forces the old point-cloud FOV crop off.
+        DeclareLaunchArgument("fov_filter_enabled", default_value="false"),
         DeclareLaunchArgument(
             "fov_obstacle_topic", default_value="/obstacle_points_fov"),
         DeclareLaunchArgument("fov_min_azimuth_deg", default_value="-90.0"),
@@ -1219,12 +1430,7 @@ def generate_launch_description():
         DeclareLaunchArgument("fov_max_elevation_deg", default_value="20.0"),
         DeclareLaunchArgument("fov_min_range", default_value="0.05"),
         DeclareLaunchArgument("fov_max_range", default_value="15.0"),
-        # /obstacle_points_fov feeds the two costmaps, whose layers resolve
-        # camera_init->body at the cloud stamp. FAST-LIO stamps that TF with the
-        # LiDAR clock, so this copy must NOT be restamped to host time (the
-        # offset was +67738 s in the field): tf2's MessageFilter would drop
-        # every message and the voxel layer would mark nothing. The full cloud
-        # on /obstacle_points_live stays host-stamped for collision_monitor.
+        # Self-filter output keeps its original acquisition stamp.
         DeclareLaunchArgument(
             "restamp_fov_output_to_now", default_value="false"),
         DeclareLaunchArgument("fov_mount_roll_deg", default_value="0.0"),

@@ -487,7 +487,7 @@ class NavCmdBridge(Node):
         self.declare_parameter("odometry_timeout_sec", 0.50)
         self.declare_parameter("command_timeout_sec", 0.25)
         self.declare_parameter("desired_velocity_topic", "/cmd_vel_nav")
-        self.declare_parameter("obstacle_topic", "/obstacle_points_live")
+        self.declare_parameter("obstacle_topic", "/cloud_self_filtered")
         self.declare_parameter("enable_obstacle_escape", False)
         self.declare_parameter("obstacle_escape_block_timeout_sec", 0.3)
         self.declare_parameter("obstacle_escape_duration_sec", 4.0)

@@ -20,6 +20,7 @@
 #include "logger.hpp"
 #include "bw_serial/pelvis_jog_controller.hpp"
 #include "bw_serial/waist_jog_controller.hpp"
+#include "bw_serial/v3_arm_startup_preset.hpp"
 #include "bw_serial/v3_waist_safety.hpp"
 #include "bw_serial/chassis_command_watchdog.hpp"
 
@@ -38,7 +39,7 @@ class MantisCommNode : public rclcpp::Node
 {
 public:
     explicit MantisCommNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
-    ~MantisCommNode() override = default;
+    ~MantisCommNode() override;
 
 private:
     enum class MantisProtocolVersion : uint8_t
@@ -104,6 +105,7 @@ private:
     MantisCommandV2_t mantis_command_v2_{};
     MantisFeedbackV2_t mantis_feedback_v2_{};
     MantisCommandV3_t mantis_command_v3_{};
+    V3ArmStartupPreset v3_arm_startup_preset_{};
     MantisFeedbackV3_t mantis_feedback_v3_{};
     MantisCommandV3Chassis_t mantis_command_v3_chassis_{};
     MantisFeedbackV3Chassis_t mantis_feedback_v3_chassis_{};
