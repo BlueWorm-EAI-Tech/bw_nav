@@ -59,6 +59,8 @@ git clone https://github.com/Livox-SDK/livox_ros_driver2.git ws_livox/src/livox_
 
   Please follow the guidance of installation in the [Livox-SDK2/README.md](https://github.com/Livox-SDK/Livox-SDK2/blob/master/README.md)
 
+  MID-360L requires Livox-SDK2 1.5.2 or newer with MID-360L support. The navigation workspace pins SDK2 to [c0796f04c143143899c87a773d9f6b7136453c0b](https://github.com/Livox-SDK/Livox-SDK2/commit/c0796f04c143143899c87a773d9f6b7136453c0b); the older 08f523c (1.4.3) does not recognize MID-360L. The workspace uses the SDK2 static archive.
+
 ### 2.3 Build the Livox ROS Driver 2:
 
 #### For ROS (take Noetic as an example):
@@ -121,6 +123,14 @@ A rviz launch example for HAP LiDAR would be:
 ```shell
 ros2 launch livox_ros_driver2 rviz_HAP_launch.py
 ```
+
+For MID-360L, configure the host and sensor addresses in `config/MID360l_config.json`, or let the navigation installer populate them after discovery, then run:
+
+```shell
+ros2 launch livox_ros_driver2 msg_MID360l_launch.py
+```
+
+MID-360L reports device type `41` (`kLivoxLidarTypeMid360l`) on discovery. The ROS driver configuration's `lidar_summary_info.lidar_type` remains `8` (Livox protocol). The SDK model key is `Mid360l`; its `host_net_info` is an array with `host_ip` for each entry, not the MID-360 per-channel IP object. The shipped JSON uses upstream example addresses. The message launch uses the same `livox_frame`, `/livox/lidar` (`CustomMsg`), and `/livox/imu` as the existing MID-360 launches. The alternative `rviz_MID360l_launch.py` publishes `PointCloud2` and starts RViz.
 
 ## 3. Launch file and livox_ros_driver2 internal parameter configuration instructions
 

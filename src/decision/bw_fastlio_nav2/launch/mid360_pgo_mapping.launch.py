@@ -24,9 +24,8 @@ def generate_launch_description():
     config_path = LaunchConfiguration("config_path")
     config_file = LaunchConfiguration("config_file")
 
-    # MID-360 and MID-360S ship different driver launches (and config blocks).
-    # install.sh rewrites this name after detecting the model; 360S stays the
-    # default so a workspace that never ran install.sh behaves as before.
+    # MID-360, MID-360S and MID-360L use separate driver launches and configs.
+    # install.sh selects the detected model; without it the default stays 360S.
     livox_driver = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(livox_share, "launch_ROS2", "msg_MID360s_launch.py")

@@ -15,7 +15,7 @@
 
 - Ubuntu 22.04
 - ROS 2 Humble
-- Livox MID-360 / MID-360S 激光雷达
+- Livox MID-360 / MID-360S / MID-360L 激光雷达
 
 ## 快速开始
 
@@ -33,6 +33,8 @@ cd ~/nav
 3. 发现底盘串口并写入 udev 规则
 4. 执行 `colcon build` 编译工作空间
 5. 可选配置 DDS（fastdds / cyclonedds）
+
+MID-360L 可自动识别，也可显式运行 `./install.sh --lidar-model MID360L`。脚本会检查 Livox-SDK2 是否支持该型号，并在确认后更新该型号的配置和建图／导航启动入口。默认不修改雷达自身的 IP；若自动探测失败，可另传 `--lidar-ip` 和 `--host-ip`。
 
 此生产分支不分发测试文件，CMake 不编译或注册测试目标。
 手动构建可使用：

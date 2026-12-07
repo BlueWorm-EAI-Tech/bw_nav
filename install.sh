@@ -64,9 +64,8 @@ SCRIPT_NAME="$(basename -- "$SCRIPT_PATH")"
 SCRIPT_VERSION="2026-11-12.1"
 WS="$SCRIPT_DIR"
 MIGRATION_STATE="$WS/.lidar-network-migration.json"
-# MID-360 与 MID-360S 使用不同的 Livox 驱动 launch（msg_MID360_launch.py /
-# msg_MID360s_launch.py），两者读取的配置块也不同。识别出型号后改写这两个
-# launch 里的驱动引用，避免 360 被 360S 的 launch 按 360S 初始化而收不到点云。
+# MID-360、MID-360S、MID-360L 各有独立的驱动 launch 和配置块。
+# 识别型号后，更新导航和建图 launch 的驱动引用。
 LIDAR_DRIVER_LAUNCH_FILES=(
   "$WS/src/decision/bw_fastlio_nav2/launch/mid360_nav2_localization.launch.py"
   "$WS/src/decision/bw_fastlio_nav2/launch/mid360_pgo_mapping.launch.py"
@@ -113,7 +112,7 @@ BUILD_PACKAGES=(
   bw_pro_description bw_minco_navigation esdf_rogmap robot_self_filter bw_bt
 )
 
-LIVOX_SDK_REF="08f523c"
+LIVOX_SDK_REF="c0796f04c143143899c87a773d9f6b7136453c0b"
 LIVOX_STATIC_LIB="/usr/local/lib/liblivox_lidar_sdk_static.a"
 LIVOX_HEADER="/usr/local/include/livox_lidar_api.h"
 PIP_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
@@ -209,7 +208,7 @@ usage() {
 ${SCRIPT_NAME} — nav_1 一键部署（单文件）
 
 流程：检查依赖 → 安装缺失依赖 → 获取雷达和主机 IP（发现后可选择经 SDK
-      修改雷达 IP）→ 写入雷达配置（含按型号切换 MID-360 / MID-360S 驱动
+      修改雷达 IP）→ 写入雷达配置（含按型号切换 MID-360 / MID-360S / MID-360L 驱动
       launch）→ 获取串口 → 编写 udev 规则 → 编译 → 配置 DDS（可选）→ 输出结果
 
 用法：
@@ -224,7 +223,7 @@ ${SCRIPT_NAME} — nav_1 一键部署（单文件）
       --dry-run         只打印将要执行的动作，不改系统
       --host-ip <ip>    主机在雷达网段的 IP（不填则现场探测或询问）
       --lidar-ip <ip>   雷达 IP（不填则现场发现或询问，网段由它推导）
-      --lidar-model <m> 雷达型号 MID360 / MID360S（不填则自动探测；探测不到时用）
+      --lidar-model <m> 雷达型号 MID360 / MID360S / MID360L（不填则自动探测；探测不到时用）
       --serial <dev>    直接指定底盘串口，如 /dev/ttyACM0
       --link-name <n>   udev 固定串口名（默认 ${LINK_NAME}）
       --jobs <n>        编译并行度上限（默认 CPU 核数：${JOBS}，按可用内存自动下调）
@@ -254,7 +253,7 @@ parse_args() {
       --dry-run) DRY_RUN=true; shift ;;
       --host-ip) HOST_IP_ARG="${2:?--host-ip 需要 IP}"; shift 2 ;;
       --lidar-ip) LIDAR_IP_ARG="${2:?--lidar-ip 需要 IP}"; shift 2 ;;
-      --lidar-model) LIDAR_MODEL_ARG="${2:?--lidar-model 需要 MID360 或 MID360S}"; shift 2 ;;
+      --lidar-model) LIDAR_MODEL_ARG="${2:?--lidar-model 需要 MID360、MID360S 或 MID360L}"; shift 2 ;;
       --serial) SERIAL_ARG="${2:?--serial 需要设备路径}"; shift 2 ;;
       --link-name) LINK_NAME="${2:?--link-name 需要名称}"; shift 2 ;;
       --jobs) JOBS="${2:?--jobs 需要数字}"; shift 2 ;;
@@ -265,7 +264,7 @@ parse_args() {
   [[ $JOBS =~ ^[1-9][0-9]*$ ]] || { err "--jobs 需要正整数：$JOBS"; exit 2; }
   if [[ -n $LIDAR_MODEL_ARG ]]; then
     if ! LIDAR_MODEL="$(normalize_lidar_model "$LIDAR_MODEL_ARG")"; then
-      err "无法识别 --lidar-model：${LIDAR_MODEL_ARG}（可选 MID360 / MID360S）"
+      err "无法识别 --lidar-model：${LIDAR_MODEL_ARG}（可选 MID360 / MID360S / MID360L）"
       exit 2
     fi
   fi
@@ -368,7 +367,12 @@ sys.exit(0 if np.__version__.split(".")[0] == "1" else 1)
 PY
 }
 
-livox_ok() { [[ -f $LIVOX_STATIC_LIB && -f $LIVOX_HEADER ]]; }
+livox_ok() { # MID-360L 需要 SDK 1.5.2 起的头文件和静态库。
+  [[ -f $LIVOX_STATIC_LIB && -f $LIVOX_HEADER ]] &&
+    grep -Eq 'kLivoxLidarTypeMid360l[[:space:]]*=[[:space:]]*41' "${LIVOX_HEADER%/*}/livox_lidar_def.h" 2>/dev/null &&
+    nm -g --defined-only "$LIVOX_STATIC_LIB" 2>/dev/null |
+      awk '$NF == "SetLivoxLidarPclFreqMod" { found=1 } END { exit !found }'
+}
 
 gtsam_ok() {
   pkg_installed ros-humble-gtsam && return 0
@@ -431,10 +435,10 @@ check_dependencies() {
 
   act "检查第三方库"
   if livox_ok; then
-    ok "Livox-SDK2 已安装（liblivox_lidar_sdk_static.a + livox_lidar_api.h）"
+    ok "Livox-SDK2 已安装（头文件和静态库支持 MID-360L）"
   else
     NEED_LIVOX=true
-    warn "Livox-SDK2 未安装或缺少静态库，livox_ros_driver2 会编译失败"
+    warn "Livox-SDK2 未安装或缺少 MID-360L 支持，需要安装或升级"
   fi
   if gtsam_ok; then
     ok "GTSAM 已安装"
@@ -554,7 +558,7 @@ install_livox_sdk() {
     ok "Livox-SDK2 安装完成：${LIVOX_STATIC_LIB}"
     NEED_LIVOX=false
   else
-    err "Livox-SDK2 安装后仍找不到静态库/头文件"
+    err "Livox-SDK2 安装后仍未检测到支持 MID-360L 的头文件和静态库"
     return 1
   fi
 }
@@ -686,10 +690,18 @@ PY
 }
 
 livox_config_files() {
-  local d f
+  local d f model
+  local -a names=(MID360s_config.json MID360_config.json)
+  if model="$(normalize_lidar_model "${LIDAR_MODEL_ARG:-$LIDAR_MODEL}")"; then
+    case "$model" in
+      MID-360) names=(MID360_config.json) ;;
+      MID-360S) names=(MID360s_config.json) ;;
+      MID-360L) names=(MID360l_config.json) ;;
+    esac
+  fi
   for d in "$WS/src/communication/livox_ros_driver2/config" "$WS/install/livox_ros_driver2/share/livox_ros_driver2/config"; do
     [[ -d $d ]] || continue
-    for f in MID360s_config.json MID360_config.json; do
+    for f in "${names[@]}"; do
       [[ -f "$d/$f" ]] && printf '%s\n' "$d/$f"
     done
   done
@@ -799,23 +811,26 @@ model_name() { # <dev_type>：Livox-SDK2 的 lidar_type
     16) printf 'PA' ;;
     35) printf 'MID-360S' ;;
     40) printf 'Avia2' ;;
+    41) printf 'MID-360L' ;;
     *) printf '未知型号(dev_type=%s)' "$1" ;;
   esac
 }
 
-normalize_lidar_model() { # <型号文本> → MID-360 / MID-360S；无法识别返回 1
+normalize_lidar_model() { # <型号文本> → MID-360 / MID-360S / MID-360L；无法识别返回 1
   local text="${1^^}"
   text="${text//_/-}"
   case "$text" in
-    *360S*) printf 'MID-360S' ;;
-    *360*) printf 'MID-360' ;;
+    MID360L|MID-360L|MID-360-L|360L|360-L) printf 'MID-360L' ;;
+    MID360S|MID-360S|MID-360-S|360S|360-S) printf 'MID-360S' ;;
+    MID360|MID-360|360) printf 'MID-360' ;;
     *) return 1 ;;
   esac
 }
 
-lidar_driver_launch_name() { # <MID-360|MID-360S> → Livox 驱动 launch 文件名
+lidar_driver_launch_name() { # <MID-360|MID-360S|MID-360L> → Livox 驱动 launch 文件名
   case "$1" in
     MID-360S) printf 'msg_MID360s_launch.py' ;;
+    MID-360L) printf 'msg_MID360l_launch.py' ;;
     MID-360) printf 'msg_MID360_launch.py' ;;
     *) return 1 ;;
   esac
@@ -830,7 +845,7 @@ import sys
 
 path = pathlib.Path(sys.argv[1])
 target = sys.argv[2]
-pattern = re.compile(r"msg_MID360s?_launch\.py")
+pattern = re.compile(r"msg_MID360[sl]?_launch\.py")
 try:
     text = path.read_text(encoding="utf-8")
 except OSError as exc:
@@ -893,7 +908,7 @@ select_driver_launch() {
     return 0
   fi
   if ! confirm "是否按雷达型号改写驱动 launch 名称？" Y; then
-    warn "已跳过驱动 launch 选择（360 与 360S 的驱动 launch 不同）"
+    warn "已跳过驱动 launch 选择（360、360S 和 360L 的驱动 launch 不同）"
     SKIPPED+=("驱动 launch 选择（用户跳过）")
     return 0
   fi
@@ -1243,7 +1258,7 @@ with open(sys.argv[1]) as source:
 if not isinstance(values, list) or len(values) != 7 or not all(isinstance(v, str) for v in values):
     raise ValueError("Invalid migration journal")
 iface, old, serial, dev, subnet, host, lidar = values
-if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", iface) or dev not in ("9", "35"):
+if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", iface) or dev not in ("9", "35", "41"):
     raise ValueError("Invalid migration interface/device")
 if not re.fullmatch(r"[!-~]{1,16}", serial) or "|" in serial:
     raise ValueError("Invalid serial")
@@ -1329,7 +1344,7 @@ migration_transaction() ( # isolate temporary-file cleanup from the installer EX
   }
   conn="$(nmcli -g GENERAL.CON-UUID device show "$iface")" || return 1
   [[ -n $conn && $conn != -- ]] || { err "$iface 没有活跃的 NetworkManager 连接，停止迁移"; return 1; }
-  [[ -f $LIVOX_HEADER && -f $LIVOX_STATIC_LIB ]] || { err "缺少 Livox-SDK2，不能写入雷达 IP"; return 1; }
+  livox_ok || { err "缺少支持 MID360L 的 Livox-SDK2，不能写入雷达 IP"; return 1; }
   if [[ -n $(ss -H -lun '( sport = :56000 or sport = :56101 or sport = :56201 or sport = :56301 or sport = :56401 or sport = :56501 )') ]]; then
     err "Livox UDP 端口已占用，请先停止雷达驱动或其他 SDK 程序"; return 1
   fi
@@ -1394,7 +1409,7 @@ path, dev, host, lidar = sys.argv[1:]
 ports = {"cmd_data_port": 56100, "push_msg_port": 56200, "point_data_port": 56300,
          "imu_data_port": 56400, "log_data_port": 56500}
 host_ports = {k: v + 1 for k, v in ports.items()}
-block = "Mid360s" if dev == "35" else "MID360"
+block = {"9": "MID360", "35": "Mid360s", "41": "Mid360l"}[dev]
 # SDK host_net_info.lidar_ip restricts initialization to this device as well as the callback.
 host_info = [dict(host_ip=host, lidar_ip=[lidar], **host_ports)]
 with open(path, "w") as output:
@@ -1437,7 +1452,7 @@ migrate_lidar_network() {
     done < <(scan_all_radars)
     (( ${#matches[@]} == 1 )) || { err "无法唯一确认 $LIDAR_IP 对应的雷达/有线接口，停止自动迁移"; return 1; }
     IFS='|' read -r ip dev sn iface <<<"${matches[0]}"
-    [[ $dev == 35 || $dev == 9 ]] || { err "自动迁移仅支持 MID360S/MID360（检测到 $dev）"; return 1; }
+    [[ $dev == 35 || $dev == 9 || $dev == 41 ]] || { err "自动迁移仅支持 MID360/MID360S/MID360L（检测到 $dev）"; return 1; }
     HOST_IFACE="$iface"; LIDAR_IFACE="$iface"; LIDAR_SN="$sn"; LIDAR_MODEL="$(model_name "$dev")"
     if ! migration_transaction "$iface" "$LIDAR_IP" "$sn" "$dev" "$new_sub" "$new_host" "$new_lidar"; then
       ERRORS+=("雷达/有线 IP 自动迁移失败")
@@ -1472,8 +1487,8 @@ refresh_lidar_identity() { # 按当前 LIDAR_IP 重新扫描，补全 SN / 型�
   IFS='|' read -r ip dev sn iface <<<"${matches[0]}"
   LIDAR_IFACE="$iface"; LIDAR_SN="$sn"; LIDAR_DEV_TYPE="$dev"
   LIDAR_MODEL="$(model_name "$dev")"
-  if [[ $dev != 9 && $dev != 35 ]]; then
-    warn "自动改 IP 仅支持 MID360/MID360S（检测到 dev_type=${dev}）"
+  if [[ $dev != 9 && $dev != 35 && $dev != 41 ]]; then
+    warn "自动改 IP 仅支持 MID360/MID360S/MID360L（检测到 dev_type=${dev}）"
     return 1
   fi
   ok "已核验雷达：$(lidar_label "$ip|$dev|$sn")，网卡 ${LIDAR_IFACE}"
@@ -1495,8 +1510,8 @@ change_lidar_ip_same_subnet() ( # <iface> <old_ip> <serial> <dev> <new_ip>
   local iface="$1" old_ip="$2" serial="$3" dev="$4" new_ip="$5"
   local dir host="" cidr candidate rc existing_route
   local added_host=false route_added=false write_started=false complete=false
-  [[ -f $LIVOX_HEADER && -f $LIVOX_STATIC_LIB ]] || {
-    err "缺少 Livox-SDK2，不能写入雷达 IP"; return 1;
+  livox_ok || {
+    err "缺少支持 MID360L 的 Livox-SDK2，不能写入雷达 IP"; return 1;
   }
   livox_ports_free || {
     err "Livox UDP 端口已占用，请先停止雷达驱动或其他 SDK 程序"; return 1;
@@ -1550,7 +1565,7 @@ path, dev, host, lidar = sys.argv[1:]
 ports = {"cmd_data_port": 56100, "push_msg_port": 56200, "point_data_port": 56300,
          "imu_data_port": 56400, "log_data_port": 56500}
 host_ports = {k: v + 1 for k, v in ports.items()}
-block = "Mid360s" if dev == "35" else "MID360"
+block = {"9": "MID360", "35": "Mid360s", "41": "Mid360l"}[dev]
 host_info = [dict(host_ip=host, lidar_ip=[lidar], **host_ports)]
 with open(path, "w") as output:
     json.dump({block: {"lidar_net_info": ports, "host_net_info": host_info},
@@ -1952,7 +1967,7 @@ write_ip_config() {
   local -a files=()
   mapfile -t files < <(livox_config_files)
   if (( ${#files[@]} == 0 )); then
-    warn "工作空间里没有找到 Livox 配置（src/livox_ros_driver2/config/）"
+    warn "工作空间里没有找到 Livox 配置（src/communication/livox_ros_driver2/config/）"
     SKIPPED+=("Livox 配置（没有配置文件）")
     return 0
   fi
@@ -2365,7 +2380,7 @@ driver_launch_summary() { # 报告 launch 文件里当前实际使用的驱动
   local f name names=""
   for f in "${LIDAR_DRIVER_LAUNCH_FILES[@]}"; do
     [[ -f $f ]] || continue
-    name="$(grep -oE 'msg_MID360s?_launch\.py' "$f" | head -n 1 || true)"
+    name="$(grep -oE 'msg_MID360[sl]?_launch\.py' "$f" | head -n 1 || true)"
     names+="${name:-未识别}"$'\n'
   done
   if [[ -z $names ]]; then

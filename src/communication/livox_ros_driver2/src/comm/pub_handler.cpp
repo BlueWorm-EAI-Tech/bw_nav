@@ -326,6 +326,9 @@ void LidarPubHandler::LivoxLidarPointCloudProcess(RawPacket & pkt) {
     case kLivoxLidarSphericalCoordinateData:
       ProcessSphericalPoint(pkt);
       break;
+    case kLivoxLidarDoubleEchoData:
+      ProcessDoubleEchoPoint(pkt);
+      break;
     default:
       std::cout << "unknown data type: " << static_cast<int>(pkt.data_type)
                 << " !!" << std::endl;
@@ -451,6 +454,37 @@ void LidarPubHandler::ProcessSphericalPoint(RawPacket& pkt) {
     point.offset_time = pkt.time_stamp + i * pkt.point_interval;
     std::lock_guard<std::mutex> lock(mutex_);
     points_clouds_.push_back(point);
+  }
+}
+
+void LidarPubHandler::ProcessDoubleEchoPoint(RawPacket & pkt) {
+  if (pkt.point_num > pkt.raw_data.size() / sizeof(LivoxLidarDoubleEchoRawPoint)) {
+    return;
+  }
+  const auto * raw = reinterpret_cast<const LivoxLidarDoubleEchoRawPoint *>(pkt.raw_data.data());
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (uint32_t i = 0; i < pkt.point_num; ++i) {
+    const auto append_echo = [&](double x, double y, double z, uint8_t reflectivity, uint8_t tag) {
+      PointXyzlt point = {};
+      if (pkt.extrinsic_enable) {
+        point.x = x / 1000.0;
+        point.y = y / 1000.0;
+        point.z = z / 1000.0;
+      } else {
+        const auto & r = extrinsic_.rotation;
+        const auto & t = extrinsic_.trans;
+        point.x = (x * r[0][0] + y * r[0][1] + z * r[0][2] + t[0]) / 1000.0;
+        point.y = (x * r[1][0] + y * r[1][1] + z * r[1][2] + t[1]) / 1000.0;
+        point.z = (x * r[2][0] + y * r[2][1] + z * r[2][2] + t[2]) / 1000.0;
+      }
+      point.intensity = reflectivity;
+      point.line = i % pkt.line_num;
+      point.tag = tag;
+      point.offset_time = pkt.time_stamp + i * pkt.point_interval;
+      points_clouds_.push_back(point);
+    };
+    append_echo(raw[i].x1, raw[i].y1, raw[i].z1, raw[i].reflectivity1, raw[i].tag1);
+    append_echo(raw[i].x2, raw[i].y2, raw[i].z2, raw[i].reflectivity2, raw[i].tag2);
   }
 }
 
