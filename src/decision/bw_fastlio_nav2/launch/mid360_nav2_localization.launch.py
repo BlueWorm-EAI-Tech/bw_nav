@@ -1354,7 +1354,7 @@ def generate_launch_description():
         DeclareLaunchArgument("mantis_protocol_version", default_value="v3"),
         DeclareLaunchArgument("v3_arm_preset", default_value="false", choices=["true", "false"],
                               description="Seed full-body V3 TX arm positions; does not enable the arms."),
-        DeclareLaunchArgument("port_name", default_value="/dev/ttyACM0"),
+        DeclareLaunchArgument("port_name", default_value="/dev/bw_chassis"),
         # USB CDC ignores the UART baud, but 4 Mbps is the highest standard
         # termios value that can carry a 254-byte V2 frame within a 1 ms cycle.
         DeclareLaunchArgument("baud_rate", default_value="4000000"),
