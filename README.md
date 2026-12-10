@@ -91,8 +91,12 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
   --output maps/pgo_session/map_consistent.pcd \
   --voxel-size 0.05 \
   --min-observations 2 \
-  --max-range 60
+  --max-range 60 \
+  --z-min -0.60 \
+  --z-max 15.0
 ```
+
+> `--z-max` 必须覆盖导航场景中扫描结构的高度。默认值是 `2.50`，在高空间场地（厂房、大厅）会把天花板和高处结构裁掉；这些点在地图中没有对应，会使重定位失败。先确认现场最高结构高度，再把 `--z-max` 设为略高于它。
 
 ### 4. 生成 Nav2 二维栅格
 
@@ -124,6 +128,7 @@ export ROS_DOMAIN_ID=42
 ```bash
 ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
   enable_motion:=true \
+  urdf_model:=std \
   mantis_protocol_version:=v3_chassis \
   start_serial:=true rviz:=true foxglove:=true
 ```
@@ -132,10 +137,12 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 
 ```bash
 ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
-  enable_motion:=true \
+  enable_motion:=false \
+  urdf_model:=std \
   start_serial:=true \
-  rviz:=true foxglove:=true
+  rviz:=true foxglove:=false
 ```
+> `foxglove`设置为true时，启动导航会同时打开foxbridge，并会关闭rviz。
 
 主要参数：
 
@@ -146,6 +153,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `start_serial` | `true` | 是否启动 `mantis_comm_node`；串口节点已另行启动时设为 `false` |
 | `rviz` | `true` | 未启用 Foxglove 时，是否启动 RViz |
 | `foxglove` | `false` | 设为 `true` 启动 Foxglove Bridge；此时该 launch 不启动 RViz |
+| `urdf_model` | `std` | 按型号选择 URDF：`pro`、`std`，或 description 包中任意 `<名称>.urdf` 的 stem；仅当 `robot_urdf` 为空时生效，默认使用 STD 模型 |
 
 底盘协议 `protocol_version`、机器人版本 `robot_version`、串口 `port_name`、波特率 `baud_rate` 和串口频率 `serial_frequency` 分别默认使用 `v3`、`2.0`、`/dev/bw_chassis`、`4000000` 和 `1000`，按上述配置启动时无需传入。
 

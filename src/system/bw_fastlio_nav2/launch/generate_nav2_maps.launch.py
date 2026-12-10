@@ -40,13 +40,23 @@ import os
 import sys
 from pathlib import Path
 
-from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from ament_index_python.packages import (
+    PackageNotFoundError,
+    get_package_prefix,
+    get_package_share_directory,
+)
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration
 from launch.actions import ExecuteProcess
+
+_LAUNCH_DIR = Path(__file__).resolve().parent
+if str(_LAUNCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_LAUNCH_DIR))
+
+from urdf_model import resolve_urdf_model
 
 # Ground segmentation / projection parameters, tuned on map_consistent.pcd.
 COMMON = [
@@ -131,11 +141,28 @@ def _footprint_module():
     return urdf_footprint
 
 
+def _installed_urdf_dirs():
+    """URDF directories of the installed description packages (Pro optional)."""
+    directories = []
+    for package in ("bw_pro_description", "bw_std_description"):
+        try:
+            directories.append(Path(get_package_share_directory(package)) / "urdf")
+        except PackageNotFoundError:
+            continue
+    return directories
+
+
 def _robot_urdf_path(context):
     """Same model the navigation bringup feeds to the costmap."""
     argument = LaunchConfiguration("robot_urdf").perform(context).strip()
     if argument:
         return Path(argument).expanduser()
+    model = LaunchConfiguration("urdf_model").perform(context).strip()
+    if model:
+        try:
+            return resolve_urdf_model(model, _installed_urdf_dirs())
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
     urdf_dir = Path(get_package_share_directory("bw_std_description")) / "urdf"
     nav_urdf = urdf_dir / "std_v6_nav.urdf"
     return nav_urdf if nav_urdf.is_file() else urdf_dir / "std_v6.urdf"
@@ -237,6 +264,15 @@ def generate_launch_description():
                 "URDF used for the trajectory carve radius. Empty uses the "
                 "same std_v6_nav.urdf / std_v6.urdf the navigation costmap "
                 "footprint is derived from."
+            ),
+        ),
+        DeclareLaunchArgument(
+            "urdf_model",
+            default_value="std",
+            description=(
+                "Short URDF model name: pro, std, or any <name>.urdf stem in "
+                "bw_pro_description/bw_std_description. Used only when "
+                "robot_urdf is empty; empty keeps the current default."
             ),
         ),
         DeclareLaunchArgument(

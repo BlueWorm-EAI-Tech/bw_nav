@@ -37,6 +37,12 @@ from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.descriptions import Parameter
 from nav2_common.launch import RewrittenYaml
 
+_LAUNCH_DIR = Path(__file__).resolve().parent
+if str(_LAUNCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_LAUNCH_DIR))
+
+from urdf_model import resolve_urdf_model
+
 
 def _as_bool(context, name):
     return LaunchConfiguration(name).perform(context).lower() in ("true", "1", "yes")
@@ -267,11 +273,28 @@ def _require_layer_packages(params_path):
         f"Install them in the environment that runs Nav2:\n{commands}")
 
 
+def _installed_urdf_dirs():
+    """URDF directories of the installed description packages (Pro optional)."""
+    directories = []
+    for package in ("bw_pro_description", "bw_std_description"):
+        try:
+            directories.append(Path(get_package_share_directory(package)) / "urdf")
+        except PackageNotFoundError:
+            continue
+    return directories
+
+
 def _robot_urdf_path(context):
     """Absolute path of the URDF describing the chassis that is running."""
     argument = LaunchConfiguration("robot_urdf").perform(context).strip()
     if argument:
         return Path(argument).expanduser()
+    model = LaunchConfiguration("urdf_model").perform(context).strip()
+    if model:
+        try:
+            return resolve_urdf_model(model, _installed_urdf_dirs())
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
     try:
         pro_share = get_package_share_directory("bw_pro_description")
     except PackageNotFoundError:
@@ -1323,6 +1346,15 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
+        DeclareLaunchArgument(
+            "urdf_model",
+            default_value="std",
+            description=(
+                "Short URDF model name: pro, std, or any <name>.urdf stem in "
+                "bw_pro_description/bw_std_description. Used only when "
+                "robot_urdf is empty; empty keeps the current default."
+            ),
+        ),
         # The costmaps now run on a fixed 0.10 m planning radius from the YAML
         # (robot_radius), matching the reference nav2_params.yaml: the hull's
         # 0.251 m inscribed band made SmacPlanner reject any start pose that
