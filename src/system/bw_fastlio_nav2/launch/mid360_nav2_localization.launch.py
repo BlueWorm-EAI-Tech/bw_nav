@@ -697,11 +697,9 @@ def _launch_setup(context):
             # chassis top is 0.0455 + 0.175 = 0.220 m, the lidar sits at 0.18 m
             # and its housing reaches ~0.24 m. So for this base "above the lidar"
             # and "above the body" are the same line, and the band is
-            # 0.03..0.30 m: floor to a few cm above the sensor. Anything higher
-            # (table tops, ceilings, signage) cannot be hit by this robot and
-            # must not create costmap obstacles.
+            # 0.03..0.80 m: keep the lower 30 cm plus 60 cm site landmarks.
             "obstacle_min_height": 0.03,
-            "obstacle_max_height": 0.30,
+            "obstacle_max_height": 0.80,
             # Keep these independently tunable. The defaults were selected
             # from side-by-side tests on the dense MID360 body-frame cloud.
             "outlier_radius": ParameterValue(
@@ -806,9 +804,9 @@ def _launch_setup(context):
             # 0.4 rejected every candidate in the 2026-11-12 bag: the correct
             # pose's NDT fitness was 0.44-0.65 (and 0.58-0.93 on raw Livox
             # frames), so startup stopped with "no candidate passed
-            # BBS/fitness quality gates" on all 8 attempts.  1.0 still rejects
-            # the 1.0-3.8 fitness aliases and leaves the NDT ratio gate and
-            # multi-scan consensus to disambiguate.
+            # BBS/fitness quality gates" on all 8 attempts.  2.5 covers the
+            # current PGO map candidates (1.27-1.84) while retaining the NDT
+            # ratio gate and multi-scan consensus to disambiguate.
             "max_candidate_registration_fitness": ParameterValue(
                 LaunchConfiguration("g2_startup_max_candidate_fitness"), value_type=float
             ),
@@ -831,7 +829,7 @@ def _launch_setup(context):
             # consensus to reject the occasional alias.
             "min_score_margin": 0.03,
             "query_timeout_sec": 45.0,
-            "verification_fitness_threshold": 4.0,
+            "verification_fitness_threshold": 35.0,
             "verification_samples": 3,
             "global_consensus_samples": 2,
             "global_consensus_translation_m": 0.50,
@@ -863,7 +861,7 @@ def _launch_setup(context):
             "query_timeout_sec": 45.0,
             "settle_timeout_sec": 20.0,
             "recovery_confirmation_samples": 3,
-            "recovery_fitness_threshold": 4.0,
+            "recovery_fitness_threshold": 35.0,
             "confirm_cross_check": True,
             "use_odom_bridge_candidate": True,
             "odom_bridge_max_attempts": 1,
@@ -1300,7 +1298,7 @@ def generate_launch_description():
             description="Global NDT candidate target crop in meters; 0 uses the full map.",
         ),
         DeclareLaunchArgument(
-            "g2_startup_max_candidate_fitness", default_value="1.0",
+            "g2_startup_max_candidate_fitness", default_value="2.5",
             description="Maximum G2 NDT candidate mean squared distance at startup (m^2).",
         ),
         DeclareLaunchArgument("g2_bbs_local_candidates", default_value="0"),
