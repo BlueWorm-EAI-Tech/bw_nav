@@ -66,7 +66,7 @@ def _visualization_actions(context, integration_share, use_sim_time):
                 bridge_share, "launch", "foxglove_bridge_launch.xml"
             )),
             launch_arguments={
-                "address": "127.0.0.1", "port": "8765", "use_sim_time": use_sim_time,
+                "address": "0.0.0.0", "port": "8765", "use_sim_time": use_sim_time,
                 # Allow only the description package mesh directories (V6
                 # also uses uppercase .STL). Pro paths include version dots.
                 "asset_uri_allowlist": (
@@ -1340,7 +1340,7 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],
-            description="Start Foxglove Bridge on 127.0.0.1:8765 instead of RViz.",
+            description="Start Foxglove Bridge on 0.0.0.0:8765 instead of RViz.",
         ),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
