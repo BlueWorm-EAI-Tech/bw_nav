@@ -98,6 +98,13 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
 
 > `--z-max` 必须覆盖导航场景中扫描结构的高度。默认值是 `2.50`，在高空间场地（厂房、大厅）会把天花板和高处结构裁掉；这些点在地图中没有对应，会使重定位失败。先确认现场最高结构高度，再把 `--z-max` 设为略高于它。
 
+重建参数说明:
+
+- 上述命令显式保留 `--z-min -0.60 --z-max 15.0` (与 159i7 验收基线高度范围一致); 其余 `--normal-voxel-size`、`--min-planarity`、`--max-incidence-deg` 等高级默认值见 `src/system/bw_fastlio_nav2/README.md`.
+- 省略 `--z-min/--z-max` 时默认高度裁剪为 `[-0.60, 2.50]`. 在 159i7 现场实测该默认裁剪会丢弃 2.5 m 以上结构, 使重建点云 XY 范围从约 `[-47.7, 41.1] x [-28.0, 53.8]` 缩到约 `[-46.1, 23.4] x [-28.0, 37.0]`, 并导致 BBS/NDT 自动重定位失败.
+- 不要直接覆盖 `maps/pgo_session/map_consistent.pcd`; 先输出到独立临时目录, 验证范围, 点数, 双图和重定位后再替换并备份旧图.
+- 2026-12-15 曾使用 `--voxel-size 0.05 --min-observations 2 --max-range 60` (默认 z 裁剪) 重建出 60025 点地图, 因上述 XY/高度裁剪导致重定位失败, 已回滚到 66563 点旧图.
+
 ### 4. 生成 Nav2 二维栅格
 
 ```bash
@@ -107,7 +114,22 @@ source install/setup.zsh
 ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
 ```
 
-默认参数已调好，一般直接 launch 即可。
+默认参数已调好, 一般直接 launch 即可. launch 默认值:
+
+- 地面对齐/障碍公共项: `--voxel-size 0.08 --cloth-resolution 0.2 --rigidness 3 --iterations 500 --classification-threshold 0.18 --time-step 0.65 --slope-smoothing false --min-height 0.25 --max-height 1.8 --ground-reference-radius 0.75 --ground-reference-neighbors 5 --outlier-radius 0.2 --outlier-min-neighbors 6 --resolution 0.05 --padding 1 --occupied-radius 0 --min-obstacle-neighbors 2 --wall-bridge-length 0.0 --unknown-value 127`.
+- 导航图 (`mid360_pgo_csf`): `--obstacle-cluster-radius 0.10 --min-obstacle-component-cells 20 --free-radius 0.4 --free-mode raycast --free-max-range 40 --free-max-offset 4 --free-islands enclosed --seal-mode free`, 轨迹清障半径默认由 `std_v6_nav.urdf`/当前模型的包围足迹内切半径自动推导 (当前 `std_v6_nav.urdf` 为 `0.2310 m`; 可用 `robot_urdf:=` 或 `carve_trajectory_radius:=` 覆盖).
+- BBS 重定位图 (`mid360_pgo_bbs`): `--min-obstacle-component-cells 1 --free-radius 0.08 --free-mode euclid --seal-mode off`.
+
+雪糕桶/小目标调参记录 (实验参数, 必须配合保留 z 范围重新验证重定位):
+
+- 为保留 60 cm 雪糕桶, 2026-12-15 曾使用以下覆盖参数调用 `pcd_to_nav2_map`:
+  - `--voxel-size 0.05` (默认 `0.08`)
+  - `--min-height 0.10` (默认 `0.25`)
+  - `--outlier-min-neighbors 3` (默认 `6`)
+  - 导航图 `--min-obstacle-component-cells 5` (默认 `20`), 其余导航参数保持上述默认 (`--classification-threshold 0.18 --obstacle-cluster-radius 0.10 --free-radius 0.4 --free-mode raycast --free-islands enclosed --seal-mode free --carve-trajectory-radius 0.2310 --poses maps/pgo_session/optimized_poses_batch.txt`)
+  - BBS 图保持 `--min-obstacle-component-cells 1 --free-radius 0.08 --free-mode euclid --seal-mode off`
+- 该次生成的栅格为 `1060 x 1178`, CSF 占据 `9947` 格, BBS 占据 `7202` 格; 但由于同时叠加了上面的默认 z 裁剪, BBS/NDT 重定位 fitness 恶化到 `49-54`, 已回滚并恢复旧双图. 如要复用该组雪糕桶参数, 必须先保留原 z 范围并重新验证自动重定位, 不要直接覆盖 `maps/nav2/pgm_v2/`.
+- 始终先生成到独立 `output_dir` (例如 `output_dir:=maps/nav2/pgm_v2_cone_candidate`), 校验通过后再替换 `maps/nav2/pgm_v2/`.
 
 ### 5. 启动导航
 
