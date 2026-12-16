@@ -29,6 +29,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ArmCommand.msg"
   "msg/ArmCommandStatus.msg"
   "msg/RobotCommand.msg"
+  "msg/ControlState.msg"
   "msg/PlanningZone.msg"
   "msg/PlanningZoneState.msg"
   "msg/TimedTrajectoryPoint.msg"
