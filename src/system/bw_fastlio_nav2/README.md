@@ -34,15 +34,21 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
   --scans-directory maps/pgo_session/Scans \
   --poses maps/pgo_session/optimized_poses_batch.txt \
   --output maps/pgo_session/map_consistent.pcd \
-  --voxel-size 0.05 --min-observations 2 --max-range 60
+  --voxel-size 0.05 --min-observations 2 --max-range 60 \
+  --z-min -0.60 --z-max 15.0
 ```
+
+> `--z-max` must cover the highest scanned structure in the site. The
+> executable default is `2.50`, which clips ceilings and upper structures in
+> high-space sites and can make BBS/NDT relocalization fail. Keep an explicit
+> `--z-min` / `--z-max` matching the accepted baseline when regenerating.
 
 The defaults bake in the settings that were measured to matter on MID360 data:
 
 | option | default | why |
 | --- | --- | --- |
 | `--voxel-size` | `0.05` | 0.15 m bins merge 20 observations each and halve the map's surface resolution; 0.05 cuts plane thickness from 22.8 mm to 11.8 mm (p50) |
-| `--z-min` / `--z-max` | `-0.60` / `2.50` | drops ceiling returns (the ceiling sits at z≈3.1 m) and stray points below the floor; costs ~27% of raw points and changes nothing inside the band |
+| `--z-min` / `--z-max` | `-0.60` / `2.50` | executable defaults; the 2.50 upper bound drops ceiling returns and upper structures. Override explicitly (for example `--z-max 15.0` at 159i7) to match the accepted map's height range |
 | `--min-observations` | `2` | per-voxel count of *distinct keyframes*; on dense data it only trims ~2% of voxels, so it is not the density control |
 | `--normal-voxel-size` | `0.30` | normals are estimated on a coarser grid than the output voxels so each estimate has enough points |
 | `--min-planarity` | `0.55` | `(λ1-λ0)/λ2` gate; cells below it are treated as unconstrained and get weight 1.0 instead of being penalised |
