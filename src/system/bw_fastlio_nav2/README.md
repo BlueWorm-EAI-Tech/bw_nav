@@ -78,7 +78,7 @@ free cells).  The cleared radius is the footprint's inscribed radius around
 launch time from `std_v6_nav.urdf` / `std_v6.urdf`, the model
 `mid360_nav2_localization.launch.py` feeds to both costmaps.  On top of that
 the nav map groups each object's returns with a 0.10 m disk closing, removes
-isolated blobs below 20 cells, ray-casts free space from the trajectory with a
+isolated blobs below 5 cells, ray-casts free space from the trajectory with a
 4 m geodesic cap, keeps wall-enclosed rooms as unreachable free islands and
 seals every remaining free/unknown boundary with a wall.  The BBS map keeps the
 raw obstacle layer (no clustering, no component filter) and uses a cheap
@@ -93,16 +93,16 @@ ros2 run bw_fastlio_nav2 pcd_to_nav2_map \
   --input maps/pgo_session/map_consistent.pcd \
   --output-prefix maps/nav2/mid360_pgo_csf \
   --poses maps/pgo_session/optimized_poses_batch.txt \
-  --voxel-size 0.08 \
+  --voxel-size 0.05 \
   --cloth-resolution 0.20 --rigidness 3 --iterations 500 \
   --classification-threshold 0.18 --time-step 0.65 \
   --slope-smoothing false \
-  --min-height 0.25 --max-height 1.80 \
+  --min-height 0.10 --max-height 1.80 \
   --ground-reference-radius 0.75 --ground-reference-neighbors 5 \
-  --outlier-radius 0.20 --outlier-min-neighbors 6 \
+  --outlier-radius 0.20 --outlier-min-neighbors 3 \
   --resolution 0.05 --padding 1 --occupied-radius 0 \
   --min-obstacle-neighbors 2 --wall-bridge-length 0 \
-  --obstacle-cluster-radius 0.10 --min-obstacle-component-cells 20 \
+  --obstacle-cluster-radius 0.10 --min-obstacle-component-cells 5 \
   --carve-trajectory-radius 0.231 \
   --free-radius 0.4 --free-mode raycast --free-max-range 40 \
   --free-max-offset 4 --free-islands enclosed \
@@ -124,10 +124,9 @@ it disabled for a mostly level indoor floor. Each off-ground point is compared
 with nearby CSF ground before the `min-height`/`max-height` obstacle window is
 applied.
 
-The offline default starts static obstacles at `0.25 m` above the local CSF
-terrain to keep floor residue out of the permanent map. Objects below that
-height are still handled online by Patchwork++, whose dynamic threshold remains
-`0.10 m`.
+The offline default starts static obstacles at `0.10 m` above the local CSF
+terrain so 60 cm snow cones and low 60-80 cm site fences remain in the map.
+Patchwork++ online ground handling uses its own dynamic threshold.
 
 ### FreeDOM cleanup for both NDT and PGM
 

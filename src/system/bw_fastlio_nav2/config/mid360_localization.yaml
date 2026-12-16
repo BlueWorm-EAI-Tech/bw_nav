@@ -1,7 +1,7 @@
 /**:
   ros__parameters:
     registration_method: NDT_OMP
-    score_threshold: 60.0
+    score_threshold: 80.0
     ndt_resolution: 0.8
     ndt_step_size: 0.1
     ndt_num_threads: 4

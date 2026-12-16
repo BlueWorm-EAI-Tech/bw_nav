@@ -829,7 +829,7 @@ def _launch_setup(context):
             # consensus to reject the occasional alias.
             "min_score_margin": 0.03,
             "query_timeout_sec": 45.0,
-            "verification_fitness_threshold": 60.0,
+            "verification_fitness_threshold": 80.0,
             "verification_samples": 3,
             "global_consensus_samples": 2,
             "global_consensus_translation_m": 0.50,
@@ -861,7 +861,7 @@ def _launch_setup(context):
             "query_timeout_sec": 45.0,
             "settle_timeout_sec": 20.0,
             "recovery_confirmation_samples": 3,
-            "recovery_fitness_threshold": 60.0,
+            "recovery_fitness_threshold": 80.0,
             "confirm_cross_check": True,
             "use_odom_bridge_candidate": True,
             "odom_bridge_max_attempts": 1,

@@ -7,7 +7,7 @@ Two maps, on purpose:
       there, so returns there are CSF residue, dynamic objects or self
       returns), then free space is ray-cast from the trajectory, obstacle
       returns are grouped into solid clusters (a 0.10 m disk closing),
-      isolated blobs below 20 cells are removed, a 4 m geodesic cap around the
+      isolated blobs below 5 cells are removed, a 4 m geodesic cap around the
       path is applied, wall-enclosed rooms are kept as unreachable free
       islands, and every remaining free/unknown boundary is sealed with a
       wall.  The planner sees a closed world it cannot cut corners in.
@@ -60,19 +60,19 @@ from urdf_model import resolve_urdf_model
 
 # Ground segmentation / projection parameters, tuned on map_consistent.pcd.
 COMMON = [
-    "--voxel-size", "0.08",
+    "--voxel-size", "0.05",
     "--cloth-resolution", "0.2",
     "--rigidness", "3",
     "--iterations", "500",
     "--classification-threshold", "0.18",
     "--time-step", "0.65",
     "--slope-smoothing", "false",
-    "--min-height", "0.25",
+    "--min-height", "0.10",
     "--max-height", "1.8",
     "--ground-reference-radius", "0.75",
     "--ground-reference-neighbors", "5",
     "--outlier-radius", "0.2",
-    "--outlier-min-neighbors", "6",
+    "--outlier-min-neighbors", "3",
     "--resolution", "0.05",
     "--padding", "1",
     "--occupied-radius", "0",
@@ -87,14 +87,10 @@ COMMON = [
 NAV_ONLY = [
     # Join the returns of one object (chair legs, desk clutter) into a solid
     # blob, then drop the leftover specks that are only a few cells across.
-    # 20 cells sits in the size gap of this recording: after clustering the
-    # leftovers top out at 19 cells, and a floor of 10 still kept a handful of
-    # 10-16 cell specks (several inside free space or across a doorway).  The
-    # next component is 23 cells with 42 returns 0.18-0.60 m high.  Small
-    # blobs in unknown space cannot affect planning either -- unknown is
-    # impassable in nav2_omni.yaml.
+    # 5 cells keeps the 60 cm snow cone and thin 60-80 cm fences that
+    # previously disappeared or broke into dashes under the old 20-cell floor.
     "--obstacle-cluster-radius", "0.10",
-    "--min-obstacle-component-cells", "20",
+    "--min-obstacle-component-cells", "5",
     "--free-radius", "0.4",
     "--free-mode", "raycast",
     "--free-max-range", "40",
