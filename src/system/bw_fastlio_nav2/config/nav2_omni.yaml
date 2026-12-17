@@ -81,8 +81,10 @@ controller_server:
       # Used only by MincoController; RPP does not read this parameter.
       smooth_pose: false
       # MINCO normal forward speed limit (m/s), also used as the fit cruise speed.
-      # 目标速度需留出坡底起步余量, 避免平地档位在坡道上失速.
-      max_linear_speed: 0.60
+      # 上坡目标 0.70 m/s; 平地/下坡通过 terrain_speed 比例保持 0.51/0.27 m/s.
+      max_linear_speed: 0.70
+      # 与 max_linear_speed 按同比例调整, 保持平地/下坡角速度上限不变.
+      max_angular_speed: 0.6417
       # 控制器换成 Regulated Pure Pursuit（纯追踪）。为什么从 MPPI 换过来：
       # 14:37 的包里，车头最后停在 -10.7°，而它面前 0.6 m 处的路径方向是 -47°，
       # 也就是它对准的是路径开头那 10 cm 的"回弯段"（-9°），而不是路径本身。
@@ -675,7 +677,7 @@ velocity_smoother:
     # smoothing previously kept commanding motion for seconds after goal success
     # and even generated a reverse correction. Smooth the command history only.
     feedback: OPEN_LOOP
-    max_velocity: [0.60, 0.10, 1.00]
+    max_velocity: [0.70, 0.10, 1.00]
     # x must allow reverse: the chassis drives backwards, it was simply never
     # configured to. The "negative command, 0.00 m/s" measurement that used to
     # justify 0.0 came from 15 samples of at most -0.10 with linear_scale 1.0,
