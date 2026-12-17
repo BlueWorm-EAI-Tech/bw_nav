@@ -1268,9 +1268,9 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "controller_mode",
-            default_value="rpp",
+            default_value="minco",
             choices=["rpp", "minco"],
-            description="Keep the configured RPP controller or select experimental MINCO.",
+            description="Select the controller: MINCO by default, or rpp for the legacy RPP controller.",
         ),
         DeclareLaunchArgument(
             "minco_xy_goal_tolerance",

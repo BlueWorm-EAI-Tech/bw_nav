@@ -149,6 +149,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enable_motion` | `false` | 是否允许底盘运动 |
+| `controller_mode` | `minco` | 控制器选择：默认 `minco`（`bw_minco_navigation/MincoController`，同时启用 ESDF/ROGMap 与末端对位）；`rpp` 使用原 RPP 控制器；切换需重启导航 |
 | `mantis_protocol_version` | `v3` | 整机使用默认值，单底盘显式指定 `v3_chassis` |
 | `start_serial` | `true` | 是否启动 `mantis_comm_node`；串口节点已另行启动时设为 `false` |
 | `rviz` | `true` | 未启用 Foxglove 时，是否启动 RViz |

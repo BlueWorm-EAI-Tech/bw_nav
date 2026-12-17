@@ -9,11 +9,11 @@
 - `FollowPath.terminal_radius` 默认 `0.20` m，可缩小，不可放大。对位期间超出半径或超时则停止当前控制并由 Nav2 处理失败，不在圈外横移。末端合成平移速度不超过 `0.10 m/s`，旋转速度不超过 `0.30 rad/s`，并受配置和 Nav2 限速约束。足迹预测检查完整 `vx/vy/wz`。
 - 末端控制使用 Nav2 路径末点及其时间戳（按 Humble GoalChecker 使用的变换方式）；验收仍以原始位姿同时满足位置和航向容差为准。诊断记录 `terminal_braking`、`terminal_heading`、`terminal_position` 阶段、`cmd_vy_mps` 和车体系位置误差。
 
-插件用局部代价地图检查车体轮廓和候选运动，不替代全局规划或 Nav2 恢复行为。MINCO 模式不启动独立的逃逸节点；默认 RPP 模式不变。
+插件用局部代价地图检查车体轮廓和候选运动，不替代全局规划或 Nav2 恢复行为。MINCO 模式不启动独立的逃逸节点；显式选择 RPP 时保持原有行为。
 
 ## MID360 Nav2 接入
 
-在原 MID360 启动命令后加 `controller_mode:=minco`。省略参数或改为 `controller_mode:=rpp` 即使用原控制器，切换需要重启导航。MINCO 专用的启动参数仍配置 Nav2 的 goal checker：
+MID360 启动命令默认使用 `controller_mode:=minco`；如需回退原控制器，追加 `controller_mode:=rpp`，切换需要重启导航。MINCO 专用的启动参数仍配置 Nav2 的 goal checker：
 
 | 参数 | 默认值 |
 | --- | --- |
@@ -21,7 +21,7 @@
 | `minco_yaw_goal_tolerance_deg` | `5`°（约 `0.08726646` rad） |
 | `minco_smooth_pose` | `false`；启用后只平滑 MINCO 的平面控制反馈 |
 
-`controller_mode:=minco` 默认使用 5 cm / 5°。如需显式指定，追加 `minco_xy_goal_tolerance:=0.05 minco_yaw_goal_tolerance_deg:=5`；旧命令中的显式容差仍会覆盖新默认值。RPP 模式不使用这些覆盖值。启动及实车检查步骤见[工作区说明](<../../README.md>)。
+MINCO 模式默认使用 5 cm / 5°。如需显式指定，追加 `minco_xy_goal_tolerance:=0.05 minco_yaw_goal_tolerance_deg:=5`；旧命令中的显式容差仍会覆盖新默认值。RPP 模式不使用这些覆盖值。启动及实车检查步骤见[工作区说明](<../../README.md>)。
 
 追加 `minco_smooth_pose:=true` 可试用 C++ 自适应一阶平滑。小幅变化使用 0.22 s 时间常数，偏差增大时缩短至 0.035 s，输出与原始位姿最多相差 8 mm、约 0.8°。按 TF 时间戳更新；重规划、时间间隔异常或明显跳变时重新对齐原始位姿。不重新发布 TF，规划起点、碰撞检查、跟踪安全限值及 Nav2 到点验收仍使用原始数据。诊断增加 `pose_filter_enabled`、`pose_filter_xy_m` 和 `pose_filter_yaw_rad`。
 
