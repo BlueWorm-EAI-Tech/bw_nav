@@ -32,6 +32,8 @@ public:
                                sensor_msgs::msg::PointCloud2 &out2,
                                int &input_size,
                                int &output_size) = 0;
+
+  virtual void setAttachedBoxEnabled(bool enabled) = 0;
 };
 
 template <typename PointT>
@@ -182,6 +184,11 @@ public:
         "Dropping self-filter cloud: %s", error.what());
       return false;
     }
+  }
+
+  void setAttachedBoxEnabled(bool enabled) override
+  {
+    if (sm_) sm_->setAttachedBoxEnabled(enabled);
   }
 
   robot_self_filter::SelfMask<PointT>* getSelfMaskPtr() const

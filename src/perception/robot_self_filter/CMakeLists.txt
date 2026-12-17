@@ -145,6 +145,7 @@ ament_target_dependencies(${PROJECT_NAME}
 
 ament_target_dependencies(self_filter
   rclcpp
+  std_msgs
   tf2
   tf2_ros
   geometry_msgs

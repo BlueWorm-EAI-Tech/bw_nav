@@ -129,13 +129,16 @@ class SelfMask
 protected:
   struct SeeLink
   {
-    SeeLink() : body(nullptr), unscaledBody(nullptr), volume(0.0), shadow(true) {}
+    SeeLink() : body(nullptr), unscaledBody(nullptr), volume(0.0), shadow(true),
+                enabled(true), attached(false) {}
     std::string      name;
     bodies::Body    *body;
     bodies::Body    *unscaledBody;
     tf2::Transform   constTransf;
     double           volume;
     bool             shadow;
+    bool             enabled;
+    bool             attached;
   };
 
   struct SortBodies
@@ -237,6 +240,7 @@ public:
   {
     for (auto &sl : bodies_)
     {
+      if (!sl.enabled) continue;
       try
       {
         waitForAcquisitionTransform(header, sl.name);
@@ -307,6 +311,7 @@ public:
   {
     for (auto &sl : bodies_)
     {
+      if (!sl.enabled) continue;
       if (sl.body->containsPoint(pt))
         return INSIDE;
     }
@@ -317,7 +322,7 @@ public:
                           const std::function<void(const tf2::Vector3&)> &intersectionCallback = nullptr) const
   {
     for (auto &sl : bodies_)
-      if (sl.unscaledBody->containsPoint(pt))
+      if (sl.enabled && sl.unscaledBody->containsPoint(pt))
         return INSIDE;
 
     tf2::Vector3 dir = sensor_pos_ - pt;
@@ -328,7 +333,7 @@ public:
     dir /= lng;
     for (auto &sl : bodies_)
     {
-      if (!sl.shadow) continue;
+      if (!sl.enabled || !sl.shadow) continue;
       std::vector<tf2::Vector3> hits;
       if (sl.body->intersectsRay(pt, dir, &hits, 1))
       {
@@ -343,6 +348,7 @@ public:
 
     for (auto &sl : bodies_)
     {
+      if (!sl.enabled) continue;
       if (sl.body->containsPoint(pt))
         return INSIDE;
     }
@@ -358,6 +364,25 @@ public:
   const std::vector<SeeLink>& getBodies() const
   {
     return bodies_;
+  }
+
+  void setAttachedBoxEnabled(bool enabled)
+  {
+    for (auto &sl : bodies_)
+    {
+      if (sl.attached)
+      {
+        sl.enabled = enabled;
+        return;
+      }
+    }
+  }
+
+  bool hasAttachedBox() const
+  {
+    for (const auto &sl : bodies_)
+      if (sl.attached) return true;
+    return false;
   }
 
 protected:
@@ -512,6 +537,9 @@ protected:
       }
     }
 
+    if (!configureAttachedBox())
+      return false;
+
     // Sort descending by volume
     std::sort(bodies_.begin(), bodies_.end(), SortBodies());
 
@@ -522,8 +550,99 @@ protected:
     return true;
   }
 
+  bool configureAttachedBox()
+  {
+    auto get_string = [&](const std::string &name, const std::string &fallback) {
+      if (!node_->has_parameter(name)) node_->declare_parameter<std::string>(name, fallback);
+      return node_->get_parameter(name).as_string();
+    };
+    auto get_bool = [&](const std::string &name, bool fallback) {
+      if (!node_->has_parameter(name)) node_->declare_parameter<bool>(name, fallback);
+      return node_->get_parameter(name).as_bool();
+    };
+    auto get_vector = [&](const std::string &name, const std::vector<double> &fallback) {
+      if (!node_->has_parameter(name)) node_->declare_parameter<std::vector<double>>(name, fallback);
+      return node_->get_parameter(name).as_double_array();
+    };
+
+    const std::string frame = get_string("attached_box.frame", "");
+    if (frame.empty())
+      return true;
+
+    const std::vector<double> size = get_vector("attached_box.size", {0.0, 0.0, 0.0});
+    const std::vector<double> padding =
+      get_vector("attached_box.padding", {0.01, 0.01, 0.01});
+    if (size.size() != 3 || padding.size() != 3)
+    {
+      RCLCPP_ERROR(node_->get_logger(),
+        "attached_box.size and attached_box.padding must each have 3 values");
+      return false;
+    }
+    for (double value : size)
+    {
+      if (!std::isfinite(value) || value <= 0.0)
+      {
+        RCLCPP_ERROR(node_->get_logger(),
+          "attached_box.size values must be positive and finite");
+        return false;
+      }
+    }
+    for (double value : padding)
+    {
+      if (!std::isfinite(value) || value < 0.0)
+      {
+        RCLCPP_ERROR(node_->get_logger(),
+          "attached_box.padding values must be nonnegative and finite");
+        return false;
+      }
+    }
+    for (const auto &existing : bodies_)
+    {
+      if (existing.name == frame)
+      {
+        RCLCPP_ERROR(node_->get_logger(),
+          "attached_box.frame '%s' conflicts with a selected URDF link", frame.c_str());
+        return false;
+      }
+    }
+
+    shapes::Shape *shape = new shapes::Box(size[0], size[1], size[2]);
+    SeeLink sl;
+    sl.name = frame;
+    sl.shadow = get_bool("attached_box.shadow", false);
+    sl.enabled = get_bool("attached_box.enabled", false);
+    sl.attached = true;
+    sl.constTransf.setIdentity();
+    sl.body = bodies::createBodyFromShape(shape);
+    auto *box = dynamic_cast<bodies::Box*>(sl.body);
+    if (!box)
+    {
+      RCLCPP_ERROR(node_->get_logger(),
+        "Unable to create attached box body for frame '%s'", frame.c_str());
+      if (sl.body) delete sl.body;
+      delete shape;
+      return false;
+    }
+    box->setScale(1.0, 1.0, 1.0);
+    box->setPadding(padding[0], padding[1], padding[2]);
+    sl.volume = sl.body->computeVolume();
+    sl.unscaledBody = bodies::createBodyFromShape(shape);
+    delete shape;
+    if (!sl.unscaledBody)
+    {
+      RCLCPP_ERROR(node_->get_logger(),
+        "Unable to create unscaled attached box body for frame '%s'", frame.c_str());
+      delete sl.body;
+      return false;
+    }
+    bodies_.push_back(sl);
+    return true;
+  }
+
   void computeBoundingSpheres()
   {
+    std::vector<bodies::BoundingSphere> activeSpheres;
+    activeSpheres.reserve(bodies_.size());
     for (size_t i = 0; i < bodies_.size(); ++i)
     {
       bodies_[i].body->computeBoundingSphere(bspheres_[i]);
@@ -531,14 +650,24 @@ protected:
       bodies_[i].unscaledBody->computeBoundingSphere(unscaledBspheres_[i]);
       unscaledBspheresRadius2_[i] =
         unscaledBspheres_[i].radius * unscaledBspheres_[i].radius;
+      if (bodies_[i].enabled)
+        activeSpheres.push_back(bspheres_[i]);
+    }
+    if (activeSpheres.empty())
+    {
+      mergedSphere_.center = tf2::Vector3(0.0, 0.0, 0.0);
+      mergedSphere_.radius = 0.0;
+    }
+    else
+    {
+      bodies::mergeBoundingSpheres(activeSpheres, mergedSphere_);
     }
   }
 
   void maskAuxContainment(const PointCloud &data_in, std::vector<int> &mask)
   {
-    // Merge bounding spheres for a quick cull
-    bodies::BoundingSphere bound;
-    bodies::mergeBoundingSpheres(bspheres_, bound);
+    // Merge bounding spheres for a quick cull (enabled bodies only)
+    const bodies::BoundingSphere &bound = mergedSphere_;
     double radiusSq = bound.radius * bound.radius;
 
     for (size_t i = 0; i < data_in.points.size(); ++i)
@@ -550,6 +679,7 @@ protected:
       {
         for (size_t body_index = 0; body_index < bodies_.size(); ++body_index)
         {
+          if (!bodies_[body_index].enabled) continue;
           const double body_distance2 =
             (pt - bspheres_[body_index].center).length2();
           if (body_distance2 < bspheresRadius2_[body_index] &&
@@ -568,8 +698,7 @@ protected:
                            std::vector<int> &mask,
                            const std::function<void(const tf2::Vector3&)> &callback)
   {
-    bodies::BoundingSphere bound;
-    bodies::mergeBoundingSpheres(bspheres_, bound);
+    const bodies::BoundingSphere &bound = mergedSphere_;
     double radiusSq = bound.radius * bound.radius;
     std::vector<tf2::Vector3> hits;
     hits.reserve(2);
@@ -585,6 +714,7 @@ protected:
       {
         for (size_t body_index = 0; body_index < bodies_.size(); ++body_index)
         {
+          if (!bodies_[body_index].enabled) continue;
           const double body_distance2 =
             (pt - unscaledBspheres_[body_index].center).length2();
           if (body_distance2 < unscaledBspheresRadius2_[body_index] &&
@@ -610,7 +740,7 @@ protected:
           // Ray intersect
           for (auto &sl : bodies_)
           {
-            if (!sl.shadow) continue;
+            if (!sl.enabled || !sl.shadow) continue;
             hits.clear();
             if (sl.body->intersectsRay(pt, dir, &hits, 1))
             {
@@ -627,6 +757,7 @@ protected:
           {
             for (size_t body_index = 0; body_index < bodies_.size(); ++body_index)
             {
+              if (!bodies_[body_index].enabled) continue;
               const double body_distance2 =
                 (pt - bspheres_[body_index].center).length2();
               if (body_distance2 < bspheresRadius2_[body_index] &&
@@ -650,6 +781,7 @@ protected:
   tf2::Vector3             sensor_pos_{0, 0, 0};
   double                   min_sensor_dist_{0.0};
   std::vector<SeeLink>     bodies_;
+  bodies::BoundingSphere   mergedSphere_;
   std::vector<bodies::BoundingSphere> bspheres_;
   std::vector<double>      bspheresRadius2_;
   std::vector<bodies::BoundingSphere> unscaledBspheres_;

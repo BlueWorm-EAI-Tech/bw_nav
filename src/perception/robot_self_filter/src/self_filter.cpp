@@ -6,6 +6,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -45,6 +46,7 @@ namespace robot_self_filter
       this->declare_parameter<std::string>("robot_description", "");
       this->declare_parameter<std::string>("in_pointcloud_topic", "/cloud_in");
       this->declare_parameter<bool>("publish_collision_shapes", true);
+      this->declare_parameter<std::string>("attached_box.enabled_topic", "");
 
       sensor_frame_ = this->get_parameter("sensor_frame").as_string();
       use_rgb_ = this->get_parameter("use_rgb").as_bool();
@@ -67,6 +69,8 @@ namespace robot_self_filter
       RCLCPP_INFO(this->get_logger(), "  in_pointcloud_topic: %s", in_topic_.c_str());
       RCLCPP_INFO(this->get_logger(), "  publish_collision_shapes: %s",
                   publish_collision_shapes_ ? "true" : "false");
+      attached_box_enabled_topic_ =
+          this->get_parameter("attached_box.enabled_topic").as_string();
 
       // Publish filtered cloud as sensor data QoS (BEST_EFFORT) for high-rate streams
       pointCloudPublisher_ =
@@ -119,6 +123,19 @@ namespace robot_self_filter
           in_topic_,
           input_qos,
           std::bind(&SelfFilterNode::cloudCallback, this, std::placeholders::_1));
+
+      if (!attached_box_enabled_topic_.empty())
+      {
+        rclcpp::QoS attached_box_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+        attached_box_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+            attached_box_enabled_topic_,
+            attached_box_qos,
+            [this](const std_msgs::msg::Bool::SharedPtr message) {
+              self_filter_->setAttachedBoxEnabled(message->data);
+              RCLCPP_INFO(this->get_logger(), "Attached box filter %s",
+                          message->data ? "enabled" : "disabled");
+            });
+      }
     }
 
   private:
@@ -224,7 +241,7 @@ namespace robot_self_filter
       {
         const auto &see_link = bodies[i];
         const bodies::Body *body = see_link.body;
-        if (!body)
+        if (!body || !see_link.enabled)
           continue;
 
         visualization_msgs::msg::Marker mk;
@@ -329,6 +346,7 @@ namespace robot_self_filter
     std::shared_ptr<filters::SelfFilterInterface> self_filter_;
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr attached_box_sub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pointCloudPublisher_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
 
@@ -338,6 +356,7 @@ namespace robot_self_filter
     int64_t max_queue_size_;
     std::vector<std::string> frames_;
     std::string in_topic_;
+    std::string attached_box_enabled_topic_;
     bool publish_collision_shapes_;
   };
 
