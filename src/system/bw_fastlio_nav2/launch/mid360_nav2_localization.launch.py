@@ -690,7 +690,9 @@ def _launch_setup(context):
             "sensor_height": 0.296,
             "num_iter": 3,
             "num_lpr": 20,
-            "num_min_points": 10,
+            # MID360 在坡面上的扇区点云稀疏; 10 点会直接丢弃整个扇区并判为
+            # nonground, 把坡面扫成障碍带. 3 点仍可做局部平面拟合.
+            "num_min_points": 3,
             "seed_threshold": 0.12,
             "distance_threshold": 0.08,
             "vertical_seed_threshold": 0.25,
