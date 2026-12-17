@@ -131,6 +131,7 @@ install(DIRECTORY include/
 
 install(PROGRAMS
   scripts/fastlio_planar_odom.py
+  scripts/terrain_speed.py
   scripts/pro_feedback_joint_states.py
   scripts/nav_collision_markers.py
   scripts/navigation_startup_gate.py

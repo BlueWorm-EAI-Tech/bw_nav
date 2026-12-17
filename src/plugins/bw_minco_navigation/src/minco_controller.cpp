@@ -496,9 +496,11 @@ public:
     {
       reject("robot off reference geometry");
     }
-    double linear_cap = phase_ == Phase::dock ? std::min({dock_speed_, vmax_, 0.10}) : vmax_;
-    double angular_cap = phase_ == Phase::dock ? std::min(wmax_, 0.30) : wmax_;
-    if (speed_limit_ != nav2_costmap_2d::NO_SPEED_LIMIT) {
+    const bool dock_phase = phase_ == Phase::dock;
+    double linear_cap = dock_phase ? std::min({dock_speed_, vmax_, 0.10}) : vmax_;
+    double angular_cap = dock_phase ? std::min(wmax_, 0.30) : wmax_;
+    // 末端对位已限制到低速, 不再叠加地形限速, 避免无法完成 5cm 对位.
+    if (!dock_phase && speed_limit_ != nav2_costmap_2d::NO_SPEED_LIMIT) {
       if (percentage_) {
         linear_cap *= speed_limit_ / 100.0;
         angular_cap *= speed_limit_ / 100.0;
@@ -506,6 +508,8 @@ public:
         linear_cap = std::min(linear_cap, speed_limit_);
       }
     }
+    const double track_scale = (!dock_phase && vmax_ > 0.0) ?
+      std::clamp(linear_cap / vmax_, 0.0, 1.0) : 1.0;
     const bool reached = phase_ == Phase::dock && distance <= xy_tol &&
       std::abs(yaw_error) <= yaw_tol;
     double next_progress = progress_;
@@ -532,18 +536,21 @@ public:
         // Pace the reference to measured progress. This avoids running the time
         // reference ahead after a guarded pause or when the physical base lags.
         const double pace = std::clamp(1.0 + 3.0 * e.dot(direction), 0.55, 1.25);
-        next_progress = std::min(trajectory_->duration(), progress_ + dt_ * pace);
+        // 地形限速同时放慢参考轨迹推进与参考速度, 避免只压输出导致参考超前.
+        next_progress = std::min(trajectory_->duration(),
+          progress_ + dt_ * pace * track_scale);
         MpcReference reference(horizon_ + 1, 5);
         double heading = state.z();
         for (int i = 0; i <= horizon_; ++i) {
-          const double t = progress_ + i * dt_ * pace;
+          const double t = progress_ + i * dt_ * pace * track_scale;
           const auto s = trajectory_->sample(t);
           heading += wrap(trajectory_->heading(t, heading) - heading);
           const double v = t < trajectory_->duration() ? s.velocity.norm() : 0.;
           const double w = v > 0.002 ?
             (s.velocity.x() * s.acceleration.y() - s.velocity.y() * s.acceleration.x()) / (v * v) : 0.;
           reference.row(i) << s.position.x(), s.position.y(), heading,
-            std::min(v * pace, vmax_), std::clamp(w * pace, -wmax_, wmax_);
+            std::min(v * pace * track_scale, vmax_),
+            std::clamp(w * pace * track_scale, -wmax_, wmax_);
         }
         if (progress_ >= trajectory_->duration() && partial_) {
           prefix_end = true;
@@ -677,6 +684,15 @@ public:
       speed_limit_ = percentage ? std::min(value, 100.) : value;
       percentage_ = percentage;
     }
+  }
+
+  double speedLimitScale() const
+  {
+    if (speed_limit_ == nav2_costmap_2d::NO_SPEED_LIMIT || !(vmax_ > 0.0)) {
+      return 1.0;
+    }
+    return percentage_ ? std::clamp(speed_limit_ / 100.0, 0.0, 1.0) :
+      std::clamp(speed_limit_ / vmax_, 0.0, 1.0);
   }
 
 private:
@@ -843,7 +859,9 @@ private:
           points = std::move(prefix.points);
         }
         try {
-          result.trajectory = MincoTrajectory::fit(points, std::min(0.17, vmax), vmax, amax, wmax,
+          // Cruise follows max_linear_speed. The old hard-coded 0.17 m/s cap
+          // made larger configured limits ineffective.
+          result.trajectory = MincoTrajectory::fit(points, vmax, vmax, amax, wmax,
             field.get(), penalty);
         } catch (const std::runtime_error &) {
           if (!field) {
@@ -1023,6 +1041,8 @@ private:
     number("cmd_wz_radps", cmd.angular.z);
     number("track_time_s", progress_);
     number("terminal_time_s", dock_elapsed_);
+    number("speed_limit_scale", speedLimitScale());
+    number("terrain_track_scale", phase_ != Phase::dock ? speedLimitScale() : 1.0);
     number("fit_ms", fit_ms_);
     add("esdf_enabled", esdf_ ? "true" : "false");
     add("esdf_partial_reference", partial_ ? "true" : "false");

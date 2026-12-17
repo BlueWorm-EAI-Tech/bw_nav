@@ -339,15 +339,22 @@ def _footprint_module():
 def _hull_polygon(context):
     """Convex hull of the chassis in base_footprint, before any padding.
 
-    The hull is cached so the costmap footprint and the collision_monitor
-    polygon share a single parse of the very same meshes.
+    Links matching ``footprint_exclude_links`` are left out, so folded arms do
+    not extend the navigation hull.  The hull is cached so the costmap
+    footprint and the collision_monitor polygon share one parse of the meshes.
     """
     urdf_path = _robot_urdf_path(context)
-    key = str(urdf_path)
+    exclude_links = _footprint_exclude_links(context)
+    key = (str(urdf_path), exclude_links)
     if key not in _FOOTPRINT_HULLS:
         _FOOTPRINT_HULLS[key] = _footprint_module().compute_polygon(
-            urdf_path, padding=0.0)
+            urdf_path, padding=0.0, exclude_links=exclude_links)
     return _FOOTPRINT_MODULES["module"], _FOOTPRINT_HULLS[key]
+
+
+def _footprint_exclude_links(context):
+    text = LaunchConfiguration("footprint_exclude_links").perform(context).strip()
+    return tuple(pattern.strip() for pattern in text.split(",") if pattern.strip())
 
 
 def _costmap_footprint(context):
@@ -676,10 +683,11 @@ def _launch_setup(context):
             "obstacle_topic": "/obstacle_points_live",
             "restamp_output_to_now": False,
             "voxel_leaf_size": 0.05,
-            # ground_relative = z_body + sensor_height (patchwork hpp:144);
-            # the livox sits 0.18 m above base_footprint, so use the real value
-            # or the whole height band is shifted by 3 cm.
-            "sensor_height": 0.18,
+            # ground_relative = z_body + sensor_height (patchwork hpp:144).
+            # /cloud_registered_body is in the FAST-LIO body/IMU frame, not the
+            # lidar frame. The lidar is 0.04412 m above body; measured lidar
+            # height is ~0.34 m above the floor, so body height is ~0.296 m.
+            "sensor_height": 0.296,
             "num_iter": 3,
             "num_lpr": 20,
             "num_min_points": 10,
@@ -697,9 +705,11 @@ def _launch_setup(context):
             # chassis top is 0.0455 + 0.175 = 0.220 m, the lidar sits at 0.18 m
             # and its housing reaches ~0.24 m. So for this base "above the lidar"
             # and "above the body" are the same line, and the band is
-            # 0.03..0.80 m: keep the lower 30 cm plus 60 cm site landmarks.
+            # 0.03..0.30 m: floor to a few cm above the sensor. Anything higher
+            # (table tops, ceilings, signage) cannot be hit by this robot and
+            # must not create costmap obstacles.
             "obstacle_min_height": 0.03,
-            "obstacle_max_height": 0.80,
+            "obstacle_max_height": 0.30,
             # Keep these independently tunable. The defaults were selected
             # from side-by-side tests on the dense MID360 body-frame cloud.
             "outlier_radius": ParameterValue(
@@ -804,9 +814,9 @@ def _launch_setup(context):
             # 0.4 rejected every candidate in the 2026-11-12 bag: the correct
             # pose's NDT fitness was 0.44-0.65 (and 0.58-0.93 on raw Livox
             # frames), so startup stopped with "no candidate passed
-            # BBS/fitness quality gates" on all 8 attempts.  2.5 covers the
-            # current PGO map candidates (1.27-1.84) while retaining the NDT
-            # ratio gate and multi-scan consensus to disambiguate.
+            # BBS/fitness quality gates" on all 8 attempts.  1.0 still rejects
+            # the 1.0-3.8 fitness aliases and leaves the NDT ratio gate and
+            # multi-scan consensus to disambiguate.
             "max_candidate_registration_fitness": ParameterValue(
                 LaunchConfiguration("g2_startup_max_candidate_fitness"), value_type=float
             ),
@@ -861,7 +871,7 @@ def _launch_setup(context):
             "query_timeout_sec": 45.0,
             "settle_timeout_sec": 20.0,
             "recovery_confirmation_samples": 3,
-            "recovery_fitness_threshold": 80.0,
+            "recovery_fitness_threshold": 4.0,
             "confirm_cross_check": True,
             "use_odom_bridge_candidate": True,
             "odom_bridge_max_attempts": 1,
@@ -1195,6 +1205,18 @@ def _launch_setup(context):
             *([TimerAction(period=8.0, actions=visualization_actions)] if visualization_actions else []),
         ]
 
+    terrain_speed = Node(
+        package="bw_fastlio_nav2",
+        executable="terrain_speed.py",
+        name="terrain_speed",
+        output="screen",
+        parameters=[{
+            "odom_topic": "/nav2_odom",
+            "base_frame_id": "base_footprint",
+            "speed_limit_topic": "/terrain/speed_limit",
+            "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+        }],
+    )
     planning_zones = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(
             get_package_share_directory("bw_planning_zones"), "launch", "planning_zones.launch.py"
@@ -1214,6 +1236,7 @@ def _launch_setup(context):
         *([robot_state_publisher] if robot_state_publisher else []),
         *([robot_joint_states] if robot_joint_states else []),
         planar_odom,
+        terrain_speed,
         serial,
         cmd_relay,
         # Do not let independent escape commands bypass MINCO's limits/checks.
@@ -1298,7 +1321,7 @@ def generate_launch_description():
             description="Global NDT candidate target crop in meters; 0 uses the full map.",
         ),
         DeclareLaunchArgument(
-            "g2_startup_max_candidate_fitness", default_value="2.5",
+            "g2_startup_max_candidate_fitness", default_value="1.0",
             description="Maximum G2 NDT candidate mean squared distance at startup (m^2).",
         ),
         DeclareLaunchArgument("g2_bbs_local_candidates", default_value="0"),
@@ -1340,7 +1363,7 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],
-            description="Start Foxglove Bridge on 0.0.0.0:8765 instead of RViz.",
+            description="Start Foxglove Bridge on 127.0.0.1:8765 instead of RViz.",
         ),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
@@ -1366,6 +1389,19 @@ def generate_launch_description():
         # radius in the YAML the padding is applied on top of 0.10 m instead.
         DeclareLaunchArgument("costmap_footprint_padding", default_value="0.0"),
         DeclareLaunchArgument("costmap_footprint", default_value=""),
+        DeclareLaunchArgument(
+            "footprint_exclude_links",
+            default_value=(
+                "L_Shoulder*,L_Elbow*,L_Wrist*,L_Hand*,"
+                "R_Shoulder*,R_Elbow*,R_Wrist*,R_Hand*"
+            ),
+            description=(
+                "Comma-separated fnmatch patterns of URDF links left out of the "
+                "navigation and RadarStopZone hull. The default drops the Pro "
+                "arm chains so folded arms add no forward extension; an empty "
+                "value keeps every collision link."
+            ),
+        ),
         # The stop polygon has its own margin, so it gets its own arguments.
         DeclareLaunchArgument(
             "collision_monitor_polygon_from_urdf", default_value="true"),
@@ -1389,8 +1425,16 @@ def generate_launch_description():
         # termios value that can carry a 254-byte V2 frame within a 1 ms cycle.
         DeclareLaunchArgument("baud_rate", default_value="4000000"),
         DeclareLaunchArgument("serial_frequency", default_value="1000"),
-        DeclareLaunchArgument("body_to_base_x", default_value="-0.14"),
-        DeclareLaunchArgument("body_to_base_y", default_value="0.0"),
+        # Pro 2.0 measured lidar pose: ~0.10 m ahead of base_footprint and
+        # ~0.34 m above the floor. The lidar is at body +
+        # (extrinsic_T: -0.011,-0.02329,0.04412).
+        # Self-filter arm alignment: -0.193 left a few arm-surface points above
+        # the forearm collision meshes; -0.18 (1.3 cm higher) matches the
+        # measured lidar height better. Raising further (e.g. -0.10) made the
+        # wrist/forearm underside reappear, so this is the usable calibration.
+        # Thus body -> base_footprint is:
+        DeclareLaunchArgument("body_to_base_x", default_value="-0.111"),
+        DeclareLaunchArgument("body_to_base_y", default_value="-0.023"),
         DeclareLaunchArgument("body_to_base_z", default_value="-0.18"),
         DeclareLaunchArgument("body_to_base_roll", default_value="0.0"),
         DeclareLaunchArgument("body_to_base_pitch", default_value="0.0"),
