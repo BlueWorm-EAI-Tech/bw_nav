@@ -137,7 +137,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 
 ```bash
 ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
-  enable_motion:=false \
+  enable_motion:=true \
   urdf_model:=std \
   start_serial:=true \
   rviz:=true foxglove:=false
