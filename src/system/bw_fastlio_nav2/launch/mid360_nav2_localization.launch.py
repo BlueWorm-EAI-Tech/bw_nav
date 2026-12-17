@@ -705,10 +705,11 @@ def _launch_setup(context):
             # chassis top is 0.0455 + 0.175 = 0.220 m, the lidar sits at 0.18 m
             # and its housing reaches ~0.24 m. So for this base "above the lidar"
             # and "above the body" are the same line, and the band is
-            # 0.03..0.30 m: floor to a few cm above the sensor. Anything higher
-            # (table tops, ceilings, signage) cannot be hit by this robot and
+            # 0.10..0.30 m: 过滤贴地 3~9 cm 的地面接缝/线缆盖/坡口残点,
+            # 避免被 voxel_layer 当成障碍阻断规划; 较高物体仍有 10 cm 以上的点被保留.
+            # Anything higher (table tops, ceilings, signage) cannot be hit by this robot and
             # must not create costmap obstacles.
-            "obstacle_min_height": 0.03,
+            "obstacle_min_height": 0.10,
             "obstacle_max_height": 0.30,
             # Keep these independently tunable. The defaults were selected
             # from side-by-side tests on the dense MID360 body-frame cloud.
