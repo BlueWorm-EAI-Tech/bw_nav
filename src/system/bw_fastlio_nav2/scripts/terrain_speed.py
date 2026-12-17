@@ -14,6 +14,7 @@ from typing import Optional
 
 import rclpy
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from geometry_msgs.msg import Twist
 from nav2_msgs.msg import SpeedLimit
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
@@ -56,16 +57,22 @@ def slope_along_direction(quaternion: tuple, dx: float, dy: float) -> float:
 @dataclass(frozen=True)
 class TerrainConfig:
     uphill_scale: float = 1.0
-    flat_scale: float = 0.70
+    flat_scale: float = 0.85
     downhill_scale: float = 0.45
-    unknown_scale: float = 0.45
-    enter_threshold_rad: float = 0.06       # ~3.4 deg
-    exit_threshold_rad: float = 0.035       # ~2.0 deg
-    filter_tau_sec: float = 0.35
-    dwell_sec: float = 0.35
+    unknown_scale: float = 0.80
+    # 参考 bw_slam 的 0.03 rad 上坡门限; 采用沿运动方向的有符号坡度, 不沿用其原始 pitch 符号假设.
+    uphill_enter_rad: float = 0.030       # ~1.7 deg: 坡底刚开始抬头就获得上坡速度余量
+    uphill_exit_rad: float = 0.018        # ~1.0 deg
+    downhill_enter_rad: float = 0.050     # ~2.9 deg: 平地不因噪声提前降速
+    downhill_exit_rad: float = 0.030      # ~1.7 deg
+    filter_tau_sec: float = 0.18
+    dwell_sec: float = 0.12
     odom_timeout_sec: float = 0.5
+    command_timeout_sec: float = 0.5
     min_motion_speed_mps: float = 0.03
-    scale_up_rate_per_sec: float = 0.8
+    min_command_speed_mps: float = 0.02
+    turn_hold_radps: float = 0.15
+    scale_up_rate_per_sec: float = 2.0
     scale_down_rate_per_sec: float = 1.5
 
     def __post_init__(self) -> None:
@@ -73,22 +80,32 @@ class TerrainConfig:
                   self.downhill_scale, self.unknown_scale)
         if any(not math.isfinite(v) or not 0.0 < v <= 1.0 for v in scales):
             raise ValueError("地形速度比例必须是 (0, 1] 内的有限数")
-        if (not math.isfinite(self.exit_threshold_rad)
-                or not math.isfinite(self.enter_threshold_rad)
-                or not 0.0 < self.exit_threshold_rad < self.enter_threshold_rad < math.pi / 2):
-            raise ValueError("坡度阈值必须满足 0 < exit < enter < pi/2")
+        for enter_name, exit_name in (
+            ("uphill_enter_rad", "uphill_exit_rad"),
+            ("downhill_enter_rad", "downhill_exit_rad"),
+        ):
+            enter = getattr(self, enter_name)
+            exit_value = getattr(self, exit_name)
+            if (not math.isfinite(enter) or not math.isfinite(exit_value)
+                    or not 0.0 < exit_value < enter < math.pi / 2):
+                raise ValueError(f"{enter_name}/{exit_name} 必须满足 0 < exit < enter < pi/2")
         for name, value in (
             ("filter_tau_sec", self.filter_tau_sec),
             ("dwell_sec", self.dwell_sec),
             ("odom_timeout_sec", self.odom_timeout_sec),
+            ("command_timeout_sec", self.command_timeout_sec),
+            ("turn_hold_radps", self.turn_hold_radps),
             ("scale_up_rate_per_sec", self.scale_up_rate_per_sec),
             ("scale_down_rate_per_sec", self.scale_down_rate_per_sec),
         ):
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} 必须为正有限数")
-        if (not math.isfinite(self.min_motion_speed_mps)
-                or self.min_motion_speed_mps < 0.0):
-            raise ValueError("min_motion_speed_mps 必须为非负有限数")
+        for name, value in (
+            ("min_motion_speed_mps", self.min_motion_speed_mps),
+            ("min_command_speed_mps", self.min_command_speed_mps),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} 必须为非负有限数")
 
     def scale_for(self, state: str) -> float:
         return {
@@ -114,7 +131,9 @@ class TerrainClassifier:
         self._scale = config.unknown_scale
         self._slope = 0.0
         self._speed = 0.0
+        self._command_speed = 0.0
         self._direction = (1.0, 0.0)
+        self._direction_source = "forward"
 
     @property
     def state(self) -> str:
@@ -137,8 +156,12 @@ class TerrainClassifier:
         return self._direction
 
     @property
-    def odom_age(self) -> Optional[float]:
-        return None
+    def direction_source(self) -> str:
+        return self._direction_source
+
+    @property
+    def command_speed(self) -> float:
+        return self._command_speed
 
     def _apply_slew(self, now: float) -> None:
         if self._last_slew_at is None:
@@ -160,13 +183,15 @@ class TerrainClassifier:
             self._scale += math.copysign(step, delta)
 
     def _desired_state(self, slope: float) -> str:
-        if slope >= self._config.enter_threshold_rad:
+        if self._state == UPHILL:
+            if slope >= self._config.uphill_exit_rad:
+                return UPHILL
+        elif slope >= self._config.uphill_enter_rad:
             return UPHILL
-        if slope <= -self._config.enter_threshold_rad:
-            return DOWNHILL
-        if self._state == UPHILL and slope > self._config.exit_threshold_rad:
-            return UPHILL
-        if self._state == DOWNHILL and slope < -self._config.exit_threshold_rad:
+        if self._state == DOWNHILL:
+            if slope <= -self._config.downhill_exit_rad:
+                return DOWNHILL
+        elif slope <= -self._config.downhill_enter_rad:
             return DOWNHILL
         return FLAT
 
@@ -176,23 +201,36 @@ class TerrainClassifier:
         quaternion: Optional[tuple],
         linear_x: float,
         linear_y: float,
+        command_x: float = 0.0,
+        command_y: float = 0.0,
+        yaw_rate: float = 0.0,
     ) -> bool:
         """吸收一帧里程计, 返回状态是否发生变化."""
-        if quaternion is None or not math.isfinite(linear_x) or not math.isfinite(linear_y):
+        if quaternion is None or not all(math.isfinite(v) for v in
+                                         (linear_x, linear_y, command_x, command_y, yaw_rate)):
             return False
         self._last_odom_at = now
         speed = math.hypot(linear_x, linear_y)
+        command_speed = math.hypot(command_x, command_y)
         self._speed = speed
-        moving = speed >= self._config.min_motion_speed_mps
-        if moving:
+        self._command_speed = command_speed
+        if speed >= self._config.min_motion_speed_mps:
             self._direction = (linear_x / speed, linear_y / speed)
-        elif self._state != UNKNOWN:
-            # 静止/原地转向时保持最近一次有效地形状态, 不让转向姿态瞬态触发切换.
+            self._direction_source = "odom"
+        elif command_speed >= self._config.min_command_speed_mps:
+            # 轮速低或坡上失速时仍可用控制指令方向识别坡度, 不会卡在 FLAT.
+            self._direction = (command_x / command_speed, command_y / command_speed)
+            self._direction_source = "cmd"
+        elif abs(yaw_rate) >= self._config.turn_hold_radps:
+            # 原地/低速转向时姿态会混合 roll/pitch, 保持当前状态避免误判.
             self._apply_slew(now)
             return False
-        else:
+        elif self._state == UNKNOWN:
             # 启动尚未有速度时先按车体朝前估计, 防止坡上起步被误降到低速而无法脱困.
             self._direction = (1.0, 0.0)
+            self._direction_source = "forward"
+        else:
+            self._direction_source = "hold"
         slope = slope_along_direction(quaternion, *self._direction)
         self._slope = slope
         dt = 0.0 if self._last_sample_at is None else now - self._last_sample_at
@@ -255,6 +293,7 @@ class TerrainSpeedNode(Node):
             self.declare_parameter("slope_topic", "/terrain/slope_rad").value)
         self._diagnostics_topic = str(
             self.declare_parameter("diagnostics_topic", "/terrain/diagnostics").value)
+        self._cmd_vel_topic = str(self.declare_parameter("cmd_vel_topic", "/cmd_vel").value)
         self._publish_period = float(
             self.declare_parameter("publish_period_sec", 0.1).value)
         if not math.isfinite(self._publish_period) or not 0.02 <= self._publish_period <= 1.0:
@@ -263,25 +302,35 @@ class TerrainSpeedNode(Node):
             uphill_scale=float(self.declare_parameter(
                 "uphill_speed_scale", 1.0).value),
             flat_scale=float(self.declare_parameter(
-                "flat_speed_scale", 0.70).value),
+                "flat_speed_scale", 0.85).value),
             downhill_scale=float(self.declare_parameter(
                 "downhill_speed_scale", 0.45).value),
             unknown_scale=float(self.declare_parameter(
-                "unknown_speed_scale", 0.45).value),
-            enter_threshold_rad=float(self.declare_parameter(
-                "slope_enter_rad", 0.06).value),
-            exit_threshold_rad=float(self.declare_parameter(
-                "slope_exit_rad", 0.035).value),
+                "unknown_speed_scale", 0.80).value),
+            uphill_enter_rad=float(self.declare_parameter(
+                "uphill_slope_enter_rad", 0.030).value),
+            uphill_exit_rad=float(self.declare_parameter(
+                "uphill_slope_exit_rad", 0.018).value),
+            downhill_enter_rad=float(self.declare_parameter(
+                "downhill_slope_enter_rad", 0.050).value),
+            downhill_exit_rad=float(self.declare_parameter(
+                "downhill_slope_exit_rad", 0.030).value),
             filter_tau_sec=float(self.declare_parameter(
-                "filter_tau_sec", 0.35).value),
+                "filter_tau_sec", 0.18).value),
             dwell_sec=float(self.declare_parameter(
-                "state_dwell_sec", 0.35).value),
+                "state_dwell_sec", 0.12).value),
             odom_timeout_sec=float(self.declare_parameter(
                 "odom_timeout_sec", 0.5).value),
+            command_timeout_sec=float(self.declare_parameter(
+                "command_timeout_sec", 0.5).value),
             min_motion_speed_mps=float(self.declare_parameter(
                 "min_motion_speed_mps", 0.03).value),
+            min_command_speed_mps=float(self.declare_parameter(
+                "min_command_speed_mps", 0.02).value),
+            turn_hold_radps=float(self.declare_parameter(
+                "turn_hold_radps", 0.15).value),
             scale_up_rate_per_sec=float(self.declare_parameter(
-                "scale_up_rate_per_sec", 0.8).value),
+                "scale_up_rate_per_sec", 2.0).value),
             scale_down_rate_per_sec=float(self.declare_parameter(
                 "scale_down_rate_per_sec", 1.5).value),
         )
@@ -289,6 +338,9 @@ class TerrainSpeedNode(Node):
         self._last_logged_state = UNKNOWN
         self._last_odom_frame = ""
         self._stale_warned = False
+        self._command_x = 0.0
+        self._command_y = 0.0
+        self._command_at: Optional[float] = None
         self._speed_limit_pub = self.create_publisher(
             SpeedLimit, self._speed_limit_topic, 1)
         self._state_pub = self.create_publisher(String, self._state_topic, 1)
@@ -297,11 +349,22 @@ class TerrainSpeedNode(Node):
             DiagnosticArray, self._diagnostics_topic, 5)
         self.create_subscription(
             Odometry, self._odom_topic, self._on_odom, 10)
+        self.create_subscription(
+            Twist, self._cmd_vel_topic, self._on_command, 10)
         self.create_timer(self._publish_period, self._publish)
         self.get_logger().info(
             f"terrain_speed: {self._odom_topic} -> {self._speed_limit_topic} "
             f"(UP={self._config.uphill_scale:.2f}, FLAT={self._config.flat_scale:.2f}, "
             f"DOWN={self._config.downhill_scale:.2f}, UNKNOWN={self._config.unknown_scale:.2f})")
+
+    def _on_command(self, message: Twist) -> None:
+        x = float(message.linear.x)
+        y = float(message.linear.y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return
+        self._command_x = x
+        self._command_y = y
+        self._command_at = time.monotonic()
 
     def _on_odom(self, message: Odometry) -> None:
         if message.child_frame_id and message.child_frame_id != self._base_frame_id:
@@ -312,9 +375,14 @@ class TerrainSpeedNode(Node):
         q = message.pose.pose.orientation
         quaternion = normalize_quaternion(q.x, q.y, q.z, q.w)
         now = time.monotonic()
+        command_x = command_y = 0.0
+        if (self._command_at is not None
+                and now - self._command_at <= self._config.command_timeout_sec):
+            command_x, command_y = self._command_x, self._command_y
         changed = self._classifier.update(
             now, quaternion, float(message.twist.twist.linear.x),
-            float(message.twist.twist.linear.y))
+            float(message.twist.twist.linear.y), command_x, command_y,
+            float(message.twist.twist.angular.z))
         self._last_odom_frame = message.header.frame_id
         self._stale_warned = False
         if changed or self._classifier.state != self._last_logged_state:
@@ -323,7 +391,8 @@ class TerrainSpeedNode(Node):
                 f"terrain state -> {self._classifier.state}: "
                 f"slope={math.degrees(self._classifier.slope_rad):+.2f} deg, "
                 f"speed={self._classifier.speed:.2f} m/s, "
-                f"scale={self._classifier.scale:.2f}")
+                f"scale={self._classifier.scale:.2f}, "
+                f"dir={self._classifier.direction_source}")
 
     def _publish(self) -> None:
         now = time.monotonic()
@@ -358,8 +427,10 @@ class TerrainSpeedNode(Node):
             KeyValue(key="speed_scale", value=f"{scale:.4f}"),
             KeyValue(key="speed_limit_percent", value=f"{limit.speed_limit:.3f}"),
             KeyValue(key="speed_mps", value=f"{self._classifier.speed:.4f}"),
+            KeyValue(key="command_speed_mps", value=f"{self._classifier.command_speed:.4f}"),
             KeyValue(key="direction_x", value=f"{self._classifier.direction[0]:.6f}"),
             KeyValue(key="direction_y", value=f"{self._classifier.direction[1]:.6f}"),
+            KeyValue(key="direction_source", value=self._classifier.direction_source),
             KeyValue(key="odom_frame", value=self._last_odom_frame),
             KeyValue(key="odom_age_sec", value="missing" if age is None else f"{age:.4f}"),
         ]
