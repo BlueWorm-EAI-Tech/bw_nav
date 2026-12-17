@@ -214,13 +214,14 @@ class TerrainClassifier:
         command_speed = math.hypot(command_x, command_y)
         self._speed = speed
         self._command_speed = command_speed
-        if speed >= self._config.min_motion_speed_mps:
-            self._direction = (linear_x / speed, linear_y / speed)
-            self._direction_source = "odom"
-        elif command_speed >= self._config.min_command_speed_mps:
-            # 轮速低或坡上失速时仍可用控制指令方向识别坡度, 不会卡在 FLAT.
+        if command_speed >= self._config.min_command_speed_mps:
+            # 爬坡时低速滚退/打滑会让里程计瞬时方向反向, 用控制意图方向判断
+            # 坡向, 避免把上坡误判成下坡后进一步压低速度.
             self._direction = (command_x / command_speed, command_y / command_speed)
             self._direction_source = "cmd"
+        elif speed >= self._config.min_motion_speed_mps:
+            self._direction = (linear_x / speed, linear_y / speed)
+            self._direction_source = "odom"
         elif abs(yaw_rate) >= self._config.turn_hold_radps:
             # 原地/低速转向时姿态会混合 roll/pitch, 保持当前状态避免误判.
             self._apply_slew(now)
@@ -230,7 +231,13 @@ class TerrainClassifier:
             self._direction = (1.0, 0.0)
             self._direction_source = "forward"
         else:
+            # 无控制指令且已静止时姿态噪声不应继续刷新坡向状态.
             self._direction_source = "hold"
+            self._candidate = None
+            self._filtered_slope = None
+            self._last_sample_at = None
+            self._apply_slew(now)
+            return False
         slope = slope_along_direction(quaternion, *self._direction)
         self._slope = slope
         dt = 0.0 if self._last_sample_at is None else now - self._last_sample_at
