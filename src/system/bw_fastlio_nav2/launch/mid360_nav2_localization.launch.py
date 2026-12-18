@@ -831,7 +831,7 @@ def _launch_setup(context):
             # consensus to reject the occasional alias.
             "min_score_margin": 0.03,
             "query_timeout_sec": 45.0,
-            "verification_fitness_threshold": 4.0,
+            "verification_fitness_threshold": 80.0,
             "verification_samples": 3,
             "global_consensus_samples": 2,
             "global_consensus_translation_m": 0.50,
