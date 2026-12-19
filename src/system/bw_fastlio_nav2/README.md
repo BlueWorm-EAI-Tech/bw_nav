@@ -34,21 +34,15 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
   --scans-directory maps/pgo_session/Scans \
   --poses maps/pgo_session/optimized_poses_batch.txt \
   --output maps/pgo_session/map_consistent.pcd \
-  --voxel-size 0.05 --min-observations 2 --max-range 60 \
-  --z-min -0.60 --z-max 15.0
+  --voxel-size 0.05 --min-observations 2 --max-range 60
 ```
-
-> `--z-max` must cover the highest scanned structure in the site. The
-> executable default is `2.50`, which clips ceilings and upper structures in
-> high-space sites and can make BBS/NDT relocalization fail. Keep an explicit
-> `--z-min` / `--z-max` matching the accepted baseline when regenerating.
 
 The defaults bake in the settings that were measured to matter on MID360 data:
 
 | option | default | why |
 | --- | --- | --- |
 | `--voxel-size` | `0.05` | 0.15 m bins merge 20 observations each and halve the map's surface resolution; 0.05 cuts plane thickness from 22.8 mm to 11.8 mm (p50) |
-| `--z-min` / `--z-max` | `-0.60` / `2.50` | executable defaults; the 2.50 upper bound drops ceiling returns and upper structures. Override explicitly (for example `--z-max 15.0` at 159i7) to match the accepted map's height range |
+| `--z-min` / `--z-max` | `-0.60` / `2.50` | drops ceiling returns (the ceiling sits at z≈3.1 m) and stray points below the floor; costs ~27% of raw points and changes nothing inside the band |
 | `--min-observations` | `2` | per-voxel count of *distinct keyframes*; on dense data it only trims ~2% of voxels, so it is not the density control |
 | `--normal-voxel-size` | `0.30` | normals are estimated on a coarser grid than the output voxels so each estimate has enough points |
 | `--min-planarity` | `0.55` | `(λ1-λ0)/λ2` gate; cells below it are treated as unconstrained and get weight 1.0 instead of being penalised |
@@ -78,7 +72,7 @@ free cells).  The cleared radius is the footprint's inscribed radius around
 launch time from `std_v6_nav.urdf` / `std_v6.urdf`, the model
 `mid360_nav2_localization.launch.py` feeds to both costmaps.  On top of that
 the nav map groups each object's returns with a 0.10 m disk closing, removes
-isolated blobs below 5 cells, ray-casts free space from the trajectory with a
+isolated blobs below 20 cells, ray-casts free space from the trajectory with a
 4 m geodesic cap, keeps wall-enclosed rooms as unreachable free islands and
 seals every remaining free/unknown boundary with a wall.  The BBS map keeps the
 raw obstacle layer (no clustering, no component filter) and uses a cheap
@@ -93,16 +87,16 @@ ros2 run bw_fastlio_nav2 pcd_to_nav2_map \
   --input maps/pgo_session/map_consistent.pcd \
   --output-prefix maps/nav2/mid360_pgo_csf \
   --poses maps/pgo_session/optimized_poses_batch.txt \
-  --voxel-size 0.05 \
+  --voxel-size 0.08 \
   --cloth-resolution 0.20 --rigidness 3 --iterations 500 \
   --classification-threshold 0.18 --time-step 0.65 \
   --slope-smoothing false \
-  --min-height 0.10 --max-height 1.80 \
+  --min-height 0.25 --max-height 1.80 \
   --ground-reference-radius 0.75 --ground-reference-neighbors 5 \
-  --outlier-radius 0.20 --outlier-min-neighbors 3 \
+  --outlier-radius 0.20 --outlier-min-neighbors 6 \
   --resolution 0.05 --padding 1 --occupied-radius 0 \
   --min-obstacle-neighbors 2 --wall-bridge-length 0 \
-  --obstacle-cluster-radius 0.10 --min-obstacle-component-cells 5 \
+  --obstacle-cluster-radius 0.10 --min-obstacle-component-cells 20 \
   --carve-trajectory-radius 0.231 \
   --free-radius 0.4 --free-mode raycast --free-max-range 40 \
   --free-max-offset 4 --free-islands enclosed \
@@ -124,9 +118,10 @@ it disabled for a mostly level indoor floor. Each off-ground point is compared
 with nearby CSF ground before the `min-height`/`max-height` obstacle window is
 applied.
 
-The offline default starts static obstacles at `0.10 m` above the local CSF
-terrain so 60 cm snow cones and low 60-80 cm site fences remain in the map.
-Patchwork++ online ground handling uses its own dynamic threshold.
+The offline default starts static obstacles at `0.25 m` above the local CSF
+terrain to keep floor residue out of the permanent map. Objects below that
+height are still handled online by Patchwork++, whose dynamic threshold remains
+`0.10 m`.
 
 ### FreeDOM cleanup for both NDT and PGM
 
@@ -193,9 +188,11 @@ In the existing MID360 launch, `controller_mode` defaults to `minco`, which sele
 
 The self-filter uses each selected URDF link's collision mesh, not the whole navigation footprint. It performs containment-only filtering and preserves every surviving PointCloud2 record, fields and acquisition header. Missing acquisition-time collision TF stops output rather than using an old arm pose. Pro V3 feedback is sampled when `/nav2_odom` advances and is stamped in its LiDAR domain, provided feedback was received within 200 ms. This is bounded receive-time posture alignment, not per-beam arm sensing; calibration, feedback signs/zero and actual motion latency must still be validated. No observations or free rays are fabricated. See the [mapper contract](../../plugins/esdf_rogmap/README.md).
 
+The navigation and RadarStopZone hull is the URDF collision convex hull with links matching `footprint_exclude_links` omitted. The default excludes the Pro arm chains (`L_Shoulder*`, `L_Elbow*`, `L_Wrist*`, `L_Hand*` and the matching `R_*` names), so the folded arms do not add the long forward extension seen in Foxglove. `costmap_footprint_padding` stays `0.0`; no extra footprint extension is added. The self-filter still uses the complete URDF collision links; pass `footprint_exclude_links:=` to include the arms again.
+
 ESDF adds the obstacle-distance objective and its gradient to the existing MINCO fit, and an effective distance threshold to trajectory validation. Normal MINCO uses the distance field alone; it does not require an observed-free cell from the visibility grid or perform an ESDF check on every velocity arc. The original local Costmap footprint and arc guard is unchanged. ControllerServer remains the normal velocity owner; MINCO-specific single- and multi-goal trees use the ported `EsdfForwardRecovery` instead of reverse/spin and still consume the paired visibility grid. Recovery uses a separate stamped lease into the relay, not the legacy escape topic. The relay requires an explicit motion enable for the new mode. Hardware brake, transport timing, and coverage still require verification before driving.
 
-Add `foxglove:=true` to the usual launch arguments to expose the bridge on `0.0.0.0:8765` (`ws://127.0.0.1:8765` locally or `ws://<robot-ip>:8765` over the LAN). The terminal reports the installed [layout](config/mid360_nav2.foxglove.json) path. Use that layout in the existing Foxglove Desktop session: ROGMap shows `/esdf_work/viz/occupied_voxels`, and ESDF uses the float `distance_m` field on `/esdf_work/viz/esdf`. Both local views use `camera_init` and follow the robot position. No desktop process, login profile, or motion gate depends on the viewer.
+Add `foxglove:=true` to the usual launch arguments to expose the bridge at `ws://127.0.0.1:8765`. The terminal reports the installed [layout](config/mid360_nav2.foxglove.json) path. Use that layout in the existing Foxglove Desktop session: ROGMap shows `/esdf_work/viz/occupied_voxels`, and ESDF uses the float `distance_m` field on `/esdf_work/viz/esdf`. Both local views use `camera_init` and follow the robot position. No desktop process, login profile, or motion gate depends on the viewer.
 
 For full-body Mantis V3, `v3_arm_preset:=true` seeds both arms' outgoing `q_pos[0..7]` from the configured startup pose; the default is `false`. The preset does not request arm enable, change the precharge or watchdog, or copy feedback status bits, velocities or torques into commands. Valid incoming arm and gripper commands take precedence. With the Pro 2.0 URDF, the display reads `/<robot_serial>/joint_states_fdb_V3` through a read-only adapter for `robot_state_publisher`; it does not drive the robot or replace FAST-LIO pose. The adapter uses the protocol-to-URDF axis signs and a configurable `pelvis_zero_mm` (default `-100.0`) for the linear lift. The Pro model has no rotary waist joint, and unmeasured ear joints are shown at zero.
 
@@ -230,7 +227,7 @@ The first run must remain disarmed:
 source install/setup.zsh
 ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
   enable_motion:=false \
-  body_to_base_x:=-0.1 body_to_base_y:=0.0 body_to_base_z:=-0.35 \
+  body_to_base_x:=-0.111 body_to_base_y:=-0.023 body_to_base_z:=-0.18 \
   body_to_base_roll:=0.0 body_to_base_pitch:=0.0 \
   body_to_base_yaw:=0.0
 ```
@@ -243,10 +240,12 @@ map for Nav2 and BBS global search, and FAST-LIO for the live
 map -> camera_init -> body -> base_footprint
 ```
 
-The measured sensor pose is `base_footprint -> body = (0.10, 0.0, 0.35) m`.
-The sensor and chassis axes are aligned: `+X` forward, `+Y` left and `+Z` up.
-The inverse TF is therefore
-`body -> base_footprint = (-0.10, 0.0, -0.35) m` with `yaw=0`.
+The measured lidar pose is about `(0.10, 0.0, 0.34) m` relative to the
+`base_footprint` frame origin and the floor. The lidar is `0.04412 m` above the
+FAST-LIO `body` (IMU) frame. The inverse TF is
+`body -> base_footprint = (-0.111, -0.023, -0.18) m` with `yaw=0`; the vertical
+offset was raised from `-0.193` to `-0.18` to better align the Pro arm collision
+meshes for self-filtering without exposing the forearm underside.
 
 FAST-LIO publishes pose-only `/Odometry`; its twist is zero. The
 `fastlio_planar_odom` node composes the sensor extrinsic, differentiates the
