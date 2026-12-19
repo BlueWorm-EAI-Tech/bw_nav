@@ -266,9 +266,17 @@ still forces a zero command. Pass `velocity_passthrough:=false` to restore the
 shaping chain.
 
 Use RViz **2D Pose Estimate** for a known initial pose. With
-`auto_relocalization:=true`, startup can also use BBS coarse search followed by
-3D NDT scoring; verified poses are saved and checked against the PCD hash before
-reuse. Lost tracking raises a guarded global relocalization request.
+`auto_relocalization:=true`, startup uses BBS coarse search followed by 3D NDT
+scoring; verified poses are saved and checked against the PCD hash before reuse.
+The direct launch defaults `g2_startup_max_candidate_fitness:=2.5` (matching
+`sdk-control`), because a `1.0` gate rejected the 159i7 startup candidate whose
+mean squared NDT fitness was about `1.46` (`no candidate passed BBS/fitness
+quality gates`) and fell back to `manual_pose_required` after 8 attempts. Pass
+`publish_start_pose:=false` when auto relocalization is enabled so no separate
+start seed is injected. A successful startup reports
+`{"state":"active","reason":"tracking","source":"global"}` and publishes the
+`map -> camera_init` transform after the multi-scan consensus passes. Lost
+tracking raises a guarded global relocalization request.
 
 Check the stationary system before enabling chassis output:
 

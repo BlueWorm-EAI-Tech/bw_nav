@@ -811,9 +811,10 @@ def _launch_setup(context):
             # 0.4 rejected every candidate in the 2026-11-12 bag: the correct
             # pose's NDT fitness was 0.44-0.65 (and 0.58-0.93 on raw Livox
             # frames), so startup stopped with "no candidate passed
-            # BBS/fitness quality gates" on all 8 attempts.  1.0 still rejects
-            # the 1.0-3.8 fitness aliases and leaves the NDT ratio gate and
-            # multi-scan consensus to disambiguate.
+            # BBS/fitness quality gates" on all 8 attempts.  1.0 then rejected
+            # the 2026-12-19 159i7 startup candidate (top fitness 1.458,
+            # score 0.635, bbs_score 0.817); 2.5 accepts that pose while the
+            # NDT ratio gate and two-sample consensus still reject aliases.
             "max_candidate_registration_fitness": ParameterValue(
                 LaunchConfiguration("g2_startup_max_candidate_fitness"), value_type=float
             ),
@@ -1318,7 +1319,7 @@ def generate_launch_description():
             description="Global NDT candidate target crop in meters; 0 uses the full map.",
         ),
         DeclareLaunchArgument(
-            "g2_startup_max_candidate_fitness", default_value="1.0",
+            "g2_startup_max_candidate_fitness", default_value="2.5",
             description="Maximum G2 NDT candidate mean squared distance at startup (m^2).",
         ),
         DeclareLaunchArgument("g2_bbs_local_candidates", default_value="0"),
