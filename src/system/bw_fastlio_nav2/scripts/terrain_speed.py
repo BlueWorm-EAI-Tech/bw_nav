@@ -57,10 +57,10 @@ def slope_along_direction(quaternion: tuple, dx: float, dy: float) -> float:
 @dataclass(frozen=True)
 class TerrainConfig:
     uphill_scale: float = 1.0
-    # max_linear_speed=0.70 时保持实际速度: 平地 0.51, 下坡 0.27, 未知 0.48 m/s.
-    flat_scale: float = 0.7286
-    downhill_scale: float = 0.3857
-    unknown_scale: float = 0.6857
+    # 平地直接跟随导航目标速度; 下坡和未知仍保留保守比例.
+    flat_scale: float = 1.0
+    downhill_scale: float = 1.0
+    unknown_scale: float = 1.0
     # 参考 bw_slam 的 0.03 rad 上坡门限; 采用沿运动方向的有符号坡度, 不沿用其原始 pitch 符号假设.
     uphill_enter_rad: float = 0.030       # ~1.7 deg: 坡底刚开始抬头就获得上坡速度余量
     uphill_exit_rad: float = 0.018        # ~1.0 deg
@@ -310,11 +310,11 @@ class TerrainSpeedNode(Node):
             uphill_scale=float(self.declare_parameter(
                 "uphill_speed_scale", 1.0).value),
             flat_scale=float(self.declare_parameter(
-                "flat_speed_scale", 0.7286).value),
+                "flat_speed_scale", 1.0).value),
             downhill_scale=float(self.declare_parameter(
-                "downhill_speed_scale", 0.3857).value),
+                "downhill_speed_scale", 1.0).value),
             unknown_scale=float(self.declare_parameter(
-                "unknown_speed_scale", 0.6857).value),
+                "unknown_speed_scale", 1.0).value),
             uphill_enter_rad=float(self.declare_parameter(
                 "uphill_slope_enter_rad", 0.030).value),
             uphill_exit_rad=float(self.declare_parameter(

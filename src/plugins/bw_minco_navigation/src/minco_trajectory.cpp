@@ -176,16 +176,9 @@ Knots makeKnots(const Points & path, bool shoulders, bool refine)
         result.adjustment.push_back(a);
         result.edge.push_back(i);
       };
-    // Keep interior freedom even on a straight guide, where corner rounding has no
-    // direction. Retain a small number of additional anchors within the existing cap.
-    if (refine && !shoulder[i] && !shoulder[i + 1] && length >= 0.14) {
-      const auto spans = std::max(2, static_cast<int>(std::ceil(length / 0.65)));
-      if (result.edge.size() + path.size() - i - 1 + spans - 1 <= max_segments) {
-        for (int j = 1; j < spans; ++j) {
-          add(path[i] + (static_cast<double>(j) / spans) * delta, Point::Zero());
-        }
-      }
-    }
+    // Straight spans need no extra interior knots. Subdividing them forces one
+    // global certify() dilation for the short endpoint acceleration, which caps
+    // the whole route near the old speed regardless of max_linear_speed.
     if (shoulder[i] && length >= 0.21) {
       add(path[i] + delta * std::min(0.26, 0.19 / length), Point::Zero());
     }
