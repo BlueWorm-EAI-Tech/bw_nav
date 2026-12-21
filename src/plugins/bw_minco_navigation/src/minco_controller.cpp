@@ -1096,7 +1096,9 @@ private:
           points = std::move(prefix.points);
         }
         try {
-          result.trajectory = MincoTrajectory::fit(points, std::min(0.17, vmax), vmax, amax, wmax,
+          // Cruise follows max_linear_speed. The old hard-coded 0.17 m/s cap
+          // made larger configured limits ineffective.
+          result.trajectory = MincoTrajectory::fit(points, vmax, vmax, amax, wmax,
             field.get(), penalty);
         } catch (const std::runtime_error &) {
           if (!field) {
