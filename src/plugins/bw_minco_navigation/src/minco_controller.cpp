@@ -301,7 +301,7 @@ public:
     wmax_ = parameter(node, prefix + "max_angular_speed", 0.55);
     amax_ = parameter(node, prefix + "max_linear_accel", 0.45);
     awmax_ = parameter(node, prefix + "max_angular_accel", 1.0);
-    dock_speed_ = parameter(node, prefix + "terminal_speed", 0.10);
+    dock_speed_ = parameter(node, prefix + "terminal_speed", 0.35);
     dock_timeout_ = parameter(node, prefix + "terminal_timeout", 15.0);
     dock_radius_ = parameter(node, prefix + "terminal_radius", TerminalControl::radius_m);
     if (dock_radius_ > TerminalControl::radius_m) {
@@ -497,7 +497,7 @@ public:
       reject("robot off reference geometry");
     }
     const bool dock_phase = phase_ == Phase::dock;
-    double linear_cap = dock_phase ? std::min({dock_speed_, vmax_, 0.10}) : vmax_;
+    double linear_cap = dock_phase ? std::min({dock_speed_, vmax_, 0.35}) : vmax_;
     double angular_cap = dock_phase ? std::min(wmax_, 0.30) : wmax_;
     // 末端对位已限制到低速, 不再叠加地形限速, 避免无法完成 5cm 对位.
     if (!dock_phase && speed_limit_ != nav2_costmap_2d::NO_SPEED_LIMIT) {
