@@ -79,8 +79,6 @@ controller_server:
     FollowPath:
       # Used only by MincoController; RPP does not read this parameter.
       smooth_pose: false
-      # MINCO normal forward speed limit (m/s), also used as the fit cruise speed.
-      max_linear_speed: 0.40
       # 控制器换成 Regulated Pure Pursuit（纯追踪）。为什么从 MPPI 换过来：
       # 14:37 的包里，车头最后停在 -10.7°，而它面前 0.6 m 处的路径方向是 -47°，
       # 也就是它对准的是路径开头那 10 cm 的"回弯段"（-9°），而不是路径本身。
