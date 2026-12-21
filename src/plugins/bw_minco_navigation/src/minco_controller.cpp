@@ -275,6 +275,50 @@ struct PlanResult
   std::string failure;
   bool partial{};
 };
+
+struct HandoffResult
+{
+  std::optional<MincoTrajectory> trajectory;
+  // Time on the pre-fitted lead-in that corresponds to the handoff pose.
+  double start_time{};
+  double fit_ms{};
+  std::size_t next_waypoint{};
+  std::int64_t field_evaluation{};
+  bool partial{};
+  std::string failure;
+};
+
+// Return the first guide vertex after the projection of p on the already
+// traversed part of the guide.  The prefix fit only covered guide vertices up
+// to index next_waypoint_-1; the projected handoff point lies on one of those
+// segments, so the continuation must start with the following vertex.
+std::pair<std::size_t, double> nearestGuideSuffix(
+  const Path & guide, const Eigen::Vector2d & p, std::size_t max_segment)
+{
+  const std::size_t count = guide.poses.size();
+  if (count < 2) {
+    return {count, std::numeric_limits<double>::infinity()};
+  }
+  max_segment = std::min(max_segment, count - 2);
+  std::size_t best = 0;
+  double best_distance = std::numeric_limits<double>::infinity();
+  for (std::size_t j = 0; j <= max_segment; ++j) {
+    const auto & a = guide.poses[j].pose.position;
+    const auto & b = guide.poses[j + 1].pose.position;
+    const Eigen::Vector2d a2(a.x, a.y);
+    const Eigen::Vector2d b2(b.x, b.y);
+    const Eigen::Vector2d chord = b2 - a2;
+    const double squared = chord.squaredNorm();
+    const double u = squared > 1e-12 ?
+      std::clamp((p - a2).dot(chord) / squared, 0.0, 1.0) : 0.0;
+    const double distance = (p - (a2 + u * chord)).norm();
+    if (distance < best_distance) {
+      best_distance = distance;
+      best = j;
+    }
+  }
+  return {best + 1, best_distance};
+}
 }  // namespace
 
 class MincoController : public nav2_core::Controller
@@ -392,6 +436,10 @@ public:
       future_.wait();
       future_ = {};
     }
+    if (handoff_future_.valid()) {
+      handoff_future_.wait();
+      handoff_future_ = {};
+    }
     field_sub_.reset();
     esdf_.reset();
     guide_pub_.reset();
@@ -478,6 +526,9 @@ public:
         return output;
       }
     }
+    if (phase_ == Phase::track) {
+      pollHandoff(tick_start);
+    }
     const double xy_tol = positionTolerance(goal_checker);
     // Track the original coherent local-frame trajectory. Use Nav2's stamped
     // path endpoint for entry and terminal feedback, not the fit-time snapshot.
@@ -522,6 +573,12 @@ public:
         }
       }
       if (phase_ == Phase::track) {
+        if (!handoff_future_.valid() && partial_) {
+          const auto handoff_field = freshEsdf();
+          if (handoff_field) {
+            scheduleHandoff(handoff_field);
+          }
+        }
         const auto s = trajectory_->sample(progress_);
         const double theta = trajectory_->heading(progress_, state.z());
         const Eigen::Vector2d direction(std::cos(theta), std::sin(theta));
@@ -697,6 +754,7 @@ private:
 
   void arm(Path source)
   {
+    clearHandoff();
     // Invalidate before any operation that can throw, so an old path cannot resume.
     source_ = Path{};
     ++generation_;
@@ -754,6 +812,201 @@ private:
   EsdfGrid::Ptr freshEsdf()
   {
     return esdf_ ? esdf_->fresh(clock_->now().nanoseconds(), SteadyClock::now(), esdf_timeout_ns_) : nullptr;
+  }
+
+  void clearHandoff()
+  {
+    if (handoff_future_.valid()) {
+      handoff_future_.wait();
+      handoff_future_ = {};
+    }
+    handoff_generation_ = 0;
+    handoff_switch_progress_ = 0.0;
+  }
+
+  // Pre-fit the next ESDF prefix while the current prefix still has about one
+  // second left.  The new trajectory starts from a lead-in point behind the
+  // current motion, so we can enter it at the handoff pose with the current
+  // speed instead of braking to rest.  Every candidate is a normal, fully
+  // certified MINCO fit against the freshest ESDF; no field enlargement.
+  void scheduleHandoff(const EsdfGrid::Ptr & field)
+  {
+    if (!field || !trajectory_ || !partial_ || handoff_future_.valid() ||
+      guide_.poses.size() < 2 || next_waypoint_ == 0)
+    {
+      return;
+    }
+    const double remaining = trajectory_->duration() - progress_;
+    if (remaining > 2.2 || remaining < 0.20) {
+      return;
+    }
+    const double lead = std::clamp(remaining - 1.10, 0.10, 0.50);
+    const double switch_at = progress_ + lead;
+    if (switch_at >= trajectory_->duration() - 0.02) {
+      return;
+    }
+    const auto handoff = trajectory_->sample(switch_at);
+    const double desired_speed = handoff.velocity.norm();
+    if (!(desired_speed > 0.08)) {
+      RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000,
+        "handoff skipped: speed %.3f at remaining %.2f", desired_speed, remaining);
+      return;
+    }
+    const Eigen::Vector2d point = handoff.position;
+    const Eigen::Vector2d direction = handoff.velocity / desired_speed;
+    const std::size_t count = guide_.poses.size();
+    const std::size_t limit = std::min(next_waypoint_ - 1, count - 2);
+    const auto [base, path_distance] = nearestGuideSuffix(guide_, point, limit);
+    if (base >= count || !(path_distance < 0.35)) {
+      RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000,
+        "handoff skipped: projection base=%zu distance=%.3f limit=%zu next=%zu",
+        base, path_distance, limit, next_waypoint_);
+      return;
+    }
+    std::vector<Eigen::Vector2d> suffix;
+    suffix.reserve(count - base);
+    for (std::size_t i = base; i < count; ++i) {
+      suffix.emplace_back(guide_.poses[i].pose.position.x, guide_.poses[i].pose.position.y);
+    }
+    if (suffix.empty()) {
+      return;
+    }
+    handoff_generation_ = generation_;
+    handoff_switch_progress_ = switch_at;
+    RCLCPP_INFO(logger_,
+      "handoff scheduled: remaining=%.2f switch_at=%.2f desired=%.2f base=%zu",
+      remaining, switch_at, desired_speed, base);
+    handoff_future_ = std::async(std::launch::async,
+      [point, direction, desired_speed, suffix = std::move(suffix), base, field,
+        penalty = esdf_penalty_, vmax = vmax_, amax = amax_, wmax = wmax_]() mutable {
+        const auto start = SteadyClock::now();
+        HandoffResult result;
+        result.field_evaluation = field->evaluation();
+        int fitted = 0;
+        int position_ok = 0;
+        int angle_ok = 0;
+        static constexpr double offsets[] = {0.15, 0.30, 0.50, 0.75, 1.00, 1.30, 1.60};
+        double best_score = std::numeric_limits<double>::infinity();
+        for (const double offset : offsets) {
+          std::vector<Eigen::Vector2d> points;
+          points.reserve(suffix.size() + 2);
+          points.push_back(point - offset * direction);
+          points.push_back(point);
+          points.insert(points.end(), suffix.begin(), suffix.end());
+          const auto prefix = esdfGuidePrefix(*field, points);
+          if (prefix.points.empty() || prefix.next < 2) {
+            continue;
+          }
+          std::optional<MincoTrajectory> candidate;
+          try {
+            candidate = MincoTrajectory::fit(prefix.points, vmax, vmax, amax, wmax,
+              field.get(), penalty);
+          } catch (const std::exception &) {
+            continue;
+          }
+          ++fitted;
+          const double duration = candidate->duration();
+          double when = 0.0;
+          double closest = std::numeric_limits<double>::infinity();
+          for (double t = 0.0; t <= duration + 1e-9; t += 0.02) {
+            const double t_clamped = std::min(t, duration);
+            const double distance =
+              (candidate->sample(t_clamped).position - point).norm();
+            if (distance < closest) {
+              closest = distance;
+              when = t_clamped;
+            }
+          }
+          const double begin = std::max(0.0, when - 0.02);
+          for (int k = 0; k <= 20; ++k) {
+            const double t = std::min(duration, begin + 0.002 * k);
+            const double distance = (candidate->sample(t).position - point).norm();
+            if (distance < closest) {
+              closest = distance;
+              when = t;
+            }
+          }
+          if (!(closest < 0.12) || when >= duration - 0.03) {
+            continue;
+          }
+          ++position_ok;
+          const auto sample = candidate->sample(when);
+          const double speed = sample.velocity.norm();
+          if (!(speed > 0.03)) {
+            continue;
+          }
+          const double angle = std::acos(std::clamp(
+            sample.velocity.dot(direction) / speed, -1.0, 1.0));
+          if (!(angle < 0.45)) {
+            continue;
+          }
+          ++angle_ok;
+          const double score = std::abs(speed - desired_speed) +
+            0.40 * angle + 0.50 * closest;
+          if (score < best_score) {
+            best_score = score;
+            result.start_time = when;
+            result.next_waypoint = base + prefix.next - 2;
+            result.partial = prefix.next < points.size();
+            result.trajectory = std::move(candidate);
+          }
+        }
+        if (!result.trajectory) {
+          result.failure = "no_velocity_matched_continuation (fitted=" +
+            std::to_string(fitted) + " position=" + std::to_string(position_ok) +
+            " angle=" + std::to_string(angle_ok) + ")";
+        }
+        result.fit_ms = Seconds(SteadyClock::now() - start).count() * 1000.0;
+        return result;
+      });
+  }
+
+  void pollHandoff(SteadyClock::time_point tick_start)
+  {
+    if (!handoff_future_.valid() || phase_ != Phase::track) {
+      return;
+    }
+    if (handoff_generation_ != generation_) {
+      if (handoff_future_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        handoff_future_ = {};
+      }
+      return;
+    }
+    if (handoff_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready ||
+      progress_ < handoff_switch_progress_)
+    {
+      return;
+    }
+    auto result = handoff_future_.get();
+    handoff_future_ = {};
+    if (!result.trajectory) {
+      RCLCPP_WARN(logger_, "handoff fit failed: %s", result.failure.c_str());
+      return;
+    }
+    const double overrun = std::max(0.0, progress_ - handoff_switch_progress_);
+    const double next_progress = std::min(result.trajectory->duration(),
+      result.start_time + overrun);
+    if (esdf_) {
+      const auto latest = freshEsdf();
+      if (latest && !result.trajectory->esdfClear(*latest, next_progress,
+        result.trajectory->duration(), esdf_penalty_.min_clearance))
+      {
+        RCLCPP_WARN(logger_, "handoff result rejected by fresh ESDF");
+        return;
+      }
+    }
+    trajectory_ = std::move(result.trajectory);
+    partial_ = result.partial;
+    next_waypoint_ = result.next_waypoint;
+    progress_ = next_progress;
+    fit_ms_ = result.fit_ms;
+    esdf_reference_issue_ = nullptr;
+    esdf_recheck_at_ = tick_start + std::chrono::milliseconds(200);
+    phase_ = Phase::track;
+    RCLCPP_INFO(logger_,
+      "handoff switched: start_time=%.2f progress=%.2f duration=%.2f partial=%s",
+      result.start_time, progress_, trajectory_->duration(), partial_ ? "true" : "false");
+    publishReference();
   }
 
   void pollFit(const Pose2 & state, const EsdfGrid::Ptr & field)
@@ -1069,6 +1322,9 @@ private:
   std::size_t next_waypoint_{1};
   bool partial_{};
   std::future<PlanResult> future_;
+  std::future<HandoffResult> handoff_future_;
+  std::uint64_t handoff_generation_{};
+  double handoff_switch_progress_{};
   std::optional<MincoTrajectory> trajectory_;
   Trajectory::ConstSharedPtr debug_reference_;
   Path source_, guide_;
