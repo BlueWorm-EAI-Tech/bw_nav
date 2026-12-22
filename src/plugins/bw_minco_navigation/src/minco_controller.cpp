@@ -489,7 +489,7 @@ public:
     const Eigen::Vector2d error = goal.head<2>() - raw_state.head<2>();
     const double distance = error.norm();
     const double yaw_error = wrap(goal.z() - raw_state.z());
-    const double yaw_tol = yawTolerance();
+    const double yaw_tol = yawTolerance(goal_checker);
     const double c = std::cos(raw_state.z()), sn = std::sin(raw_state.z());
     error_body_ = Eigen::Vector2d(c * error.x() + sn * error.y(), -sn * error.x() + c * error.y());
     if (phase_ != Phase::dock && !partial_ && distance <= dock_radius_) {
@@ -924,8 +924,13 @@ private:
     return 0.10;
   }
 
-  double yawTolerance() const
+  double yawTolerance(nav2_core::GoalChecker * checker) const
   {
+    geometry_msgs::msg::Pose p;
+    Twist v;
+    if (checker && checker->getTolerances(p, v) && positive(v.angular.z)) {
+      return v.angular.z;
+    }
     rclcpp::Parameter tolerance;
     if (const auto node = node_.lock(); node &&
       node->get_parameter("goal_checker.yaw_goal_tolerance", tolerance) &&
