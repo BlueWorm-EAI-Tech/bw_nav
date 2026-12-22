@@ -56,19 +56,21 @@ public:
   Eigen::Vector3d step(
     const Eigen::Vector3d & raw, const Eigen::Vector3d & feedback,
     const Eigen::Vector3d & goal, double xy_tol, double yaw_tol, double dt,
-    double linear_cap, double angular_cap, bool yaw_settled = true)
+    double linear_cap, double angular_cap, bool yaw_settled = true,
+    double allowed_radius = radius_m)
   {
     if (!raw.allFinite() || !feedback.allFinite() || !goal.allFinite() ||
       !std::isfinite(xy_tol) || xy_tol < 0.0 || !std::isfinite(yaw_tol) || yaw_tol < 0.0 ||
       !std::isfinite(dt) || dt <= 0.0 || !std::isfinite(linear_cap) || linear_cap < 0.0 ||
-      !std::isfinite(angular_cap) || angular_cap < 0.0)
+      !std::isfinite(angular_cap) || angular_cap < 0.0 ||
+      !std::isfinite(allowed_radius) || allowed_radius < 0.0)
     {
       return Eigen::Vector3d::Zero();
     }
 
     const Eigen::Vector2d raw_error = goal.head<2>() - raw.head<2>();
     const double raw_distance = std::hypot(raw_error.x(), raw_error.y());
-    if (raw_distance > radius_m) {
+    if (raw_distance > allowed_radius) {
       return Eigen::Vector3d::Zero();
     }
 

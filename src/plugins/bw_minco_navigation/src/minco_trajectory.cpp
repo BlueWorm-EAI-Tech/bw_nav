@@ -403,7 +403,12 @@ bool esdfSegmentClear(const Controls<N> & position, const Controls<V> & velocity
   for (int i = 0; i <= intervals; ++i) {
     const double u = from + (to - from) * i / intervals;
     const auto q = field.query(start + evaluate(position, u));
-    if (!q || !(q->distance > min_clearance)) {
+    if (!q) {
+      // 滚动 ESDF 只覆盖当前有效域; 域外路段不截断引导, 仍由局部代价图
+      // 足迹与运动弧守卫在每周期控制中检查.
+      continue;
+    }
+    if (!(q->distance > min_clearance)) {
       return false;
     }
   }
@@ -446,7 +451,8 @@ bool esdfObjective(const EsdfGrid & field, const EsdfPenalty & penalty, const Po
       const double u = static_cast<double>(j) / nodes;
       const auto q = field.query(origin + p[i] + evaluate(piece.p, u));
       if (!q) {
-        return false;
+        // 当前滚动 ESDF 域外没有距离/梯度; 跳过该采样点, 不用域外数据伪造惩罚.
+        continue;
       }
       const auto [hinge, slope] = marginHinge(penalty.margin - q->distance);
       const double w = penalty.weight * t * (j == 0 || j == nodes ? 0.5 : 1.0) / nodes;

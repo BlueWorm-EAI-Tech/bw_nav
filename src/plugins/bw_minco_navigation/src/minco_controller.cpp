@@ -307,10 +307,14 @@ public:
     if (dock_radius_ > TerminalControl::radius_m) {
       throw PlannerException("MINCO terminal_radius cannot exceed 0.20 m");
     }
+    dock_recovery_radius_ = parameter(node, prefix + "terminal_recovery_radius", 0.35);
+    if (dock_recovery_radius_ < dock_radius_ || dock_recovery_radius_ > 0.50) {
+      throw PlannerException("MINCO terminal_recovery_radius must be in [terminal_radius, 0.50] m");
+    }
     frequency_ = parameter(node, "controller_frequency", 10.0);
     for (const auto x : {pending_timeout_, rearm_timeout_, pose_timeout_, transform_timeout_,
       collision_horizon_, tracking_limit_, vmax_, wmax_, amax_, awmax_, dock_speed_,
-      dock_timeout_, dock_radius_, frequency_})
+      dock_timeout_, dock_radius_, dock_recovery_radius_, frequency_})
     {
       if (!positive(x)) {
         throw PlannerException("MINCO limits and timeouts must be positive finite numbers");
@@ -564,8 +568,10 @@ public:
           candidate.z() = u.y();
         }
       } else if (phase_ == Phase::dock) {
-        if (distance > dock_radius_) {
-          reject("robot outside terminal radius; differential replan required");
+        // 进入 dock 仍限制在 terminal_radius; 原地转向会造成少量位置漂移,
+        // 允许在 recovery_radius 内继续完成对位, 超出后才交回 Nav2 重规划.
+        if (distance > dock_recovery_radius_) {
+          reject("robot outside terminal recovery radius; differential replan required");
         }
         if (dock_elapsed_ > dock_timeout_) {
           reject("terminal correction timed out");
@@ -584,7 +590,7 @@ public:
           const bool yaw_moving = !std::isfinite(velocity.angular.z) ||
             std::abs(velocity.angular.z) > 0.08;
           candidate = terminal_control_.step(raw_state, state, goal, xy_tol, yaw_tol, dt_,
-            linear_cap, angular_cap, !yaw_moving);
+            linear_cap, angular_cap, !yaw_moving, dock_recovery_radius_);
         }
       }
     } catch (const PlannerException &) {
@@ -849,14 +855,14 @@ private:
       }
       if (!direct) {
         if (field) {
-          auto prefix = esdfGuidePrefix(*field, points);
-          result.partial = prefix.next < points.size();
-          if (prefix.points.empty()) {
+          // 滚动 ESDF 只对当前有效域内轨迹约束; 域外路段保留完整引导并交给
+          // 局部代价图足迹守卫, 不再在有效域边界刹停后重建轨迹.
+          if (!field->contains(points.front())) {
             result.failure = "guide_has_no_prefix_inside_esdf";
             return result;
           }
-          result.next_waypoint = next + prefix.next - 1;
-          points = std::move(prefix.points);
+          result.partial = false;
+          result.next_waypoint = next;
         }
         try {
           // Cruise follows max_linear_speed. The old hard-coded 0.17 m/s cap
@@ -1110,7 +1116,8 @@ private:
   static constexpr int horizon_ = 12;
   double pending_timeout_{}, rearm_timeout_{}, pose_timeout_{}, transform_timeout_{};
   double vmax_{}, wmax_{}, amax_{}, awmax_{}, tracking_limit_{}, collision_horizon_{};
-  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, frequency_{}, dt_{}, fit_ms_{};
+  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, dock_recovery_radius_{};
+  double frequency_{}, dt_{}, fit_ms_{};
   double progress_{}, dock_elapsed_{}, speed_limit_{nav2_costmap_2d::NO_SPEED_LIMIT};
 };
 }  // namespace bw_minco_navigation
