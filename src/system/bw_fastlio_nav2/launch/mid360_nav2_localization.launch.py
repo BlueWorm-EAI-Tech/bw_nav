@@ -546,6 +546,7 @@ def _launch_setup(context):
                 # map every second, stalling LiDAR callbacks on Jetson.
                 "publish.map_en": False,
                 "publish.path_en": False,
+                "publish.planar_pose_en": True,
                 "pcd_save.pcd_save_en": False,
             },
         ],

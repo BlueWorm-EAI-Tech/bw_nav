@@ -98,6 +98,7 @@ int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudVal
 bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
+bool   planar_pose_en = false;
 bool    is_first_lidar = true;
 
 vector<vector<int>>  pointSearchInd_surf; 
@@ -656,12 +657,24 @@ void set_posestamp(T & out)
 {
     out.pose.position.x = state_point.pos(0);
     out.pose.position.y = state_point.pos(1);
-    out.pose.position.z = state_point.pos(2);
-    out.pose.orientation.x = geoQuat.x;
-    out.pose.orientation.y = geoQuat.y;
-    out.pose.orientation.z = geoQuat.z;
-    out.pose.orientation.w = geoQuat.w;
-    
+    if (planar_pose_en) {
+        // 二维导航输出: 丢弃 FAST-LIO 的高度与俯仰/横滚累计漂移, 只保留
+        // x/y/yaw, 避免 camera_init 平面相对地图升高或倾斜.
+        out.pose.position.z = 0.0;
+        const double yaw = std::atan2(
+            2.0 * (geoQuat.w * geoQuat.z + geoQuat.x * geoQuat.y),
+            1.0 - 2.0 * (geoQuat.y * geoQuat.y + geoQuat.z * geoQuat.z));
+        out.pose.orientation.x = 0.0;
+        out.pose.orientation.y = 0.0;
+        out.pose.orientation.z = std::sin(0.5 * yaw);
+        out.pose.orientation.w = std::cos(0.5 * yaw);
+    } else {
+        out.pose.position.z = state_point.pos(2);
+        out.pose.orientation.x = geoQuat.x;
+        out.pose.orientation.y = geoQuat.y;
+        out.pose.orientation.z = geoQuat.z;
+        out.pose.orientation.w = geoQuat.w;
+    }
 }
 
 void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped, std::unique_ptr<tf2_ros::TransformBroadcaster> & tf_br)
@@ -843,6 +856,7 @@ public:
         this->declare_parameter<bool>("publish.scan_publish_en", true);
         this->declare_parameter<bool>("publish.dense_publish_en", true);
         this->declare_parameter<bool>("publish.scan_bodyframe_pub_en", true);
+        this->declare_parameter<bool>("publish.planar_pose_en", false);
         this->declare_parameter<int>("max_iteration", 4);
         this->declare_parameter<string>("map_file_path", "");
         this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
@@ -879,6 +893,7 @@ public:
         this->get_parameter_or<bool>("publish.scan_publish_en", scan_pub_en, true);
         this->get_parameter_or<bool>("publish.dense_publish_en", dense_pub_en, true);
         this->get_parameter_or<bool>("publish.scan_bodyframe_pub_en", scan_body_pub_en, true);
+        this->get_parameter_or<bool>("publish.planar_pose_en", planar_pose_en, false);
         this->get_parameter_or<int>("max_iteration", NUM_MAX_ITERATIONS, 4);
         this->get_parameter_or<string>("map_file_path", map_file_path, "");
         this->get_parameter_or<string>("common.lid_topic", lid_topic, "/livox/lidar");
