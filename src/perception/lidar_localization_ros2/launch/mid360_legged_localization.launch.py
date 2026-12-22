@@ -23,6 +23,7 @@ PARAMETER_OVERRIDES = {
     'odom_frame_id': (str, 'odom'),
     'base_frame_id': (str, 'base_link'),
     'enable_map_odom_tf': (bool, True),
+    'broadcast_planar_map_to_odom': (bool, False),
     'use_imu_preintegration': (bool, True),
     'imu_preintegration_use_base_frame_transform': (bool, True),
     'use_continuous_time_deskew': (bool, True),

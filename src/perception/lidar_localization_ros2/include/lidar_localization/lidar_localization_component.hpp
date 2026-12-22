@@ -472,6 +472,12 @@ public:
   // while preserving the external odometry's full relative rotation.
   bool constrain_odom_tf_prediction_height_only_{false};
   bool level_map_to_odom_{false};
+  // Opt-in navigation TF constraint: keep the internal 3D map -> odom anchor
+  // for registration and odom-bridge prediction, but broadcast map -> odom
+  // with roll/pitch zeroed and z fixed at the map plane (0). This keeps the
+  // camera_init local costmap/ESDF plane coplanar with the map/global costmap
+  // when terrain elevation changes. Off by default.
+  bool broadcast_planar_map_to_odom_{false};
   // Opt-in output continuity: while a scan is rejected/lost, /pcl_pose (the
   // benchmark's coverage/RMSE source) otherwise goes silent (only accepted
   // matches call publishCurrentPose). When set, publish the odom bridge pose

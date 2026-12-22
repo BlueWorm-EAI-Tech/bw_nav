@@ -1,4 +1,30 @@
 #include "component_internal.hpp"
+
+namespace
+{
+// Keep the navigation TF horizontal at the map z=0 plane while the internal
+// 3D anchor remains untouched for registration and odom-bridge prediction.
+geometry_msgs::msg::TransformStamped planarMapToOdomForBroadcast(
+  const geometry_msgs::msg::TransformStamped & transform,
+  bool enabled)
+{
+  if (!enabled) {
+    return transform;
+  }
+  geometry_msgs::msg::TransformStamped out = transform;
+  tf2::Quaternion current;
+  tf2::fromMsg(transform.transform.rotation, current);
+  double roll = 0.0;
+  double pitch = 0.0;
+  double yaw = 0.0;
+  tf2::Matrix3x3(current).getRPY(roll, pitch, yaw);
+  tf2::Quaternion yaw_only;
+  yaw_only.setRPY(0.0, 0.0, yaw);
+  out.transform.rotation = tf2::toMsg(yaw_only);
+  out.transform.translation.z = 0.0;
+  return out;
+}
+}  // namespace
 void PCLLocalization::setCurrentPoseFromMatrix(
   const Eigen::Matrix4f & pose_matrix,
   const builtin_interfaces::msg::Time & stamp)
@@ -34,7 +60,7 @@ void PCLLocalization::publishCurrentPose(
     publishBridgePoseAsRejectedOutput(stamp);
     geometry_msgs::msg::TransformStamped frozen = last_good_map_to_odom_;
     frozen.header.stamp = stamp;
-    broadcastTransform(frozen);
+    broadcastTransform(planarMapToOdomForBroadcast(frozen, broadcast_planar_map_to_odom_));
     return;
   }
   publishPoseMessage(*current_pose_with_cov_stamped_ptr_);
@@ -135,7 +161,7 @@ bool PCLLocalization::publishMapToOdomTransform(
       map_to_base_link_stamped,
       odom_to_base_link_msg,
       level_map_to_odom_);
-  broadcastTransform(map_to_odom);
+  broadcastTransform(planarMapToOdomForBroadcast(map_to_odom, broadcast_planar_map_to_odom_));
   // Freeze this map -> odom offset so republishFrozenMapToOdomTransform can keep
   // it alive (re-stamped) through a dropout. Only called from accepted-match /
   // accepted-reset call sites (see publishPoseTransform's default and its one
@@ -169,7 +195,7 @@ void PCLLocalization::republishFrozenMapToOdomTransform(
   }
   geometry_msgs::msg::TransformStamped frozen = last_good_map_to_odom_;
   frozen.header.stamp = stamp;
-  broadcastTransform(frozen);
+  broadcastTransform(planarMapToOdomForBroadcast(frozen, broadcast_planar_map_to_odom_));
   publishOdomBridgePose(stamp, frozen);
 }
 
@@ -460,7 +486,7 @@ void PCLLocalization::timerPublishPose()
     // callback budget while /clock is slightly ahead of GLIM's newest TF.
     geometry_msgs::msg::TransformStamped frozen = last_good_map_to_odom_;
     frozen.header.stamp = pose_copy.header.stamp;
-    broadcastTransform(frozen);
+    broadcastTransform(planarMapToOdomForBroadcast(frozen, broadcast_planar_map_to_odom_));
   } else {
     publishPoseTransform(pose_copy.header.stamp, pose_copy.pose.pose, false);
   }
