@@ -12,6 +12,7 @@ import time
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import JointState
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import (
@@ -34,6 +35,162 @@ class PlanarPose:
 
 def _normalize_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
+
+
+class _ChassisOdomTracker:
+    """Integrate calibrated V3 chassis feedback into a relative planar pose."""
+
+    def __init__(
+        self,
+        linear_scale: float,
+        angular_scale: float,
+        angular_bias_rad_s: float,
+        max_dt_sec: float = 0.10,
+        buffer_sec: float = 2.0,
+        sample_tolerance_sec: float = 0.30,
+    ) -> None:
+        self.linear_scale = float(linear_scale)
+        self.angular_scale = float(angular_scale)
+        self.angular_bias = float(angular_bias_rad_s)
+        self.max_dt = float(max_dt_sec)
+        self.buffer_sec = float(buffer_sec)
+        self.sample_tolerance = float(sample_tolerance_sec)
+        self._stamp: float | None = None
+        self._pose: PlanarPose | None = None
+        self._last_velocity = (0.0, 0.0, 0.0)
+        self._samples: deque[PlanarPose] = deque()
+        self.last_receipt = 0.0
+
+    def update(self, msg: JointState) -> bool:
+        names = list(msg.name)
+        try:
+            ix = names.index("odom_x_joint")
+            iy = names.index("odom_y_joint")
+            ih = names.index("robot_heading_joint")
+        except ValueError:
+            return False
+        if max(ix, iy, ih) >= len(msg.velocity) or max(ix, iy, ih) >= len(msg.position):
+            return False
+        stamp = (
+            float(msg.header.stamp.sec)
+            + float(msg.header.stamp.nanosec) * 1.0e-9
+        )
+        if stamp <= 0.0:
+            return False
+        try:
+            vx = self.linear_scale * float(msg.velocity[ix])
+            vy = self.linear_scale * float(msg.velocity[iy])
+            wz = (
+                float(msg.velocity[ih]) - self.angular_bias
+            ) * self.angular_scale
+        except (TypeError, ValueError):
+            return False
+        if not all(math.isfinite(value) for value in (vx, vy, wz)):
+            return False
+        if self._stamp is None or self._pose is None:
+            pose = PlanarPose(stamp, 0.0, 0.0, 0.0)
+            self._stamp = stamp
+            self._pose = pose
+            self._last_velocity = (vx, vy, wz)
+            self._append(pose)
+            self.last_receipt = time.monotonic()
+            return True
+        dt = stamp - self._stamp
+        if dt <= 0.0:
+            return False
+        previous_vx, previous_vy, previous_wz = self._last_velocity
+        if dt <= self.max_dt:
+            vx_mid = 0.5 * (previous_vx + vx)
+            vy_mid = 0.5 * (previous_vy + vy)
+            wz_mid = 0.5 * (previous_wz + wz)
+            yaw_mid = self._pose.yaw + 0.5 * wz_mid * dt
+            cos_yaw = math.cos(yaw_mid)
+            sin_yaw = math.sin(yaw_mid)
+            x = self._pose.x + (cos_yaw * vx_mid - sin_yaw * vy_mid) * dt
+            y = self._pose.y + (sin_yaw * vx_mid + cos_yaw * vy_mid) * dt
+            yaw = _normalize_angle(self._pose.yaw + wz_mid * dt)
+        else:
+            x, y, yaw = self._pose.x, self._pose.y, self._pose.yaw
+        pose = PlanarPose(stamp, x, y, yaw)
+        self._stamp = stamp
+        self._pose = pose
+        self._last_velocity = (vx, vy, wz)
+        self._append(pose)
+        self.last_receipt = time.monotonic()
+        return True
+
+    def _append(self, pose: PlanarPose) -> None:
+        self._samples.append(pose)
+        while (
+            len(self._samples) > 2
+            and pose.stamp_sec - self._samples[0].stamp_sec > self.buffer_sec
+        ):
+            self._samples.popleft()
+
+    def fresh(self, max_age_sec: float) -> bool:
+        return (
+            self._pose is not None
+            and time.monotonic() - self.last_receipt <= max_age_sec
+        )
+
+    def latest(self) -> PlanarPose | None:
+        return self._pose
+
+    def pose_at(self, stamp_sec: float) -> PlanarPose | None:
+        if not self._samples:
+            return None
+        first = self._samples[0]
+        last = self._samples[-1]
+        if stamp_sec < first.stamp_sec:
+            if first.stamp_sec - stamp_sec <= self.sample_tolerance:
+                return first
+            return None
+        if stamp_sec >= last.stamp_sec:
+            if stamp_sec - last.stamp_sec <= self.sample_tolerance:
+                return last
+            return None
+        samples = list(self._samples)
+        lo, hi = 0, len(samples) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if samples[mid].stamp_sec <= stamp_sec:
+                lo = mid
+            else:
+                hi = mid
+        left, right = samples[lo], samples[hi]
+        span = right.stamp_sec - left.stamp_sec
+        ratio = 0.0 if span <= 0.0 else (stamp_sec - left.stamp_sec) / span
+        return PlanarPose(
+            stamp_sec,
+            left.x + ratio * (right.x - left.x),
+            left.y + ratio * (right.y - left.y),
+            _normalize_angle(
+                left.yaw + ratio * _normalize_angle(right.yaw - left.yaw)
+            ),
+        )
+
+
+def _predicted_pose_from_chassis(
+    anchor: PlanarPose,
+    chassis_anchor: PlanarPose,
+    chassis_now: PlanarPose,
+) -> PlanarPose:
+    dx = chassis_now.x - chassis_anchor.x
+    dy = chassis_now.y - chassis_anchor.y
+    cos_chassis = math.cos(chassis_anchor.yaw)
+    sin_chassis = math.sin(chassis_anchor.yaw)
+    local_x = cos_chassis * dx + sin_chassis * dy
+    local_y = -sin_chassis * dx + cos_chassis * dy
+    cos_anchor = math.cos(anchor.yaw)
+    sin_anchor = math.sin(anchor.yaw)
+    return PlanarPose(
+        chassis_now.stamp_sec,
+        anchor.x + cos_anchor * local_x - sin_anchor * local_y,
+        anchor.y + sin_anchor * local_x + cos_anchor * local_y,
+        _normalize_angle(
+            anchor.yaw + _normalize_angle(chassis_now.yaw - chassis_anchor.yaw)
+        ),
+    )
 
 
 def _quaternion_multiply(
@@ -150,6 +307,14 @@ class FastlioPlanarOdom(Node):
         self.declare_parameter("map_gate_odom_floor_speed_mps", 0.45)
         self.declare_parameter("map_gate_max_mismatch_mps", 0.80)
         self.declare_parameter("map_gate_sample_tolerance_sec", 0.12)
+        self.declare_parameter("chassis_gate_enabled", True)
+        self.declare_parameter("chassis_feedback_topic", "joint_states_fdb_V3")
+        self.declare_parameter("chassis_feedback_max_age_sec", 0.30)
+        self.declare_parameter("chassis_gate_max_translation_m", 0.50)
+        self.declare_parameter("chassis_gate_max_yaw_rad", 0.35)
+        self.declare_parameter("chassis_odom_linear_scale", 0.5)
+        self.declare_parameter("chassis_odom_angular_scale", 1.0)
+        self.declare_parameter("chassis_odom_angular_bias_rad_s", 0.001065)
         self.declare_parameter("hold_log_period_sec", 2.0)
 
         self.output_topic = str(self.get_parameter("output_topic").value)
@@ -214,6 +379,30 @@ class FastlioPlanarOdom(Node):
         self.map_gate_sample_tolerance = float(
             self.get_parameter("map_gate_sample_tolerance_sec").value
         )
+        self.chassis_gate_enabled = bool(
+            self.get_parameter("chassis_gate_enabled").value
+        )
+        self.chassis_feedback_topic = str(
+            self.get_parameter("chassis_feedback_topic").value
+        )
+        self.chassis_feedback_max_age = float(
+            self.get_parameter("chassis_feedback_max_age_sec").value
+        )
+        self.chassis_gate_max_translation = float(
+            self.get_parameter("chassis_gate_max_translation_m").value
+        )
+        self.chassis_gate_max_yaw = float(
+            self.get_parameter("chassis_gate_max_yaw_rad").value
+        )
+        self.chassis_odom_linear_scale = float(
+            self.get_parameter("chassis_odom_linear_scale").value
+        )
+        self.chassis_odom_angular_scale = float(
+            self.get_parameter("chassis_odom_angular_scale").value
+        )
+        self.chassis_odom_angular_bias = float(
+            self.get_parameter("chassis_odom_angular_bias_rad_s").value
+        )
         self.hold_log_period = float(
             self.get_parameter("hold_log_period_sec").value
         )
@@ -225,6 +414,12 @@ class FastlioPlanarOdom(Node):
             raise ValueError("odometry safety limits must be positive")
         if not 0.0 < self.map_gate_min_window < self.map_gate_max_window:
             raise ValueError("map gate window limits are invalid")
+        if (
+            self.chassis_gate_max_translation <= 0.0
+            or self.chassis_gate_max_yaw <= 0.0
+            or self.chassis_feedback_max_age <= 0.0
+        ):
+            raise ValueError("chassis gate limits are invalid")
 
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -251,6 +446,26 @@ class FastlioPlanarOdom(Node):
                 self._on_map_pose,
                 pose_qos,
             )
+        self._chassis_tracker = (
+            _ChassisOdomTracker(
+                self.chassis_odom_linear_scale,
+                self.chassis_odom_angular_scale,
+                self.chassis_odom_angular_bias,
+            )
+            if self.chassis_gate_enabled
+            else None
+        )
+        if self._chassis_tracker is not None:
+            self.create_subscription(
+                JointState,
+                self.chassis_feedback_topic,
+                self._on_chassis_feedback,
+                QoSProfile(
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=50,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                ),
+            )
         self.tf_broadcaster = (
             TransformBroadcaster(self) if self.publish_tf else None
         )
@@ -268,15 +483,53 @@ class FastlioPlanarOdom(Node):
             tuple[float, float, float, float] | None
         ) = None
         self._last_valid_pose: PlanarPose | None = None
+        self._last_valid_chassis_pose: PlanarPose | None = None
         self._last_hold_log_at = 0.0
         self.get_logger().info(
             f"FAST-LIO planar odometry: {self.get_parameter('input_topic').value} "
             f"-> {self.output_topic}, child={self.base_frame}, "
-            f"publish_tf={self.publish_tf}"
+            f"publish_tf={self.publish_tf}, "
+            f"chassis_gate={self.chassis_gate_enabled} "
+            f"topic={self.chassis_feedback_topic}"
         )
 
     def _zero_filter(self) -> None:
         self.filtered_twist = (0.0, 0.0, 0.0)
+
+    def _on_chassis_feedback(self, msg: JointState) -> None:
+        if self._chassis_tracker is not None:
+            self._chassis_tracker.update(msg)
+
+    def _chassis_jump(self, current: PlanarPose) -> tuple[bool, str]:
+        tracker = self._chassis_tracker
+        if (
+            tracker is None
+            or not self.chassis_gate_enabled
+            or self._last_valid_pose is None
+            or self._last_valid_chassis_pose is None
+            or not tracker.fresh(self.chassis_feedback_max_age)
+        ):
+            return False, ""
+        chassis_now = tracker.pose_at(current.stamp_sec)
+        if chassis_now is None:
+            return False, ""
+        predicted = _predicted_pose_from_chassis(
+            self._last_valid_pose,
+            self._last_valid_chassis_pose,
+            chassis_now,
+        )
+        translation = math.hypot(
+            current.x - predicted.x, current.y - predicted.y
+        )
+        yaw = abs(_normalize_angle(current.yaw - predicted.yaw))
+        if (
+            translation > self.chassis_gate_max_translation
+            or yaw > self.chassis_gate_max_yaw
+        ):
+            return True, (
+                f"chassis translation={translation:.3f}m yaw={yaw:.3f}rad"
+            )
+        return False, ""
 
     def _on_map_pose(self, msg: PoseWithCovarianceStamped) -> None:
         if not self.map_pose_gate_enabled:
@@ -437,6 +690,9 @@ class FastlioPlanarOdom(Node):
     ) -> None:
         self.previous = current
         self._last_valid_pose = current
+        if self._chassis_tracker is not None and self.chassis_gate_enabled:
+            chassis = self._chassis_tracker.pose_at(current.stamp_sec)
+            self._last_valid_chassis_pose = chassis
         self._last_valid_body_position = body_position
         self._last_valid_body_orientation = body_orientation
         self._last_valid_base_position = base_position
@@ -530,6 +786,7 @@ class FastlioPlanarOdom(Node):
         map_diverged, map_checked, map_detail = self._map_pose_gate(
             current.stamp_sec
         )
+        chassis_jump, chassis_detail = self._chassis_jump(current)
         if self._last_valid_pose is not None:
             output_step = math.hypot(
                 current.x - self._last_valid_pose.x,
@@ -548,15 +805,17 @@ class FastlioPlanarOdom(Node):
                 translation > self.max_step
                 or yaw_step > self.max_yaw_step
                 or map_diverged
+                or chassis_jump
             )
             self.previous = current
             if invalid:
                 self.rejected_samples += 1
-                reason = (
-                    f"map divergence {map_detail}"
-                    if map_diverged
-                    else f"step={translation:.3f}m yaw={yaw_step:.3f}rad"
-                )
+                if map_diverged:
+                    reason = f"map divergence {map_detail}"
+                elif chassis_jump:
+                    reason = f"chassis jump {chassis_detail}"
+                else:
+                    reason = f"step={translation:.3f}m yaw={yaw_step:.3f}rad"
                 self._hold_last_valid(msg, reason)
                 return
             self._zero_filter()
@@ -582,6 +841,7 @@ class FastlioPlanarOdom(Node):
             or speed > self.max_linear
             or abs(raw_w) > self.max_angular
             or map_diverged
+            or chassis_jump
             or (output_too_far and not map_checked)
         )
         self.previous = current
@@ -589,6 +849,8 @@ class FastlioPlanarOdom(Node):
             self.rejected_samples += 1
             if map_diverged:
                 reason = f"map divergence {map_detail}"
+            elif chassis_jump:
+                reason = f"chassis jump {chassis_detail}"
             else:
                 reason = (
                     f"step={translation:.3f}m yaw={yaw_step:.3f}rad "

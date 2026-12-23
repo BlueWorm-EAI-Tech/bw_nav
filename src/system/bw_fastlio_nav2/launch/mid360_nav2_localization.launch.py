@@ -596,6 +596,12 @@ def _launch_setup(context):
             "tf_parent_frame_id": "camera_init",
             "tf_child_frame_id": "body",
             "map_pose_topic": "/localization/pose_with_covariance",
+            "chassis_feedback_topic": (
+                f"/{robot_sn}/joint_states_fdb_V3" if robot_sn else "/joint_states_fdb_V3"
+            ),
+            "chassis_gate_enabled": True,
+            "chassis_gate_max_translation_m": 0.50,
+            "chassis_gate_max_yaw_rad": 0.35,
             "filter_alpha": 0.35,
             "max_pose_step_m": 0.40,
             "max_yaw_step_rad": 0.60,
