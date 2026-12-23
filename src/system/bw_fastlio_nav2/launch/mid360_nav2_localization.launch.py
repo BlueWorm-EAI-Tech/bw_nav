@@ -547,6 +547,7 @@ def _launch_setup(context):
                 "publish.map_en": False,
                 "publish.path_en": False,
                 "publish.planar_pose_en": True,
+                "publish.tf_en": False,
                 "pcd_save.pcd_save_en": False,
             },
         ],
@@ -591,6 +592,10 @@ def _launch_setup(context):
             "body_to_base_yaw": ParameterValue(
                 LaunchConfiguration("body_to_base_yaw"), value_type=float
             ),
+            "publish_tf": True,
+            "tf_parent_frame_id": "camera_init",
+            "tf_child_frame_id": "body",
+            "map_pose_topic": "/localization/pose_with_covariance",
             "filter_alpha": 0.35,
             "max_pose_step_m": 0.40,
             "max_yaw_step_rad": 0.60,

@@ -3,16 +3,25 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 import signal
+import time
 
 import rclpy
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
 from rclpy.signals import SignalHandlerOptions
+from tf2_ros import TransformBroadcaster
 
 
 @dataclass(frozen=True)
@@ -128,6 +137,20 @@ class FastlioPlanarOdom(Node):
         self.declare_parameter("filter_alpha", 0.35)
         self.declare_parameter("linear_deadband_mps", 0.015)
         self.declare_parameter("angular_deadband_rad_s", 0.015)
+        self.declare_parameter("publish_tf", False)
+        self.declare_parameter("tf_parent_frame_id", "camera_init")
+        self.declare_parameter("tf_child_frame_id", "body")
+        self.declare_parameter("map_pose_topic", "/localization/pose_with_covariance")
+        self.declare_parameter("map_pose_gate_enabled", True)
+        self.declare_parameter("map_pose_max_covariance_xy", 1.0)
+        self.declare_parameter("map_pose_max_age_sec", 0.6)
+        self.declare_parameter("map_gate_min_window_sec", 0.12)
+        self.declare_parameter("map_gate_max_window_sec", 0.70)
+        self.declare_parameter("map_gate_stationary_speed_mps", 0.35)
+        self.declare_parameter("map_gate_odom_floor_speed_mps", 0.45)
+        self.declare_parameter("map_gate_max_mismatch_mps", 0.80)
+        self.declare_parameter("map_gate_sample_tolerance_sec", 0.12)
+        self.declare_parameter("hold_log_period_sec", 2.0)
 
         self.output_topic = str(self.get_parameter("output_topic").value)
         self.base_frame = str(self.get_parameter("base_frame_id").value)
@@ -154,12 +177,54 @@ class FastlioPlanarOdom(Node):
         self.angular_deadband = float(
             self.get_parameter("angular_deadband_rad_s").value
         )
+        self.publish_tf = bool(self.get_parameter("publish_tf").value)
+        self.tf_parent_frame = str(
+            self.get_parameter("tf_parent_frame_id").value
+        )
+        self.tf_child_frame = str(
+            self.get_parameter("tf_child_frame_id").value
+        )
+        self.map_pose_topic = str(
+            self.get_parameter("map_pose_topic").value
+        )
+        self.map_pose_gate_enabled = bool(
+            self.get_parameter("map_pose_gate_enabled").value
+        )
+        self.map_pose_max_covariance = float(
+            self.get_parameter("map_pose_max_covariance_xy").value
+        )
+        self.map_pose_max_age = float(
+            self.get_parameter("map_pose_max_age_sec").value
+        )
+        self.map_gate_min_window = float(
+            self.get_parameter("map_gate_min_window_sec").value
+        )
+        self.map_gate_max_window = float(
+            self.get_parameter("map_gate_max_window_sec").value
+        )
+        self.map_gate_stationary_speed = float(
+            self.get_parameter("map_gate_stationary_speed_mps").value
+        )
+        self.map_gate_odom_floor_speed = float(
+            self.get_parameter("map_gate_odom_floor_speed_mps").value
+        )
+        self.map_gate_max_mismatch = float(
+            self.get_parameter("map_gate_max_mismatch_mps").value
+        )
+        self.map_gate_sample_tolerance = float(
+            self.get_parameter("map_gate_sample_tolerance_sec").value
+        )
+        self.hold_log_period = float(
+            self.get_parameter("hold_log_period_sec").value
+        )
         if not 0.0 < self.alpha <= 1.0:
             raise ValueError("filter_alpha must be in (0, 1]")
         if not 0.0 < self.min_dt < self.max_dt:
             raise ValueError("odometry dt limits are invalid")
         if min(self.max_step, self.max_yaw_step, self.max_linear, self.max_angular) <= 0:
             raise ValueError("odometry safety limits must be positive")
+        if not 0.0 < self.map_gate_min_window < self.map_gate_max_window:
+            raise ValueError("map gate window limits are invalid")
 
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -173,16 +238,159 @@ class FastlioPlanarOdom(Node):
             self._on_odometry,
             qos,
         )
+        if self.map_pose_gate_enabled:
+            pose_qos = QoSProfile(
+                history=HistoryPolicy.KEEP_LAST,
+                depth=10,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.create_subscription(
+                PoseWithCovarianceStamped,
+                self.map_pose_topic,
+                self._on_map_pose,
+                pose_qos,
+            )
+        self.tf_broadcaster = (
+            TransformBroadcaster(self) if self.publish_tf else None
+        )
         self.previous: PlanarPose | None = None
         self.filtered_twist = (0.0, 0.0, 0.0)
         self.rejected_samples = 0
+        self._map_pose_samples: deque[PlanarPose] = deque()
+        self._odom_base_samples: deque[PlanarPose] = deque()
+        self._last_valid_body_position: tuple[float, float, float] | None = None
+        self._last_valid_body_orientation: (
+            tuple[float, float, float, float] | None
+        ) = None
+        self._last_valid_base_position: tuple[float, float, float] | None = None
+        self._last_valid_base_orientation: (
+            tuple[float, float, float, float] | None
+        ) = None
+        self._last_hold_log_at = 0.0
         self.get_logger().info(
             f"FAST-LIO planar odometry: {self.get_parameter('input_topic').value} "
-            f"-> {self.output_topic}, child={self.base_frame}"
+            f"-> {self.output_topic}, child={self.base_frame}, "
+            f"publish_tf={self.publish_tf}"
         )
 
     def _zero_filter(self) -> None:
         self.filtered_twist = (0.0, 0.0, 0.0)
+
+    def _on_map_pose(self, msg: PoseWithCovarianceStamped) -> None:
+        if not self.map_pose_gate_enabled:
+            return
+        covariance = msg.pose.covariance
+        if covariance and float(covariance[0]) > self.map_pose_max_covariance:
+            return
+        position = msg.pose.pose.position
+        orientation = msg.pose.pose.orientation
+        try:
+            yaw = _yaw_from_quaternion(
+                (orientation.x, orientation.y, orientation.z, orientation.w)
+            )
+        except ValueError:
+            return
+        stamp = (
+            float(msg.header.stamp.sec)
+            + float(msg.header.stamp.nanosec) * 1.0e-9
+        )
+        values = (position.x, position.y, yaw)
+        if stamp <= 0.0 or not all(math.isfinite(float(v)) for v in values):
+            return
+        sample = PlanarPose(stamp, float(position.x), float(position.y), yaw)
+        if self._map_pose_samples and stamp <= self._map_pose_samples[-1].stamp_sec:
+            return
+        self._map_pose_samples.append(sample)
+        while (
+            len(self._map_pose_samples) > 2
+            and stamp - self._map_pose_samples[0].stamp_sec > 2.0
+        ):
+            self._map_pose_samples.popleft()
+
+    @staticmethod
+    def _nearest_sample(
+        samples: deque[PlanarPose], stamp_sec: float
+    ) -> PlanarPose | None:
+        best = None
+        best_delta = None
+        for sample in samples:
+            delta = abs(sample.stamp_sec - stamp_sec)
+            if best_delta is None or delta < best_delta:
+                best = sample
+                best_delta = delta
+        return best
+
+    def _map_pose_diverged(self, stamp_sec: float) -> tuple[bool, str]:
+        if not self.map_pose_gate_enabled or not self._map_pose_samples:
+            return False, ""
+        latest = self._map_pose_samples[-1]
+        if stamp_sec - latest.stamp_sec > self.map_pose_max_age:
+            return False, ""
+        earlier = None
+        for candidate in reversed(self._map_pose_samples):
+            window = latest.stamp_sec - candidate.stamp_sec
+            if self.map_gate_min_window <= window <= self.map_gate_max_window:
+                earlier = candidate
+                break
+        if earlier is None:
+            return False, ""
+        odom_earlier = self._nearest_sample(
+            self._odom_base_samples, earlier.stamp_sec
+        )
+        odom_latest = self._nearest_sample(
+            self._odom_base_samples, latest.stamp_sec
+        )
+        if odom_earlier is None or odom_latest is None:
+            return False, ""
+        if (
+            abs(odom_earlier.stamp_sec - earlier.stamp_sec)
+            > self.map_gate_sample_tolerance
+            or abs(odom_latest.stamp_sec - latest.stamp_sec)
+            > self.map_gate_sample_tolerance
+        ):
+            return False, ""
+        try:
+            map_vx, map_vy, _, _ = _derive_planar_twist(earlier, latest)
+            odom_vx, odom_vy, _, _ = _derive_planar_twist(
+                odom_earlier, odom_latest
+            )
+        except ValueError:
+            return False, ""
+        map_speed = math.hypot(map_vx, map_vy)
+        odom_speed = math.hypot(odom_vx, odom_vy)
+        mismatch = math.hypot(map_vx - odom_vx, map_vy - odom_vy)
+        if (
+            map_speed < self.map_gate_stationary_speed
+            and odom_speed > self.map_gate_odom_floor_speed
+        ) or mismatch > self.map_gate_max_mismatch:
+            return True, (
+                f"map=({map_vx:.2f},{map_vy:.2f}) "
+                f"odom=({odom_vx:.2f},{odom_vy:.2f}) "
+                f"mismatch={mismatch:.2f}"
+            )
+        return False, ""
+
+    def _publish_tf_transform(
+        self,
+        stamp,
+        body_position: tuple[float, float, float],
+        body_orientation: tuple[float, float, float, float],
+    ) -> None:
+        if self.tf_broadcaster is None:
+            return
+        transform = TransformStamped()
+        transform.header.stamp = stamp
+        transform.header.frame_id = self.tf_parent_frame
+        transform.child_frame_id = self.tf_child_frame
+        transform.transform.translation.x = body_position[0]
+        transform.transform.translation.y = body_position[1]
+        transform.transform.translation.z = body_position[2]
+        transform.transform.rotation.x = body_orientation[0]
+        transform.transform.rotation.y = body_orientation[1]
+        transform.transform.rotation.z = body_orientation[2]
+        transform.transform.rotation.w = body_orientation[3]
+        self.tf_broadcaster.sendTransform(transform)
 
     def _publish(
         self,
@@ -210,6 +418,56 @@ class FastlioPlanarOdom(Node):
         output.twist.covariance[35] = 0.02
         self.publisher.publish(output)
 
+    def _accept_sample(
+        self,
+        source: Odometry,
+        current: PlanarPose,
+        body_position: tuple[float, float, float],
+        body_orientation: tuple[float, float, float, float],
+        base_position: tuple[float, float, float],
+        base_orientation: tuple[float, float, float, float],
+        twist: tuple[float, float, float],
+    ) -> None:
+        self.previous = current
+        self._last_valid_body_position = body_position
+        self._last_valid_body_orientation = body_orientation
+        self._last_valid_base_position = base_position
+        self._last_valid_base_orientation = base_orientation
+        self._publish(source, base_position, base_orientation, twist)
+        self._publish_tf_transform(
+            source.header.stamp, body_position, body_orientation
+        )
+
+    def _hold_last_valid(self, source: Odometry, reason: str) -> None:
+        self._zero_filter()
+        if (
+            self._last_valid_base_position is None
+            or self._last_valid_base_orientation is None
+        ):
+            return
+        self._publish(
+            source,
+            self._last_valid_base_position,
+            self._last_valid_base_orientation,
+            self.filtered_twist,
+        )
+        if (
+            self._last_valid_body_position is not None
+            and self._last_valid_body_orientation is not None
+        ):
+            self._publish_tf_transform(
+                source.header.stamp,
+                self._last_valid_body_position,
+                self._last_valid_body_orientation,
+            )
+        now_monotonic = time.monotonic()
+        if now_monotonic - self._last_hold_log_at >= self.hold_log_period:
+            self._last_hold_log_at = now_monotonic
+            self.get_logger().warning(
+                f"Holding last valid FAST-LIO pose ({reason}); "
+                f"rejected={self.rejected_samples}"
+            )
+
     def _on_odometry(self, msg: Odometry) -> None:
         stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1.0e-9
         body_position = (
@@ -230,32 +488,65 @@ class FastlioPlanarOdom(Node):
                 self.body_to_base_translation,
                 self.body_to_base_yaw,
             )
+            base_yaw = _yaw_from_quaternion(base_orientation)
         except ValueError as exc:
             self.get_logger().error(f"Rejected invalid FAST-LIO orientation: {exc}")
             return
 
-        current = PlanarPose(
-            stamp,
-            base_position[0],
-            base_position[1],
-            _yaw_from_quaternion(base_orientation),
-        )
+        current = PlanarPose(stamp, base_position[0], base_position[1], base_yaw)
+        self._odom_base_samples.append(current)
+        while (
+            len(self._odom_base_samples) > 2
+            and stamp - self._odom_base_samples[0].stamp_sec > 2.0
+        ):
+            self._odom_base_samples.popleft()
         if self.previous is None:
-            self.previous = current
-            self._publish(msg, base_position, base_orientation, (0.0, 0.0, 0.0))
+            self._accept_sample(
+                msg,
+                current,
+                body_position,
+                body_orientation,
+                base_position,
+                base_orientation,
+                (0.0, 0.0, 0.0),
+            )
             return
 
         dt = current.stamp_sec - self.previous.stamp_sec
-        if dt < self.min_dt or dt > self.max_dt:
-            self.previous = current
-            self._zero_filter()
-            self._publish(msg, base_position, base_orientation, self.filtered_twist)
+        if dt < self.min_dt:
             return
-
         dx = current.x - self.previous.x
         dy = current.y - self.previous.y
         translation = math.hypot(dx, dy)
         yaw_step = abs(_normalize_angle(current.yaw - self.previous.yaw))
+        map_diverged, map_detail = self._map_pose_diverged(current.stamp_sec)
+        if dt > self.max_dt:
+            invalid = (
+                translation > self.max_step
+                or yaw_step > self.max_yaw_step
+                or map_diverged
+            )
+            if invalid:
+                self.rejected_samples += 1
+                reason = (
+                    f"map divergence {map_detail}"
+                    if map_diverged
+                    else f"step={translation:.3f}m yaw={yaw_step:.3f}rad"
+                )
+                self._hold_last_valid(msg, reason)
+                return
+            self._zero_filter()
+            self._accept_sample(
+                msg,
+                current,
+                body_position,
+                body_orientation,
+                base_position,
+                base_orientation,
+                self.filtered_twist,
+            )
+            return
+
         raw_vx, raw_vy, raw_w, _ = _derive_planar_twist(self.previous, current)
         speed = math.hypot(raw_vx, raw_vy)
         invalid = (
@@ -263,17 +554,18 @@ class FastlioPlanarOdom(Node):
             or yaw_step > self.max_yaw_step
             or speed > self.max_linear
             or abs(raw_w) > self.max_angular
+            or map_diverged
         )
-        self.previous = current
         if invalid:
             self.rejected_samples += 1
-            self._zero_filter()
-            self.get_logger().warning(
-                "Rejected FAST-LIO odometry jump: "
-                f"step={translation:.3f} m yaw={yaw_step:.3f} rad "
-                f"speed={speed:.3f} m/s omega={raw_w:.3f} rad/s"
-            )
-            self._publish(msg, base_position, base_orientation, self.filtered_twist)
+            if map_diverged:
+                reason = f"map divergence {map_detail}"
+            else:
+                reason = (
+                    f"step={translation:.3f}m yaw={yaw_step:.3f}rad "
+                    f"speed={speed:.3f}m/s omega={raw_w:.3f}rad/s"
+                )
+            self._hold_last_valid(msg, reason)
             return
 
         raw = (raw_vx, raw_vy, raw_w)
@@ -289,7 +581,15 @@ class FastlioPlanarOdom(Node):
         if abs(angular) < self.angular_deadband:
             angular = 0.0
         self.filtered_twist = (vx, vy, angular)
-        self._publish(msg, base_position, base_orientation, self.filtered_twist)
+        self._accept_sample(
+            msg,
+            current,
+            body_position,
+            body_orientation,
+            base_position,
+            base_orientation,
+            self.filtered_twist,
+        )
 
 
 def main(args=None) -> None:
