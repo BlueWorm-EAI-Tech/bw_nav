@@ -267,6 +267,7 @@ class FastlioPlanarOdom(Node):
         self._last_valid_base_orientation: (
             tuple[float, float, float, float] | None
         ) = None
+        self._last_valid_pose: PlanarPose | None = None
         self._last_hold_log_at = 0.0
         self.get_logger().info(
             f"FAST-LIO planar odometry: {self.get_parameter('input_topic').value} "
@@ -324,12 +325,15 @@ class FastlioPlanarOdom(Node):
                 best_delta = delta
         return best
 
-    def _map_pose_diverged(self, stamp_sec: float) -> tuple[bool, str]:
+    def _map_pose_gate(
+        self, stamp_sec: float
+    ) -> tuple[bool, bool, str]:
+        """Return (diverged, checked, detail) for the FAST-LIO vs map velocity gate."""
         if not self.map_pose_gate_enabled or not self._map_pose_samples:
-            return False, ""
+            return False, False, ""
         latest = self._map_pose_samples[-1]
         if stamp_sec - latest.stamp_sec > self.map_pose_max_age:
-            return False, ""
+            return False, False, ""
         earlier = None
         for candidate in reversed(self._map_pose_samples):
             window = latest.stamp_sec - candidate.stamp_sec
@@ -337,7 +341,7 @@ class FastlioPlanarOdom(Node):
                 earlier = candidate
                 break
         if earlier is None:
-            return False, ""
+            return False, False, ""
         odom_earlier = self._nearest_sample(
             self._odom_base_samples, earlier.stamp_sec
         )
@@ -345,34 +349,34 @@ class FastlioPlanarOdom(Node):
             self._odom_base_samples, latest.stamp_sec
         )
         if odom_earlier is None or odom_latest is None:
-            return False, ""
+            return False, False, ""
         if (
             abs(odom_earlier.stamp_sec - earlier.stamp_sec)
             > self.map_gate_sample_tolerance
             or abs(odom_latest.stamp_sec - latest.stamp_sec)
             > self.map_gate_sample_tolerance
         ):
-            return False, ""
+            return False, False, ""
         try:
             map_vx, map_vy, _, _ = _derive_planar_twist(earlier, latest)
             odom_vx, odom_vy, _, _ = _derive_planar_twist(
                 odom_earlier, odom_latest
             )
         except ValueError:
-            return False, ""
+            return False, False, ""
         map_speed = math.hypot(map_vx, map_vy)
         odom_speed = math.hypot(odom_vx, odom_vy)
         mismatch = math.hypot(map_vx - odom_vx, map_vy - odom_vy)
-        if (
+        detail = (
+            f"map=({map_vx:.2f},{map_vy:.2f}) "
+            f"odom=({odom_vx:.2f},{odom_vy:.2f}) "
+            f"mismatch={mismatch:.2f}"
+        )
+        diverged = (
             map_speed < self.map_gate_stationary_speed
             and odom_speed > self.map_gate_odom_floor_speed
-        ) or mismatch > self.map_gate_max_mismatch:
-            return True, (
-                f"map=({map_vx:.2f},{map_vy:.2f}) "
-                f"odom=({odom_vx:.2f},{odom_vy:.2f}) "
-                f"mismatch={mismatch:.2f}"
-            )
-        return False, ""
+        ) or mismatch > self.map_gate_max_mismatch
+        return diverged, True, detail
 
     def _publish_tf_transform(
         self,
@@ -432,6 +436,7 @@ class FastlioPlanarOdom(Node):
         twist: tuple[float, float, float],
     ) -> None:
         self.previous = current
+        self._last_valid_pose = current
         self._last_valid_body_position = body_position
         self._last_valid_body_orientation = body_orientation
         self._last_valid_base_position = base_position
@@ -522,13 +527,29 @@ class FastlioPlanarOdom(Node):
         dy = current.y - self.previous.y
         translation = math.hypot(dx, dy)
         yaw_step = abs(_normalize_angle(current.yaw - self.previous.yaw))
-        map_diverged, map_detail = self._map_pose_diverged(current.stamp_sec)
+        map_diverged, map_checked, map_detail = self._map_pose_gate(
+            current.stamp_sec
+        )
+        if self._last_valid_pose is not None:
+            output_step = math.hypot(
+                current.x - self._last_valid_pose.x,
+                current.y - self._last_valid_pose.y,
+            )
+            output_yaw_step = abs(_normalize_angle(
+                current.yaw - self._last_valid_pose.yaw
+            ))
+        else:
+            output_step = 0.0
+            output_yaw_step = 0.0
+        # 单个异常样本只冻结输出, 但 raw 前一帧必须继续推进; 否则
+        # 后续正常运动相对旧 raw 会永久超限, 把里程计锁死.
         if dt > self.max_dt:
             invalid = (
                 translation > self.max_step
                 or yaw_step > self.max_yaw_step
                 or map_diverged
             )
+            self.previous = current
             if invalid:
                 self.rejected_samples += 1
                 reason = (
@@ -552,13 +573,18 @@ class FastlioPlanarOdom(Node):
 
         raw_vx, raw_vy, raw_w, _ = _derive_planar_twist(self.previous, current)
         speed = math.hypot(raw_vx, raw_vy)
+        output_too_far = (
+            output_step > self.max_step or output_yaw_step > self.max_yaw_step
+        )
         invalid = (
             translation > self.max_step
             or yaw_step > self.max_yaw_step
             or speed > self.max_linear
             or abs(raw_w) > self.max_angular
             or map_diverged
+            or (output_too_far and not map_checked)
         )
+        self.previous = current
         if invalid:
             self.rejected_samples += 1
             if map_diverged:
