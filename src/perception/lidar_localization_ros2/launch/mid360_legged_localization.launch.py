@@ -155,6 +155,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'enable_map_odom_tf', default_value='',
             description='Empty keeps the parameter YAML value (fallback: true).'),
+        DeclareLaunchArgument(
+            'broadcast_planar_map_to_odom', default_value='',
+            description='Empty keeps the parameter YAML value (fallback: false).'),
         DeclareLaunchArgument('cloud_topic', default_value='/livox/points'),
         DeclareLaunchArgument('twist_topic', default_value='/twist'),
         DeclareLaunchArgument('imu_topic', default_value='/livox/imu'),

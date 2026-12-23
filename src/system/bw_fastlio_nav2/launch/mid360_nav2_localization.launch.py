@@ -615,6 +615,9 @@ def _launch_setup(context):
             "base_frame_id": "body",
             "use_sim_time": use_sim_time,
             "enable_map_odom_tf": "true",
+            "broadcast_planar_map_to_odom": LaunchConfiguration(
+                "broadcast_planar_map_to_odom"
+            ),
             "cloud_topic": "/cloud_registered_body",
             "imu_topic": "/livox/imu",
             "use_imu_preintegration": "false",
@@ -1414,6 +1417,11 @@ def generate_launch_description():
             "collision_monitor_polygon_padding", default_value="0.05"),
         DeclareLaunchArgument("collision_monitor_polygon", default_value=""),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
+        DeclareLaunchArgument(
+            "broadcast_planar_map_to_odom", default_value="true",
+            choices=["true", "false"],
+            description="Broadcast map->odom as planar (z=0, yaw only) for navigation.",
+        ),
         DeclareLaunchArgument("robot_version", default_value="2.0"),
         DeclareLaunchArgument("protocol_version", default_value="v3"),
         DeclareLaunchArgument("mantis_protocol_version", default_value="v3"),
