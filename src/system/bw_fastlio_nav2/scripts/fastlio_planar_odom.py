@@ -281,8 +281,11 @@ class FastlioPlanarOdom(Node):
         if not self.map_pose_gate_enabled:
             return
         covariance = msg.pose.covariance
-        if covariance and float(covariance[0]) > self.map_pose_max_covariance:
-            return
+        if len(covariance) > 0:
+            cov_xx = float(covariance[0])
+            if (not math.isfinite(cov_xx)
+                    or cov_xx > self.map_pose_max_covariance):
+                return
         position = msg.pose.pose.position
         orientation = msg.pose.pose.orientation
         try:
