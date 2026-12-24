@@ -166,6 +166,23 @@ void PCLLocalization::initializeParameters()
     constrain_odom_tf_prediction_height_only_);
   get_parameter("level_map_to_odom", level_map_to_odom_);
   get_parameter("broadcast_planar_map_to_odom", broadcast_planar_map_to_odom_);
+  get_parameter("chassis_still_hold_enabled", chassis_still_hold_enabled_);
+  get_parameter("chassis_still_hold_topic", chassis_still_hold_topic_);
+  get_parameter("chassis_still_hold_timeout_sec", chassis_still_hold_timeout_sec_);
+  int chassis_still_hold_min_updates = static_cast<int>(
+    chassis_still_hold_min_accepted_updates_);
+  get_parameter(
+    "chassis_still_hold_min_accepted_updates", chassis_still_hold_min_updates);
+  chassis_still_hold_min_accepted_updates_ = static_cast<std::size_t>(
+    std::max(1, chassis_still_hold_min_updates));
+  if (!std::isfinite(chassis_still_hold_timeout_sec_) ||
+    chassis_still_hold_timeout_sec_ <= 0.0)
+  {
+    RCLCPP_WARN(
+      get_logger(),
+      "chassis_still_hold_timeout_sec must be positive; using 1.0");
+    chassis_still_hold_timeout_sec_ = 1.0;
+  }
   get_parameter("publish_bridge_pose_when_lost", publish_bridge_pose_when_lost_);
   get_parameter(
     "enable_map_odom_anchor_fitness_gate",
@@ -590,6 +607,11 @@ void PCLLocalization::initializeParameters()
   RCLCPP_INFO(get_logger(), "level_map_to_odom: %d", level_map_to_odom_);
   RCLCPP_INFO(
     get_logger(), "broadcast_planar_map_to_odom: %d", broadcast_planar_map_to_odom_);
+  RCLCPP_INFO(
+    get_logger(),
+    "chassis_still_hold: enabled=%d topic=%s timeout=%.2fs min_accepted=%zu",
+    chassis_still_hold_enabled_, chassis_still_hold_topic_.c_str(),
+    chassis_still_hold_timeout_sec_, chassis_still_hold_min_accepted_updates_);
   RCLCPP_INFO(
     get_logger(),"publish_bridge_pose_when_lost: %d", publish_bridge_pose_when_lost_);
   RCLCPP_INFO(

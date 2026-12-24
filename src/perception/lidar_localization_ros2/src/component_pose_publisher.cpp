@@ -74,10 +74,32 @@ void PCLLocalization::publishCurrentPose(
   publishPathMessage();
 }
 
+geometry_msgs::msg::PoseWithCovarianceStamped PCLLocalization::planarizedPoseForOutput(
+  const geometry_msgs::msg::PoseWithCovarianceStamped & pose) const
+{
+  if (!broadcast_planar_map_to_odom_) {
+    return pose;
+  }
+  geometry_msgs::msg::PoseWithCovarianceStamped output = pose;
+  output.pose.pose.position.z = 0.0;
+  const auto & q = pose.pose.pose.orientation;
+  const double yaw = std::atan2(
+    2.0 * (q.w * q.z + q.x * q.y),
+    1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  output.pose.pose.orientation.x = 0.0;
+  output.pose.pose.orientation.y = 0.0;
+  output.pose.pose.orientation.z = std::sin(0.5 * yaw);
+  output.pose.pose.orientation.w = std::cos(0.5 * yaw);
+  return output;
+}
+
 void PCLLocalization::publishPoseMessage(
   const geometry_msgs::msg::PoseWithCovarianceStamped & pose)
 {
-  pose_pub_->publish(pose);
+  if (!pose_pub_) {
+    return;
+  }
+  pose_pub_->publish(planarizedPoseForOutput(pose));
 }
 
 void PCLLocalization::appendCurrentPoseToPath(
@@ -268,11 +290,13 @@ void PCLLocalization::publishOdomBridgePose(
   msg.header.stamp = stamp;
   msg.header.frame_id = global_frame_id_;
   msg.pose.pose = composed_pose;
-  odom_bridge_pose_pub_->publish(msg);
+  const auto output_msg = planarizedPoseForOutput(msg);
+  odom_bridge_pose_pub_->publish(output_msg);
   RCLCPP_INFO_THROTTLE(
     get_logger(), *get_clock(), 5000,
     "odom bridge: published odom_bridge_pose (%.2f, %.2f, z=%.2f)",
-    msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z);
+    output_msg.pose.pose.position.x, output_msg.pose.pose.position.y,
+    output_msg.pose.pose.position.z);
 }
 
 bool PCLLocalization::lookupOdomBridgePoseMatrix(
@@ -463,15 +487,18 @@ void PCLLocalization::timerPublishPose()
     published_odom_bridge_pose = true;
   }
 
-  appendCurrentPoseToPath(pose_copy.header.stamp, pose_copy.pose.pose);
+  const auto output_pose = planarizedPoseForOutput(pose_copy);
+  appendCurrentPoseToPath(pose_copy.header.stamp, output_pose.pose.pose);
 
-  publishPoseMessage(pose_copy);
+  if (pose_pub_) {
+    pose_pub_->publish(output_pose);
+  }
   if (published_odom_bridge_pose && odom_bridge_pose_pub_) {
     // Keep the supervisor candidate as fresh as the public bridge output.
     // Reusing pose_copy avoids a second exact-time TF lookup and preserves
     // the bounded extrapolation (plus its deliberately wide covariance)
     // through upstream TF pauses.
-    odom_bridge_pose_pub_->publish(pose_copy);
+    odom_bridge_pose_pub_->publish(output_pose);
   }
   publishPathMessage();
 

@@ -67,6 +67,13 @@
     # Nav2 otherwise requests a transform newer than the 4-5 Hz NDT output and
     # aborts follow_path after repeated future-extrapolation failures.
     publish_bridge_pose_when_lost: true
+    # Long-window zero chassis odometry: hold the accepted map anchor and
+    # planarized navigation pose instead of letting NDT/FAST-LIO drift while
+    # the robot is stationary or carried by a cabin/platform.
+    chassis_still_hold_enabled: true
+    chassis_still_hold_topic: /localization/chassis_still_hold
+    chassis_still_hold_timeout_sec: 1.0
+    chassis_still_hold_min_accepted_updates: 3
     enable_timer_publishing: true
     pose_publish_frequency: 10.0
     # Bound /path so the 10 Hz timer never re-serializes an ever-growing

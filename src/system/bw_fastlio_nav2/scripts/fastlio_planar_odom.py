@@ -22,6 +22,7 @@ from rclpy.qos import (
     ReliabilityPolicy,
 )
 from rclpy.signals import SignalHandlerOptions
+from std_msgs.msg import Bool
 from tf2_ros import TransformBroadcaster
 
 
@@ -59,6 +60,8 @@ class _ChassisOdomTracker:
         self._pose: PlanarPose | None = None
         self._last_velocity = (0.0, 0.0, 0.0)
         self._samples: deque[PlanarPose] = deque()
+        self._raw_pose: PlanarPose | None = None
+        self._raw_samples: deque[PlanarPose] = deque()
         self.last_receipt = 0.0
 
     def update(self, msg: JointState) -> bool:
@@ -83,16 +86,24 @@ class _ChassisOdomTracker:
             wz = (
                 float(msg.velocity[ih]) - self.angular_bias
             ) * self.angular_scale
+            raw_x = float(msg.position[ix])
+            raw_y = float(msg.position[iy])
+            raw_yaw = float(msg.position[ih])
         except (TypeError, ValueError):
             return False
-        if not all(math.isfinite(value) for value in (vx, vy, wz)):
+        if not all(
+            math.isfinite(value) for value in (vx, vy, wz, raw_x, raw_y, raw_yaw)
+        ):
             return False
+        raw_pose = PlanarPose(stamp, raw_x, raw_y, _normalize_angle(raw_yaw))
         if self._stamp is None or self._pose is None:
             pose = PlanarPose(stamp, 0.0, 0.0, 0.0)
             self._stamp = stamp
             self._pose = pose
+            self._raw_pose = raw_pose
             self._last_velocity = (vx, vy, wz)
             self._append(pose)
+            self._append_raw(raw_pose)
             self.last_receipt = time.monotonic()
             return True
         dt = stamp - self._stamp
@@ -114,8 +125,10 @@ class _ChassisOdomTracker:
         pose = PlanarPose(stamp, x, y, yaw)
         self._stamp = stamp
         self._pose = pose
+        self._raw_pose = raw_pose
         self._last_velocity = (vx, vy, wz)
         self._append(pose)
+        self._append_raw(raw_pose)
         self.last_receipt = time.monotonic()
         return True
 
@@ -126,6 +139,42 @@ class _ChassisOdomTracker:
             and pose.stamp_sec - self._samples[0].stamp_sec > self.buffer_sec
         ):
             self._samples.popleft()
+
+    def _append_raw(self, pose: PlanarPose) -> None:
+        self._raw_samples.append(pose)
+        while (
+            len(self._raw_samples) > 2
+            and pose.stamp_sec - self._raw_samples[0].stamp_sec > self.buffer_sec
+        ):
+            self._raw_samples.popleft()
+
+    def still(
+        self,
+        window_sec: float,
+        max_translation_m: float,
+        max_yaw_rad: float,
+    ) -> bool:
+        """Long-window chassis stillness from raw V3 odometry positions."""
+        if self._raw_pose is None or len(self._raw_samples) < 2:
+            return False
+        latest = self._raw_samples[-1]
+        target_stamp = latest.stamp_sec - float(window_sec)
+        anchor = None
+        for sample in self._raw_samples:
+            if sample.stamp_sec <= target_stamp:
+                anchor = sample
+            else:
+                break
+        if anchor is None:
+            return False
+        for sample in self._raw_samples:
+            if sample.stamp_sec < anchor.stamp_sec:
+                continue
+            translation = math.hypot(sample.x - anchor.x, sample.y - anchor.y)
+            yaw = abs(_normalize_angle(sample.yaw - anchor.yaw))
+            if translation > max_translation_m or yaw > max_yaw_rad:
+                return False
+        return True
 
     def fresh(self, max_age_sec: float) -> bool:
         return (
@@ -315,6 +364,13 @@ class FastlioPlanarOdom(Node):
         self.declare_parameter("chassis_odom_linear_scale", 0.5)
         self.declare_parameter("chassis_odom_angular_scale", 1.0)
         self.declare_parameter("chassis_odom_angular_bias_rad_s", 0.001065)
+        self.declare_parameter("chassis_still_hold_enabled", True)
+        self.declare_parameter("chassis_still_window_sec", 2.0)
+        self.declare_parameter("chassis_still_max_translation_m", 0.02)
+        self.declare_parameter("chassis_still_max_yaw_rad", 0.02)
+        self.declare_parameter(
+            "chassis_still_hold_topic", "/localization/chassis_still_hold")
+        self.declare_parameter("chassis_still_publish_period_sec", 0.2)
         self.declare_parameter("hold_log_period_sec", 2.0)
 
         self.output_topic = str(self.get_parameter("output_topic").value)
@@ -403,6 +459,24 @@ class FastlioPlanarOdom(Node):
         self.chassis_odom_angular_bias = float(
             self.get_parameter("chassis_odom_angular_bias_rad_s").value
         )
+        self.chassis_still_hold_enabled = bool(
+            self.get_parameter("chassis_still_hold_enabled").value
+        )
+        self.chassis_still_window = float(
+            self.get_parameter("chassis_still_window_sec").value
+        )
+        self.chassis_still_max_translation = float(
+            self.get_parameter("chassis_still_max_translation_m").value
+        )
+        self.chassis_still_max_yaw = float(
+            self.get_parameter("chassis_still_max_yaw_rad").value
+        )
+        self.chassis_still_hold_topic = str(
+            self.get_parameter("chassis_still_hold_topic").value
+        )
+        self.chassis_still_publish_period = float(
+            self.get_parameter("chassis_still_publish_period_sec").value
+        )
         self.hold_log_period = float(
             self.get_parameter("hold_log_period_sec").value
         )
@@ -420,6 +494,17 @@ class FastlioPlanarOdom(Node):
             or self.chassis_feedback_max_age <= 0.0
         ):
             raise ValueError("chassis gate limits are invalid")
+        if (
+            not math.isfinite(self.chassis_still_window)
+            or self.chassis_still_window <= 0.0
+            or not math.isfinite(self.chassis_still_max_translation)
+            or self.chassis_still_max_translation < 0.0
+            or not math.isfinite(self.chassis_still_max_yaw)
+            or self.chassis_still_max_yaw < 0.0
+            or not math.isfinite(self.chassis_still_publish_period)
+            or self.chassis_still_publish_period <= 0.0
+        ):
+            raise ValueError("chassis still hold limits are invalid")
 
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -451,6 +536,7 @@ class FastlioPlanarOdom(Node):
                 self.chassis_odom_linear_scale,
                 self.chassis_odom_angular_scale,
                 self.chassis_odom_angular_bias,
+                buffer_sec=max(2.0, self.chassis_still_window + 0.5),
             )
             if self.chassis_gate_enabled
             else None
@@ -468,6 +554,21 @@ class FastlioPlanarOdom(Node):
             )
         self.tf_broadcaster = (
             TransformBroadcaster(self) if self.publish_tf else None
+        )
+        self._chassis_still_pub = self.create_publisher(
+            Bool,
+            self.chassis_still_hold_topic,
+            QoSProfile(
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            ),
+        )
+        self._chassis_still_active = False
+        self.create_timer(
+            self.chassis_still_publish_period,
+            self._publish_chassis_still_hold,
         )
         self.previous: PlanarPose | None = None
         self.filtered_twist = (0.0, 0.0, 0.0)
@@ -490,7 +591,12 @@ class FastlioPlanarOdom(Node):
             f"-> {self.output_topic}, child={self.base_frame}, "
             f"publish_tf={self.publish_tf}, "
             f"chassis_gate={self.chassis_gate_enabled} "
-            f"topic={self.chassis_feedback_topic}"
+            f"topic={self.chassis_feedback_topic}, "
+            f"chassis_still_hold={self.chassis_still_hold_enabled} "
+            f"window={self.chassis_still_window:.2f}s "
+            f"max_t={self.chassis_still_max_translation:.3f}m "
+            f"max_yaw={self.chassis_still_max_yaw:.3f}rad "
+            f"topic={self.chassis_still_hold_topic}"
         )
 
     def _zero_filter(self) -> None:
@@ -499,6 +605,37 @@ class FastlioPlanarOdom(Node):
     def _on_chassis_feedback(self, msg: JointState) -> None:
         if self._chassis_tracker is not None:
             self._chassis_tracker.update(msg)
+
+    def _chassis_still_now(self) -> bool:
+        tracker = self._chassis_tracker
+        if (
+            not self.chassis_still_hold_enabled
+            or tracker is None
+            or not tracker.fresh(self.chassis_feedback_max_age)
+        ):
+            return False
+        return tracker.still(
+            self.chassis_still_window,
+            self.chassis_still_max_translation,
+            self.chassis_still_max_yaw,
+        )
+
+    def _publish_chassis_still_hold(self) -> None:
+        still = self._chassis_still_now()
+        if still != self._chassis_still_active:
+            self._chassis_still_active = still
+            self.get_logger().info(
+                "chassis still hold %s (window=%.2fs translation<=%.3fm yaw<=%.3frad)"
+                % (
+                    "engaged" if still else "released",
+                    self.chassis_still_window,
+                    self.chassis_still_max_translation,
+                    self.chassis_still_max_yaw,
+                )
+            )
+        message = Bool()
+        message.data = bool(still)
+        self._chassis_still_pub.publish(message)
 
     def _chassis_jump(self, current: PlanarPose) -> tuple[bool, str]:
         tracker = self._chassis_tracker
@@ -774,6 +911,11 @@ class FastlioPlanarOdom(Node):
                 base_orientation,
                 (0.0, 0.0, 0.0),
             )
+            return
+
+        if self._chassis_still_now():
+            self.previous = current
+            self._hold_last_valid(msg, "chassis still hold")
             return
 
         dt = current.stamp_sec - self.previous.stamp_sec

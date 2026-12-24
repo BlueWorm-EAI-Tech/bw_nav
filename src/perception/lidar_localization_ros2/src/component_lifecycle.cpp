@@ -27,6 +27,11 @@ PCLLocalization::PCLLocalization(const rclcpp::NodeOptions & options)
   declare_parameter("constrain_odom_tf_prediction_height_only", false);
   declare_parameter("level_map_to_odom", false);
   declare_parameter("broadcast_planar_map_to_odom", false);
+  declare_parameter("chassis_still_hold_enabled", true);
+  declare_parameter(
+    "chassis_still_hold_topic", "/localization/chassis_still_hold");
+  declare_parameter("chassis_still_hold_timeout_sec", 1.0);
+  declare_parameter("chassis_still_hold_min_accepted_updates", 3);
   declare_parameter("publish_bridge_pose_when_lost", false);
   declare_parameter("enable_map_odom_anchor_fitness_gate", false);
   declare_parameter("map_odom_anchor_max_fitness", 1.5);
@@ -455,6 +460,9 @@ void PCLLocalization::releaseRuntimeResources(bool leak_target_clouds_for_shutdo
   twist_sub_.reset();
   cloud_sub_.reset();
   imu_sub_.reset();
+  chassis_still_hold_sub_.reset();
+  chassis_still_hold_.store(false, std::memory_order_release);
+  chassis_still_hold_receipt_ns_.store(0, std::memory_order_release);
   initial_pose_callback_group_.reset();
   pose_publish_callback_group_.reset();
   imu_callback_group_.reset();

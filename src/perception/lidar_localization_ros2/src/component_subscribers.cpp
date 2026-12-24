@@ -2,6 +2,35 @@
 #include <pcl/registration/gicp.h>
 #include <pcl/registration/ndt.h>
 #include <rclcpp/qos_overriding_options.hpp>
+
+bool PCLLocalization::chassisStillHoldActive() const
+{
+  if (!chassis_still_hold_enabled_ ||
+    !chassis_still_hold_.load(std::memory_order_acquire))
+  {
+    return false;
+  }
+  if (!has_last_good_map_to_odom_ ||
+    !prediction_state_.have_last_accepted_pose ||
+    prediction_state_.accepted_updates_since_reset <
+    chassis_still_hold_min_accepted_updates_)
+  {
+    return false;
+  }
+  const std::int64_t receipt_ns = chassis_still_hold_receipt_ns_.load(
+    std::memory_order_acquire);
+  if (receipt_ns <= 0) {
+    return false;
+  }
+  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now_ns < receipt_ns) {
+    return false;
+  }
+  const double age_sec = static_cast<double>(now_ns - receipt_ns) * 1.0e-9;
+  return age_sec <= chassis_still_hold_timeout_sec_;
+}
+
 void PCLLocalization::initializePubSub()
 {
   RCLCPP_INFO(get_logger(), "initializePubSub");
@@ -49,6 +78,17 @@ void PCLLocalization::initializePubSub()
   map_switch_sub_ = create_subscription<std_msgs::msg::String>(
     "map_switch", rclcpp::QoS(rclcpp::KeepLast(1)).reliable(),
     std::bind(&PCLLocalization::switchMapCallback, this, std::placeholders::_1));
+
+  chassis_still_hold_sub_ = create_subscription<std_msgs::msg::Bool>(
+    chassis_still_hold_topic_,
+    rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
+    [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
+      const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+      chassis_still_hold_.store(bool(msg->data), std::memory_order_release);
+      chassis_still_hold_receipt_ns_.store(
+        msg->data ? now_ns : 0, std::memory_order_release);
+    });
 
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     "odom", rclcpp::SensorDataQoS(),
@@ -374,7 +414,7 @@ void PCLLocalization::initialPoseReceived(const geometry_msgs::msg::PoseWithCova
       RCLCPP_INFO(get_logger(), "IMU preintegration smoother initialized from initial pose");
     }
   }
-  pose_pub_->publish(*current_pose_with_cov_stamped_ptr_);
+  publishPoseMessage(*current_pose_with_cov_stamped_ptr_);
   if (publishPoseTransform(msg->header.stamp, current_pose_with_cov_stamped_ptr_->pose.pose)) {
     if (!publish_tf_) {
       RCLCPP_INFO(get_logger(), "TF broadcast disabled (publish_tf: false)");
@@ -809,6 +849,38 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
 
   applySoftOdomCorrectionGate(pipeline_result);
   logAlignmentPipelineRecovery(pipeline_result);
+  if (chassisStillHoldActive()) {
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 5000,
+      "chassis still hold: freezing NDT anchor and planar pose");
+    const auto handling =
+      lidar_localization::decideAlignmentPipelineHandling(pipeline_result);
+    if (handling.publish_terminal_status) {
+      publishAlignmentStatusForAttempt(
+        msg->header.stamp,
+        pipeline_result.status_level,
+        pipeline_result.status_message,
+        pipeline_result.selected_attempt,
+        filtered_point_count,
+        imu_prediction_ready,
+        registration_seed_source);
+    } else {
+      publishAlignmentStatusForAttempt(
+        msg->header.stamp,
+        pipeline_result.gate_result.status_level,
+        pipeline_result.gate_result.status_message,
+        pipeline_result.selected_attempt,
+        filtered_point_count,
+        imu_prediction_ready,
+        registration_seed_source);
+    }
+    if (current_pose_with_cov_stamped_ptr_) {
+      updatePredictionState(currentPoseMatrix(), scan_stamp_sec);
+    }
+    finishLocalReacquisitionConfirmation(false);
+    publishBridgePoseAsRejectedOutput(msg->header.stamp);
+    return;
+  }
   if (handleTerminalAlignmentPipelineResult(
       msg->header.stamp,
       pipeline_result,

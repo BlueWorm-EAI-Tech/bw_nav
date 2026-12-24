@@ -245,6 +245,8 @@ public:
     cloud_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::ConstSharedPtr
     imu_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::ConstSharedPtr
+    chassis_still_hold_sub_;
   rclcpp::CallbackGroup::SharedPtr imu_callback_group_;
   rclcpp::CallbackGroup::SharedPtr twist_callback_group_;
 
@@ -478,6 +480,12 @@ public:
   // camera_init local costmap/ESDF plane coplanar with the map/global costmap
   // when terrain elevation changes. Off by default.
   bool broadcast_planar_map_to_odom_{false};
+  bool chassis_still_hold_enabled_{true};
+  std::string chassis_still_hold_topic_{"/localization/chassis_still_hold"};
+  double chassis_still_hold_timeout_sec_{1.0};
+  std::size_t chassis_still_hold_min_accepted_updates_{3};
+  std::atomic<bool> chassis_still_hold_{false};
+  std::atomic<std::int64_t> chassis_still_hold_receipt_ns_{0};
   // Opt-in output continuity: while a scan is rejected/lost, /pcl_pose (the
   // benchmark's coverage/RMSE source) otherwise goes silent (only accepted
   // matches call publishCurrentPose). When set, publish the odom bridge pose
@@ -731,6 +739,9 @@ public:
     const builtin_interfaces::msg::Time & stamp,
     double fitness_score,
     double correction_rotation_deg);
+  bool chassisStillHoldActive() const;
+  geometry_msgs::msg::PoseWithCovarianceStamped planarizedPoseForOutput(
+    const geometry_msgs::msg::PoseWithCovarianceStamped & pose) const;
   void publishPoseMessage(
     const geometry_msgs::msg::PoseWithCovarianceStamped & pose);
   void appendCurrentPoseToPath(

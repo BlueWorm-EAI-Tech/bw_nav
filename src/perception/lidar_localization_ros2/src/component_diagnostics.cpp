@@ -152,17 +152,23 @@ PCLLocalization::AlignmentStatusEvaluation PCLLocalization::evaluateAlignmentSta
   evaluation.status_input = makeAlignmentStatusInput(publish_input);
   evaluation.status_preparation =
     lidar_localization::prepareAlignmentStatus(evaluation.status_input);
-  evaluation.reinitialization_request =
-    applyReinitializationRequestLatch(
-      stamp,
-      evaluation.status_preparation.reinitialization_request,
-      evaluation.status_input.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
-      evaluation.status_input.message == "ok" &&
-      std::isfinite(evaluation.status_input.fitness_score) &&
-      evaluation.status_input.fitness_score <= reinitialization_request_clear_max_fitness_ &&
-      std::isfinite(evaluation.status_input.correction_translation_m) &&
-      evaluation.status_input.correction_translation_m <=
-      reinitialization_request_clear_max_correction_translation_m_);
+  if (chassisStillHoldActive()) {
+    reinitialization_request_latch_ = {};
+    evaluation.reinitialization_request = ReinitializationRequestDecision{};
+    evaluation.reinitialization_request.reason = "chassis_still_hold";
+  } else {
+    evaluation.reinitialization_request =
+      applyReinitializationRequestLatch(
+        stamp,
+        evaluation.status_preparation.reinitialization_request,
+        evaluation.status_input.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+        evaluation.status_input.message == "ok" &&
+        std::isfinite(evaluation.status_input.fitness_score) &&
+        evaluation.status_input.fitness_score <= reinitialization_request_clear_max_fitness_ &&
+        std::isfinite(evaluation.status_input.correction_translation_m) &&
+        evaluation.status_input.correction_translation_m <=
+        reinitialization_request_clear_max_correction_translation_m_);
+  }
 
   const auto recovery_evaluation =
     lidar_localization::evaluateAlignmentStatusRecovery(
