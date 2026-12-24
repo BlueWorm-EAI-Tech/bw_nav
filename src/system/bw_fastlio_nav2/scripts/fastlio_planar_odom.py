@@ -185,6 +185,9 @@ class _ChassisOdomTracker:
     def latest(self) -> PlanarPose | None:
         return self._pose
 
+    def latest_velocity(self) -> tuple[float, float, float]:
+        return self._last_velocity
+
     def pose_at(self, stamp_sec: float) -> PlanarPose | None:
         if not self._samples:
             return None
@@ -305,6 +308,24 @@ def _compose_base_pose(
         _quaternion_multiply(body_orientation, body_to_base_rotation)
     )
     return base_position, base_orientation
+
+
+def _decompose_base_pose(
+    base_position: tuple[float, float, float],
+    base_orientation: tuple[float, float, float, float],
+    body_to_base_translation: tuple[float, float, float],
+    body_to_base_yaw: float,
+) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+    half_yaw = body_to_base_yaw * 0.5
+    inverse_rotation = (0.0, 0.0, -math.sin(half_yaw), math.cos(half_yaw))
+    body_orientation = _normalized_quaternion(
+        _quaternion_multiply(base_orientation, inverse_rotation)
+    )
+    offset = _rotate_vector(body_orientation, body_to_base_translation)
+    body_position = tuple(
+        base_position[index] - offset[index] for index in range(3)
+    )
+    return body_position, body_orientation
 
 
 def _derive_planar_twist(
@@ -586,6 +607,7 @@ class FastlioPlanarOdom(Node):
         self._last_valid_pose: PlanarPose | None = None
         self._last_valid_chassis_pose: PlanarPose | None = None
         self._last_hold_log_at = 0.0
+        self._last_fallback_log_at = 0.0
         self.get_logger().info(
             f"FAST-LIO planar odometry: {self.get_parameter('input_topic').value} "
             f"-> {self.output_topic}, child={self.base_frame}, "
@@ -839,6 +861,76 @@ class FastlioPlanarOdom(Node):
             source.header.stamp, body_position, body_orientation
         )
 
+    def _publish_chassis_fallback(
+        self, source: Odometry, current: PlanarPose, reason: str
+    ) -> bool:
+        tracker = self._chassis_tracker
+        if (
+            tracker is None
+            or not self.chassis_gate_enabled
+            or not tracker.fresh(self.chassis_feedback_max_age)
+            or self._last_valid_pose is None
+            or self._last_valid_chassis_pose is None
+            or self._last_valid_base_position is None
+            or self._last_valid_base_orientation is None
+        ):
+            return False
+        chassis_now = tracker.pose_at(current.stamp_sec)
+        if chassis_now is None:
+            return False
+        predicted = _predicted_pose_from_chassis(
+            self._last_valid_pose,
+            self._last_valid_chassis_pose,
+            chassis_now,
+        )
+        delta_yaw = _normalize_angle(predicted.yaw - self._last_valid_pose.yaw)
+        half_yaw = 0.5 * delta_yaw
+        delta_rotation = (0.0, 0.0, math.sin(half_yaw), math.cos(half_yaw))
+        base_orientation = _normalized_quaternion(
+            _quaternion_multiply(delta_rotation, self._last_valid_base_orientation)
+        )
+        base_position = (
+            predicted.x,
+            predicted.y,
+            self._last_valid_base_position[2],
+        )
+        body_position, body_orientation = _decompose_base_pose(
+            base_position,
+            base_orientation,
+            self.body_to_base_translation,
+            self.body_to_base_yaw,
+        )
+        vx, vy, angular = tracker.latest_velocity()
+        if math.hypot(vx, vy) < self.linear_deadband:
+            vx = 0.0
+            vy = 0.0
+        if abs(angular) < self.angular_deadband:
+            angular = 0.0
+        self.filtered_twist = (vx, vy, angular)
+        self._publish(
+            source, base_position, base_orientation, self.filtered_twist
+        )
+        self._publish_tf_transform(
+            source.header.stamp, body_position, body_orientation
+        )
+        self.previous = current
+        self._last_valid_pose = PlanarPose(
+            current.stamp_sec, predicted.x, predicted.y, predicted.yaw
+        )
+        self._last_valid_chassis_pose = chassis_now
+        self._last_valid_body_position = body_position
+        self._last_valid_body_orientation = body_orientation
+        self._last_valid_base_position = base_position
+        self._last_valid_base_orientation = base_orientation
+        now_monotonic = time.monotonic()
+        if now_monotonic - self._last_fallback_log_at >= self.hold_log_period:
+            self._last_fallback_log_at = now_monotonic
+            self.get_logger().warning(
+                f"Using chassis odometry fallback ({reason}); "
+                f"rejected={self.rejected_samples}"
+            )
+        return True
+
     def _hold_last_valid(self, source: Odometry, reason: str) -> None:
         self._zero_filter()
         if (
@@ -940,8 +1032,8 @@ class FastlioPlanarOdom(Node):
         else:
             output_step = 0.0
             output_yaw_step = 0.0
-        # 单个异常样本只冻结输出, 但 raw 前一帧必须继续推进; 否则
-        # 后续正常运动相对旧 raw 会永久超限, 把里程计锁死.
+        # raw 前一帧必须继续推进, 否则后续正常运动相对旧 raw 会永久超限;
+        # 异常时优先用底盘里程计从有效锚点递推输出, 避免里程计冻结.
         if dt > self.max_dt:
             invalid = (
                 translation > self.max_step
@@ -958,7 +1050,8 @@ class FastlioPlanarOdom(Node):
                     reason = f"chassis jump {chassis_detail}"
                 else:
                     reason = f"step={translation:.3f}m yaw={yaw_step:.3f}rad"
-                self._hold_last_valid(msg, reason)
+                if not self._publish_chassis_fallback(msg, current, reason):
+                    self._hold_last_valid(msg, reason)
                 return
             self._zero_filter()
             self._accept_sample(
@@ -998,7 +1091,8 @@ class FastlioPlanarOdom(Node):
                     f"step={translation:.3f}m yaw={yaw_step:.3f}rad "
                     f"speed={speed:.3f}m/s omega={raw_w:.3f}rad/s"
                 )
-            self._hold_last_valid(msg, reason)
+            if not self._publish_chassis_fallback(msg, current, reason):
+                self._hold_last_valid(msg, reason)
             return
 
         raw = (raw_vx, raw_vy, raw_w)
