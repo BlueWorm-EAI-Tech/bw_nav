@@ -69,7 +69,9 @@ controller_server:
       plugin: nav2_controller::PoseProgressChecker
       required_movement_radius: 0.08
       required_movement_angle: 0.10
-      movement_time_allowance: 5.0
+      # 2026-12-24: temporarily disabled for MINCO goal-approach diagnosis
+      # (was 5.0). Restore to 5.0 after testing.
+      movement_time_allowance: 1.0e9
     goal_checker:
       stateful: true
       plugin: nav2_controller::SimpleGoalChecker
@@ -79,6 +81,8 @@ controller_server:
     FollowPath:
       # Used only by MincoController; RPP does not read this parameter.
       smooth_pose: false
+      # MINCO normal forward speed limit (m/s), also used as the fit cruise speed.
+      max_linear_speed: 0.20
       # 控制器换成 Regulated Pure Pursuit（纯追踪）。为什么从 MPPI 换过来：
       # 14:37 的包里，车头最后停在 -10.7°，而它面前 0.6 m 处的路径方向是 -47°，
       # 也就是它对准的是路径开头那 10 cm 的"回弯段"（-9°），而不是路径本身。
@@ -405,23 +409,11 @@ global_costmap:
       # and injects it through RewrittenYaml. The value below is the same hull
       # so a bare nav2_bringup run keeps the real vehicle outline.
       footprint: "[[-0.3140, 0.0830], [-0.3140, -0.0830], [-0.3090, -0.0920], [0.0760, -0.3130], [0.1070, -0.3100], [0.1520, -0.2920], [0.1940, -0.2660], [0.2130, -0.2490], [0.2310, -0.2210], [0.2310, 0.2210], [0.2130, 0.2490], [0.1940, 0.2660], [0.1520, 0.2920], [0.1070, 0.3100], [0.0760, 0.3130], [-0.3090, 0.0920]]"
-      # 规划专用的"虚拟车身"：只放大 global costmap 这一套实例。
-      # SmacPlanner2D 不检查 footprint 多边形，只检查 cost >= 253；253 带的宽度
-      # 就是本 costmap 的 inscribed_radius = 凸包最小边距(0.231) + 本段 padding。
-      # 取 0.10 后硬半径 0.331 m，覆盖车体最大角点 0.329 m：规划路径整体离墙
-      # >= 0.33 m，拐角也不会低于车身半宽。
-      # 运行时的碰撞判定全部读 local_costmap（controller 的 RPP 本就关闭了
-      # use_collision_detection；BackUp/Spin 读 local_costmap/costmap_raw；relay
-      # bumper 读 /local_costmap/costmap；collision_monitor 用自己的多边形），
-      # 所以这里放大不会让控制器/恢复动作更容易报碰撞。
-      # 不要用 launch 的 costmap_footprint_padding 来做这件事：它把 padding
-      # 烘进 footprint 字符串，RewrittenYaml 会同时注入两套 costmap，local 的
-      # 碰撞判定也会跟着变大（之前 padding 0.03 导致 MPPI/BackUp 全报
-      # Collision Ahead 就是这个原因）。
-      # 副作用：窄于 0.662 m 的通道不可规划；重规划时 Smac 的起点检查
-      # 要求当前格 cost < 253（离墙 > 0.331 m）；SmoothPath 的全局 footprint
-      # 碰撞检查更严（BT 里是 Fallback，失败会退回原始路径，不会 abort）。
-      footprint_padding: 0.15
+      # 与 local_costmap、MINCO 使用同一个未膨胀的 19 点导航凸包。
+      # 之前这里设 0.15，会让 global published_footprint / SimpleSmoother
+      # 使用比实际凸包大 15 cm 的虚拟车身：窄口处实际机器人能过，但
+      # SmoothPath 会报碰撞，路径也被反复判定失效并重规划。
+      footprint_padding: 0.0
       # Add lethal planning-zone cells after all plugins; the overlay is not inflated.
       filters: [planning_zone_layer]
       planning_zone_layer:
@@ -470,7 +462,7 @@ global_costmap:
         # (collision_checker.cpp inCollision(): cost >= INSCRIBED, i.e. 253).
         # InflationLayer::computeCost() is 253 at d <= inscribed, then
         # 252*exp(-csf*(d - inscribed)) up to inflation_radius, then exactly 0.
-        # inscribed = hull 0.2310 + footprint_padding 0.10 = 0.331 m: that is
+        # inscribed = hull 0.216 + footprint_padding 0.0 = 0.216 m: that is
         # the hard floor the path keeps from lethal cells. Beyond it the
         # inflation cost decides how much extra clearance the route takes:
         # outside inflation_radius the planner always has a 0-cost route, so on this

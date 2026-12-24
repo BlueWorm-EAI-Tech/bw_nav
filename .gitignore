@@ -47,3 +47,8 @@ __pycache__/
 **/tests/
 **/test_*
 **/*_test.cpp
+
+# On-robot deploy cache and pre-change snapshots
+/.nav-deps/
+/.nav-backups/
+*.bak-*

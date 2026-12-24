@@ -28,7 +28,7 @@ def generate_launch_description():
     # install.sh selects the detected model; without it the default stays 360S.
     livox_driver = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
-            os.path.join(livox_share, "launch_ROS2", "msg_MID360s_launch.py")
+            os.path.join(livox_share, "launch_ROS2", "msg_MID360l_launch.py")
         )
     )
 
@@ -95,7 +95,9 @@ def generate_launch_description():
                 "ground_topic": "/ground_points_live",
                 "obstacle_topic": "/obstacle_points_live",
                 "voxel_leaf_size": 0.05,
-                "sensor_height": 0.18,
+                # /cloud_registered_body is the FAST-LIO body/IMU frame;
+                # measured lidar height ~0.34 m minus 0.04412 m extrinsic z.
+                "sensor_height": 0.296,
                 "num_iter": 3,
                 "num_lpr": 20,
                 "num_min_points": 10,

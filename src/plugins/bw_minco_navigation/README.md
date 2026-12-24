@@ -7,6 +7,7 @@
 - 以原始 `base_footprint` 位姿到 Nav2 路径末点的平面距离判定。20 cm 之外保留五次 MINCO 和差速 MPC；进入 20 cm 后，先撤掉巡航指令，等平移降下来，再原地对正目标航向。
 - 航向误差进入 `0.6 × yaw_goal_tolerance`，且实测角速度降至 `0.08 rad/s` 以内后，启用六步预测的全向位置修正。平移阶段只微调目标航向，不转向目标点连线；若航向误差再次超过验收容差，停止平移并重新对正。
 - `FollowPath.terminal_radius` 默认 `0.20` m，可缩小，不可放大。对位期间超出半径或超时则停止当前控制并由 Nav2 处理失败，不在圈外横移。末端合成平移速度不超过 `0.10 m/s`，旋转速度不超过 `0.30 rad/s`，并受配置和 Nav2 限速约束。足迹预测检查完整 `vx/vy/wz`。
+- 正常巡航前向速度上限由 `FollowPath.max_linear_speed` 控制（插件默认 `0.20 m/s`，当前 `nav2_omni.yaml` 设为 `0.40 m/s`）；该值同时作为 MINCO 轨迹拟合的巡航速度，之前硬编码的 `0.17 m/s` 上限已移除。
 - 末端控制使用 Nav2 路径末点及其时间戳（按 Humble GoalChecker 使用的变换方式）；验收仍以原始位姿同时满足位置和航向容差为准。诊断记录 `terminal_braking`、`terminal_heading`、`terminal_position` 阶段、`cmd_vy_mps` 和车体系位置误差。
 
 插件用局部代价地图检查车体轮廓和候选运动，不替代全局规划或 Nav2 恢复行为。MINCO 模式不启动独立的逃逸节点；显式选择 RPP 时保持原有行为。

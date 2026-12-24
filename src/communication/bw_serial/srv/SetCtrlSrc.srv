@@ -1,4 +1,31 @@
+# 控制位数值。语义由 bw_serial 与调用方按协议版本解释，保持 int64 以兼容历史调用。
 int64 value
+
+# 请求来源（router 规范化来源）：vr / sdk / file / force_handle / action_studio。
+# 空字符串或非法值表示协商请求：服务端只返回当前权威来源与代际，不应用控制位。
+string source
+
+# 服务端权威签发的控制权代际。0 表示客户端尚未取得，服务端返回当前代际且不应用控制位。
+# 代际只在服务端切源时递增，重启后不复用；客户端本地模式 epoch 不能替代它。
+uint64 control_epoch
+
+# 客户端本次请求标识，仅用于匹配回执，不是控制权凭据。
+uint64 request_id
+
 ---
+# 控制位已被接纳并应用（V1/V2 保持历史语义，始终为 true 表示已写入）。
 bool success
-string message 
+
+# 来源与当前权威控制源一致。false 表示请求来源不是当前所有者。
+bool authorized
+
+string message
+
+# 服务端当前权威来源（可能为空，表示尚未收到 sys/input_mode_state）。
+string source
+
+# 服务端当前权威代际。
+uint64 control_epoch
+
+# 回显请求标识。
+uint64 request_id

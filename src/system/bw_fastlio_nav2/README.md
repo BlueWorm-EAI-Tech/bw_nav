@@ -188,6 +188,8 @@ In the existing MID360 launch, `controller_mode` defaults to `minco`, which sele
 
 The self-filter uses each selected URDF link's collision mesh, not the whole navigation footprint. It performs containment-only filtering and preserves every surviving PointCloud2 record, fields and acquisition header. Missing acquisition-time collision TF stops output rather than using an old arm pose. Pro V3 feedback is sampled when `/nav2_odom` advances and is stamped in its LiDAR domain, provided feedback was received within 200 ms. This is bounded receive-time posture alignment, not per-beam arm sensing; calibration, feedback signs/zero and actual motion latency must still be validated. No observations or free rays are fabricated. See the [mapper contract](../../plugins/esdf_rogmap/README.md).
 
+The navigation and RadarStopZone hull is the URDF collision convex hull with links matching `footprint_exclude_links` omitted. The default excludes the Pro arm chains (`L_Shoulder*`, `L_Elbow*`, `L_Wrist*`, `L_Hand*` and the matching `R_*` names), so the folded arms do not add the long forward extension seen in Foxglove. `costmap_footprint_padding` stays `0.0`; no extra footprint extension is added. The self-filter still uses the complete URDF collision links; pass `footprint_exclude_links:=` to include the arms again.
+
 ESDF adds the obstacle-distance objective and its gradient to the existing MINCO fit, and an effective distance threshold to trajectory validation. Normal MINCO uses the distance field alone; it does not require an observed-free cell from the visibility grid or perform an ESDF check on every velocity arc. The original local Costmap footprint and arc guard is unchanged. ControllerServer remains the normal velocity owner; MINCO-specific single- and multi-goal trees use the ported `EsdfForwardRecovery` instead of reverse/spin and still consume the paired visibility grid. Recovery uses a separate stamped lease into the relay, not the legacy escape topic. The relay requires an explicit motion enable for the new mode. Hardware brake, transport timing, and coverage still require verification before driving.
 
 Add `foxglove:=true` to the usual launch arguments to expose the bridge at `ws://127.0.0.1:8765`. The terminal reports the installed [layout](config/mid360_nav2.foxglove.json) path. Use that layout in the existing Foxglove Desktop session: ROGMap shows `/esdf_work/viz/occupied_voxels`, and ESDF uses the float `distance_m` field on `/esdf_work/viz/esdf`. Both local views use `camera_init` and follow the robot position. No desktop process, login profile, or motion gate depends on the viewer.
@@ -225,7 +227,7 @@ The first run must remain disarmed:
 source install/setup.zsh
 ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
   enable_motion:=false \
-  body_to_base_x:=-0.1 body_to_base_y:=0.0 body_to_base_z:=-0.35 \
+  body_to_base_x:=-0.111 body_to_base_y:=-0.023 body_to_base_z:=-0.18 \
   body_to_base_roll:=0.0 body_to_base_pitch:=0.0 \
   body_to_base_yaw:=0.0
 ```
@@ -238,10 +240,12 @@ map for Nav2 and BBS global search, and FAST-LIO for the live
 map -> camera_init -> body -> base_footprint
 ```
 
-The measured sensor pose is `base_footprint -> body = (0.10, 0.0, 0.35) m`.
-The sensor and chassis axes are aligned: `+X` forward, `+Y` left and `+Z` up.
-The inverse TF is therefore
-`body -> base_footprint = (-0.10, 0.0, -0.35) m` with `yaw=0`.
+The measured lidar pose is about `(0.10, 0.0, 0.34) m` relative to the
+`base_footprint` frame origin and the floor. The lidar is `0.04412 m` above the
+FAST-LIO `body` (IMU) frame. The inverse TF is
+`body -> base_footprint = (-0.111, -0.023, -0.18) m` with `yaw=0`; the vertical
+offset was raised from `-0.193` to `-0.18` to better align the Pro arm collision
+meshes for self-filtering without exposing the forearm underside.
 
 FAST-LIO publishes pose-only `/Odometry`; its twist is zero. The
 `fastlio_planar_odom` node composes the sensor extrinsic, differentiates the

@@ -1,6 +1,8 @@
 """MID360 3D localization, automatic relocalization, Nav2 and chassis bridge."""
 
 import os
+import json
+import atexit
 import sys
 import math
 import tempfile
@@ -41,6 +43,7 @@ _LAUNCH_DIR = Path(__file__).resolve().parent
 if str(_LAUNCH_DIR) not in sys.path:
     sys.path.insert(0, str(_LAUNCH_DIR))
 
+from nav_domain_manager import discover, reserve, middleware_for
 from urdf_model import resolve_urdf_model
 
 
@@ -56,17 +59,37 @@ def _visualization_actions(context, integration_share, use_sim_time):
             raise RuntimeError(
                 "foxglove:=true requires foxglove_bridge; install ros-humble-foxglove-bridge."
             ) from exc
+        light = _as_bool(context, 'foxglove_light')
+        layout = 'mid360_nav2.foxglove.json' if light else 'mid360_nav2.full.foxglove.json'
+        preview = []
+        bridge_limits = {}
+        if light:
+            preview.append(Node(package='bw_fastlio_nav2', executable='foxglove_preview.py',
+                                output='screen'))
+            # Keep raw cloud/grid channels out of the WebSocket even with a cached layout.
+            # Client publishers and service names are independent of this display list.
+            channels = [
+                '^/(tf|tf_static|map|map_metadata|robot_description|nav2_odom|Odometry)$',
+                '^/(plan|received_global_plan|local_plan|goal_pose|initialpose|clicked_point|waypoints)$',
+                '^/(cmd_vel|cmd_vel_nav|cmd_vel_safe|speed_limit|behavior_tree_log)$',
+                '^/(nav/preview/.*|nav/viz/.*|planning_zones/markers|esdf_work/recovery_path)$',
+                '^/(localization/pose_with_covariance|odom_bridge_pose|nav/control_ready|nav/control_clear)$',
+                '^/.*/_action/status$',
+            ]
+            bridge_limits = {'topic_whitelist': repr(channels), 'message_backlog_size': '48'}
         # Scope the included XML's launch arguments to avoid overriding Nav2's.
-        return [Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
+        return [*preview, Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
                      name="nav_collision_markers", output="screen",
                      parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}]),
-                LogInfo(msg=f"Foxglove layout: {integration_share}/config/mid360_nav2.foxglove.json"),
+                LogInfo(msg=f"Foxglove layout: {integration_share}/config/{layout}"),
                 GroupAction(actions=[IncludeLaunchDescription(
             FrontendLaunchDescriptionSource(os.path.join(
                 bridge_share, "launch", "foxglove_bridge_launch.xml"
             )),
             launch_arguments={
-                "address": "127.0.0.1", "port": "8765", "use_sim_time": use_sim_time,
+                **bridge_limits,
+                "address": LaunchConfiguration("foxglove_address"),
+                "port": LaunchConfiguration("foxglove_port"), "use_sim_time": use_sim_time,
                 # Allow only the description package mesh directories (V6
                 # also uses uppercase .STL). Pro paths include version dots.
                 "asset_uri_allowlist": (
@@ -339,15 +362,22 @@ def _footprint_module():
 def _hull_polygon(context):
     """Convex hull of the chassis in base_footprint, before any padding.
 
-    The hull is cached so the costmap footprint and the collision_monitor
-    polygon share a single parse of the very same meshes.
+    Links matching ``footprint_exclude_links`` are left out, so folded arms do
+    not extend the navigation hull.  The hull is cached so the costmap
+    footprint and the collision_monitor polygon share one parse of the meshes.
     """
     urdf_path = _robot_urdf_path(context)
-    key = str(urdf_path)
+    exclude_links = _footprint_exclude_links(context)
+    key = (str(urdf_path), exclude_links)
     if key not in _FOOTPRINT_HULLS:
         _FOOTPRINT_HULLS[key] = _footprint_module().compute_polygon(
-            urdf_path, padding=0.0)
+            urdf_path, padding=0.0, exclude_links=exclude_links)
     return _FOOTPRINT_MODULES["module"], _FOOTPRINT_HULLS[key]
+
+
+def _footprint_exclude_links(context):
+    text = LaunchConfiguration("footprint_exclude_links").perform(context).strip()
+    return tuple(pattern.strip() for pattern in text.split(",") if pattern.strip())
 
 
 def _costmap_footprint(context):
@@ -516,7 +546,7 @@ def _launch_setup(context):
     # install.sh selects the detected model; without it the default stays 360S.
     livox_driver = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
-            os.path.join(livox_share, "launch_ROS2", "msg_MID360s_launch.py")
+            os.path.join(livox_share, "launch_ROS2", "msg_MID360l_launch.py")
         ),
         condition=IfCondition(LaunchConfiguration("start_lidar")),
     )
@@ -676,10 +706,11 @@ def _launch_setup(context):
             "obstacle_topic": "/obstacle_points_live",
             "restamp_output_to_now": False,
             "voxel_leaf_size": 0.05,
-            # ground_relative = z_body + sensor_height (patchwork hpp:144);
-            # the livox sits 0.18 m above base_footprint, so use the real value
-            # or the whole height band is shifted by 3 cm.
-            "sensor_height": 0.18,
+            # ground_relative = z_body + sensor_height (patchwork hpp:144).
+            # /cloud_registered_body is in the FAST-LIO body/IMU frame, not the
+            # lidar frame. The lidar is 0.04412 m above body; measured lidar
+            # height is ~0.34 m above the floor, so body height is ~0.296 m.
+            "sensor_height": 0.296,
             "num_iter": 3,
             "num_lpr": 20,
             "num_min_points": 10,
@@ -975,18 +1006,17 @@ def _launch_setup(context):
         )
     )
 
-    serial = Node(
-        package="bw_serial",
-        executable="mantis_comm_node",
-        name="mantis_comm_node",
-        namespace=robot_sn,
-        output="screen",
-        emulate_tty=True,
-        condition=IfCondition(LaunchConfiguration("start_serial")),
-        parameters=[{
-            "port_name": LaunchConfiguration("port_name"),
-            "baud_rate": LaunchConfiguration("baud_rate"),
-            "publish_frequency": LaunchConfiguration("serial_frequency"),
+    def arg(key):
+        return LaunchConfiguration(key).perform(context).strip()
+
+    chassis_backend = arg('chassis_backend')
+    if chassis_backend == 'auto':
+        chassis_backend = 'serial' if _as_bool(context, 'start_serial') else 'sdk'
+    motion = _as_bool(context, 'enable_motion') and chassis_backend != 'none'
+    serial_params = {
+            "port_name": arg("port_name"),
+            "baud_rate": int(arg("baud_rate")),
+            "publish_frequency": int(arg("serial_frequency")),
             "serial_command_diagnostics": True,
             "chassis_cmd_vel_timeout_sec": 0.25,
             "protocol_version": mantis_protocol,
@@ -994,30 +1024,14 @@ def _launch_setup(context):
             "robot_version": robot_profile.robot_version,
             "pelvis_startup_init_enabled": False,
             **pelvis_params,
-        }],
-    )
-    # Minimal relay: forward /cmd_vel verbatim, emit zero velocity when the
-    # command stream goes stale, and request the V3 arm/lower-body enable. All
-    # of the old speed shaping (V2 calibration tables, 0.427 m/s breakaway
-    # boost, lateral suppression, rear-turn latching, goal-rotation shaping,
-    # output clamping) used to live here and handed the chassis commands Nav2
-    # never asked for.
-    # The relay takes the velocity_smoother output directly, so collision_monitor
-    # is bypassed: /cmd_vel_safe is still published but nothing consumes it.
-    cmd_relay = Node(
-        package="bw_fastlio_nav2",
-        executable="nav_cmd_relay.py",
-        name="nav_cmd_relay",
-        namespace=robot_sn,
-        output="screen",
-        emulate_tty=True,
-        parameters=[{
-            "enable_motion": _as_bool(context, "enable_motion"),
+    }
+    relay_params = {
+            "enable_motion": motion,
+            "shutdown_mode": int(arg('shutdown_mode')),
             "input_topic": "/cmd_vel",
-            "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+            "use_sim_time": _as_bool(context, "use_sim_time"),
             "esdf_recovery_enabled": use_minco,
             "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
-            "output_topic": "Teleop/cmd_vel",
             "power_service": "set_ctrl_src",
             "command_timeout_sec": 0.25,
             "escape_topic": "/escape_cmd_vel",
@@ -1039,8 +1053,17 @@ def _launch_setup(context):
             "bumper_slow_m": 0.90,
             "bumper_half_width_m": 0.32,
             "bumper_blocked_cost": 100,
-        }],
-    )
+    }
+    # Native Nav2 action names stay unchanged; guard observes status only.
+    backend_config = dict(sn=robot_sn, backend=chassis_backend, motion=motion,
+                          timeout=float(arg('sdk_startup_timeout')),
+                          rate=float(arg('feedback_bridge_rate')), teleop=arg('teleop_domain_id'),
+                          serial=serial_params, relay=relay_params)
+    backend_manager = Node(package='bw_fastlio_nav2', executable='chassis_backend_manager.py',
+                           arguments=[json.dumps(backend_config)], output='screen',
+                           sigterm_timeout='10', sigkill_timeout='5')
+    guard = Node(package='bw_fastlio_nav2', executable='nav_control_guard.py', output='screen',
+                 parameters=[{'use_sim_time': ParameterValue(use_sim_time, value_type=bool)}])
 
     # Drives the robot out of a corner when Nav2 asks for motion and the base
     # has not moved for a second and a half. It bypasses collision_monitor,
@@ -1207,7 +1230,14 @@ def _launch_setup(context):
             "use_sim_time": use_sim_time,
         }.items(),
     )
+    external = discover(robot_sn, arg('teleop_domain_id'))
+    rmw = middleware_for(robot_sn)
+    nav_id, release = reserve(robot_sn, arg('nav_domain_id'), external, rmw=rmw)
+    atexit.register(release)
     return [
+        SetEnvironmentVariable('ROS_DOMAIN_ID', str(nav_id)),
+        SetEnvironmentVariable('RMW_IMPLEMENTATION', rmw),
+        LogInfo(msg=f'{robot_sn} navigation domain={nav_id}, external={external}, RMW={rmw}, backend={chassis_backend}, motion={motion}'),
         planning_zones,
         livox_driver,
         body_to_base,
@@ -1216,8 +1246,8 @@ def _launch_setup(context):
         *([robot_state_publisher] if robot_state_publisher else []),
         *([robot_joint_states] if robot_joint_states else []),
         planar_odom,
-        serial,
-        cmd_relay,
+        *([guard] if chassis_backend != 'none' else []),
+        backend_manager,
         # Do not let independent escape commands bypass MINCO's limits/checks.
         *([] if use_minco else [escape_node]),
         navigation_startup_handler,
@@ -1331,7 +1361,20 @@ def generate_launch_description():
                 "still waits for the startup gate either way."
             ),
         ),
-        DeclareLaunchArgument("start_serial", default_value="true"),
+        DeclareLaunchArgument('start_serial', default_value='false', description='Legacy: only used by chassis_backend:=auto'),
+        DeclareLaunchArgument('chassis_backend', default_value='sdk', choices=['sdk','serial','none','auto'],
+                              description='SDK with initial feedback fallback, standalone serial, or external management (none)'),
+        DeclareLaunchArgument('nav_domain_id', default_value='auto'),
+        DeclareLaunchArgument('teleop_domain_id', default_value='auto'),
+        DeclareLaunchArgument('shutdown_mode', default_value='0', choices=['0','1'],
+                              description='0: power off and release; 1: stop without requesting power off or release'),
+        DeclareLaunchArgument('sdk_startup_timeout', default_value='30.0'),
+        DeclareLaunchArgument('feedback_bridge_rate', default_value='0.0'),
+        DeclareLaunchArgument('foxglove_light', default_value='true', choices=['true','false'],
+                              description='Publish bandwidth-limited display copies and hide heavy raw topics'),
+        DeclareLaunchArgument('foxglove_address', default_value='0.0.0.0',
+                              description='Navigation Foxglove bind address; use 127.0.0.1 for local access only.'),
+        DeclareLaunchArgument('foxglove_port', default_value='8766'),
         DeclareLaunchArgument("enable_motion", default_value="false"),
         # The chassis turns linear.x into roughly a third of that in metres per
         # second: 0.30 in -> 0.097 m/s out, 0.50 in -> 0.171 m/s out, the same
@@ -1342,7 +1385,7 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],
-            description="Start Foxglove Bridge on 127.0.0.1:8765 instead of RViz.",
+            description="Start Foxglove Bridge on foxglove_address:foxglove_port instead of RViz.",
         ),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
@@ -1368,6 +1411,19 @@ def generate_launch_description():
         # radius in the YAML the padding is applied on top of 0.10 m instead.
         DeclareLaunchArgument("costmap_footprint_padding", default_value="0.0"),
         DeclareLaunchArgument("costmap_footprint", default_value=""),
+        DeclareLaunchArgument(
+            "footprint_exclude_links",
+            default_value=(
+                "L_Shoulder*,L_Elbow*,L_Wrist*,L_Hand*,"
+                "R_Shoulder*,R_Elbow*,R_Wrist*,R_Hand*"
+            ),
+            description=(
+                "Comma-separated fnmatch patterns of URDF links left out of the "
+                "navigation and RadarStopZone hull. The default drops the Pro "
+                "arm chains so folded arms add no forward extension; an empty "
+                "value keeps every collision link."
+            ),
+        ),
         # The stop polygon has its own margin, so it gets its own arguments.
         DeclareLaunchArgument(
             "collision_monitor_polygon_from_urdf", default_value="true"),
@@ -1391,8 +1447,16 @@ def generate_launch_description():
         # termios value that can carry a 254-byte V2 frame within a 1 ms cycle.
         DeclareLaunchArgument("baud_rate", default_value="4000000"),
         DeclareLaunchArgument("serial_frequency", default_value="1000"),
-        DeclareLaunchArgument("body_to_base_x", default_value="-0.14"),
-        DeclareLaunchArgument("body_to_base_y", default_value="0.0"),
+        # Pro 2.0 measured lidar pose: ~0.10 m ahead of base_footprint and
+        # ~0.34 m above the floor. The lidar is at body +
+        # (extrinsic_T: -0.011,-0.02329,0.04412).
+        # Self-filter arm alignment: -0.193 left a few arm-surface points above
+        # the forearm collision meshes; -0.18 (1.3 cm higher) matches the
+        # measured lidar height better. Raising further (e.g. -0.10) made the
+        # wrist/forearm underside reappear, so this is the usable calibration.
+        # Thus body -> base_footprint is:
+        DeclareLaunchArgument("body_to_base_x", default_value="-0.111"),
+        DeclareLaunchArgument("body_to_base_y", default_value="-0.023"),
         DeclareLaunchArgument("body_to_base_z", default_value="-0.18"),
         DeclareLaunchArgument("body_to_base_roll", default_value="0.0"),
         DeclareLaunchArgument("body_to_base_pitch", default_value="0.0"),

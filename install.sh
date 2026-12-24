@@ -84,6 +84,7 @@ BASE_APT=(
   libbullet-dev libassimp-dev libfmt-dev libtinyxml2-dev
 )
 ROS_APT=(
+  ros-humble-domain-bridge ros-humble-rmw-cyclonedds-cpp
   ros-humble-navigation2 ros-humble-nav2-bringup ros-humble-nav2-common
   ros-humble-nav2-map-server ros-humble-nav2-costmap-2d ros-humble-nav2-collision-monitor
   ros-humble-nav2-lifecycle-manager ros-humble-nav2-mppi-controller
@@ -128,6 +129,7 @@ UDEV_RULE="/etc/udev/rules.d/99-bw-nav-serial.rules"
 ASSUME_YES=false
 DRY_RUN=false
 CHECK_ONLY=false
+DDS_ONLY=false
 JOBS="$(nproc 2>/dev/null || echo 4)"
 # lidar_localization 组件每个 TU 的编译峰值约 2.9 GiB（PCL/rclcpp/Eigen 模板
 # 在 -O3 下全部展开，-O 级别几乎不影响），最重的 component_subscribers.cpp
@@ -219,6 +221,7 @@ ${SCRIPT_NAME} — nav_1 一键部署（单文件）
 
 选项：
   -y, --yes             所有确认都取默认值（雷达 IP 修改、DDS 配置取“不修改”）
+      --dds-only        仅配置 DDS，不扫描硬件、不重新编译
       --check           只检查依赖，不安装、不写配置、不编译
       --dry-run         只打印将要执行的动作，不改系统
       --host-ip <ip>    主机在雷达网段的 IP（不填则现场探测或询问）
@@ -250,6 +253,7 @@ parse_args() {
     case "$1" in
       -y|--yes) ASSUME_YES=true; shift ;;
       --check) CHECK_ONLY=true; shift ;;
+      --dds-only) DDS_ONLY=true; shift ;;
       --dry-run) DRY_RUN=true; shift ;;
       --host-ip) HOST_IP_ARG="${2:?--host-ip 需要 IP}"; shift 2 ;;
       --lidar-ip) LIDAR_IP_ARG="${2:?--lidar-ip 需要 IP}"; shift 2 ;;
@@ -470,15 +474,16 @@ apt_install() {
   ensure_sudo
   info "apt-get update"
   run_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq || warn "apt-get update 失败，继续用现有索引"
-  info "apt-get install -y ${pkgs[*]}"
-  if run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"; then
+  info "apt-get install -y ${pkgs[*]}（如系统正在更新，自动等待 dpkg 锁，最长 600 秒）"
+  if run_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "${pkgs[@]}"; then
     ok "apt 安装完成：${#pkgs[@]} 个包"
   else
+    (( ${#pkgs[@]} > 1 )) || return 1
     err "批量安装失败，改为逐个安装定位问题包"
     local p failed=0
     for p in "${pkgs[@]}"; do
       if pkg_installed "$p"; then skip "已安装：$p"; continue; fi
-      if run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$p"; then
+      if run_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "$p"; then
         ok "已安装：$p"
       else
         err "安装失败：$p"; failed=$((failed + 1))
@@ -1279,11 +1284,36 @@ print("|".join(values))
 PY_STATE
 }
 
+# 雷达直连没有 DHCP 服务，先启用专用静态连接，避免 DHCP 超时清掉临时地址。
+prepare_lidar_connection() {
+  local iface="$1" host="$2" profile="livox-$1" uuid
+  uuid="$(nmcli -g GENERAL.CON-UUID device show "$iface")"
+  if [[ -n $uuid && $uuid != -- ]] &&
+     [[ $(nmcli -g ipv4.method connection show uuid "$uuid") == manual ]]; then
+    return 0
+  fi
+  if ! ip -4 -o addr show dev "$iface" | awk '{print $4}' | grep -Fxq "$host/24"; then
+    run_root arping -D -q -c 2 -w 2 -I "$iface" "$host" || {
+      err "主机地址 $host 已占用或 ARP 检查失败"; return 1;
+    }
+  fi
+  act "启用雷达专用连接 $profile：$host/24（保留原 DHCP 配置）"
+  local settings=(connection.autoconnect yes connection.autoconnect-priority 100
+                  ipv4.method manual ipv4.addresses "$host/24" ipv4.never-default yes
+                  ipv6.method disabled)
+  if nmcli connection show id "$profile" >/dev/null 2>&1; then
+    run_root nmcli connection modify id "$profile" "${settings[@]}" || return 1
+  else
+    run_root nmcli connection add type ethernet ifname "$iface" con-name "$profile" "${settings[@]}" || return 1
+  fi
+  run_root nmcli connection up id "$profile" ifname "$iface"
+}
+
 persist_migrated_network() { # iface, old IP, new host, new lidar, serial
   local iface="$1" old_ip="$2" new_host="$3" new_lidar="$4" serial="$5" conn cidr
   local old_sub="${old_ip%.*}"
+  prepare_lidar_connection "$iface" "$new_host" || return 1
   conn="$(nmcli -g GENERAL.CON-UUID device show "$iface")" || return 1
-  [[ -n $conn && $conn != -- ]] || { err "$iface 没有活跃的 NetworkManager 连接"; return 1; }
   if ! ip -4 -o addr show dev "$iface" | awk '{print $4}' | grep -qx "$new_host/24"; then
     run_root arping -D -q -c 2 -w 2 -I "$iface" "$new_host" || return 1
     run_root ip addr add "$new_host/24" dev "$iface" || return 1
@@ -1338,12 +1368,10 @@ resume_lidar_migration() {
 migration_transaction() ( # isolate temporary-file cleanup from the installer EXIT trap
   local iface="$1" old_ip="$2" serial="$3" dev="$4" new_sub="$5" new_host="$6" new_lidar="$7"
   local old_sub="${old_ip%.*}"
-  local dir conn old_host="" cidr candidate rc old_added=false route_added=false new_added=false write_started=false complete=false
+  local dir old_host="" cidr candidate rc old_added=false route_added=false new_added=false write_started=false complete=false
   command -v nmcli >/dev/null && command -v arping >/dev/null || {
     err "自动迁移需要 NetworkManager/nmcli 和 arping"; return 1;
   }
-  conn="$(nmcli -g GENERAL.CON-UUID device show "$iface")" || return 1
-  [[ -n $conn && $conn != -- ]] || { err "$iface 没有活跃的 NetworkManager 连接，停止迁移"; return 1; }
   livox_ok || { err "缺少支持 MID360L 的 Livox-SDK2，不能写入雷达 IP"; return 1; }
   if [[ -n $(ss -H -lun '( sport = :56000 or sport = :56101 or sport = :56201 or sport = :56301 or sport = :56401 or sport = :56501 )') ]]; then
     err "Livox UDP 端口已占用，请先停止雷达驱动或其他 SDK 程序"; return 1
@@ -1352,6 +1380,7 @@ migration_transaction() ( # isolate temporary-file cleanup from the installer EX
   transaction_cleanup() {
     # Before sending a write, remove only temporary state created by this transaction.
     if ! $write_started; then
+      err "本次尚未向雷达写入新 IP，原地址为 $old_ip"
       if $route_added; then run_root ip route del "$old_ip/32" dev "$iface" >/dev/null 2>&1 || true; fi
       if $old_added; then run_root ip addr del "$old_host/32" dev "$iface" >/dev/null 2>&1 || true; fi
       if $new_added; then run_root ip addr del "$new_host/24" dev "$iface" >/dev/null 2>&1 || true; fi
@@ -1363,6 +1392,7 @@ migration_transaction() ( # isolate temporary-file cleanup from the installer EX
   }
   trap transaction_cleanup EXIT
   build_lidar_ip_setter "$dir" || return 1
+  prepare_lidar_connection "$iface" "$new_host" || return 1
   while read -r cidr; do
     if [[ ${cidr%/*} == "$old_sub".* && ${cidr%/*} != "$old_ip" ]]; then old_host="${cidr%/*}"; break; fi
   done < <(ip -4 -o addr show dev "$iface" | awk '$3 == "inet" {print $4}')
@@ -1644,7 +1674,7 @@ maybe_change_lidar_ip() { # 侦测到雷达 IP 后询问是否经 SDK 改写
     act "跨网段修改雷达 IP：${LIDAR_IP} → ${target}，主机 ${new_host}/24"
     if ! migration_transaction "$LIDAR_IFACE" "$LIDAR_IP" "$LIDAR_SN" "$LIDAR_DEV_TYPE" \
          "$target_sub" "$new_host" "$target"; then
-      err "雷达 IP 修改失败，停止部署；雷达可能位于 ${LIDAR_IP} 或 ${target}"
+      err "雷达 IP 迁移未完成，停止部署；请查看上方具体原因"
       return 1
     fi
     HOST_IP="$new_host"; HOST_CIDR="$new_host/24"
@@ -2471,6 +2501,14 @@ main() {
   info "时间：$(date '+%F %T')"
   $DRY_RUN && warn "dry-run 模式：只打印动作，不修改系统"
   [[ -n $LOG_FILE ]] && info "日志：$LOG_FILE"
+
+  if $DDS_ONLY && ! $CHECK_ONLY; then
+    configure_dds
+    info "DDS 实现：$DDS_RESULT"
+    finish_dds
+    (( ${#ERRORS[@]} == 0 )) || exit 1
+    exit 0
+  fi
 
   check_dependencies
   if $CHECK_ONLY; then

@@ -155,6 +155,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `rviz` | `true` | 未启用 Foxglove 时，是否启动 RViz |
 | `foxglove` | `false` | 设为 `true` 启动 Foxglove Bridge；此时该 launch 不启动 RViz |
 | `urdf_model` | `std` | 按型号选择 URDF：`pro`、`std`，或 description 包中任意 `<名称>.urdf` 的 stem；仅当 `robot_urdf` 为空时生效，默认使用 STD 模型 |
+| `footprint_exclude_links` | `L_Shoulder*,L_Elbow*,L_Wrist*,L_Hand*,R_Shoulder*,R_Elbow*,R_Wrist*,R_Hand*` | 从导航/停止区凸包中排除的 URDF link（逗号分隔，支持 fnmatch 通配）；默认排除 Pro 手臂链，避免折叠手臂把前向凸包撑大，置空则包含全部碰撞网格 |
 
 底盘协议 `protocol_version`、机器人版本 `robot_version`、串口 `port_name`、波特率 `baud_rate` 和串口频率 `serial_frequency` 分别默认使用 `v3`、`2.0`、`/dev/bw_chassis`、`4000000` 和 `1000`，按上述配置启动时无需传入。
 

@@ -133,10 +133,13 @@ install(PROGRAMS
   scripts/fastlio_planar_odom.py
   scripts/pro_feedback_joint_states.py
   scripts/nav_collision_markers.py
+  scripts/foxglove_preview.py
   scripts/navigation_startup_gate.py
   scripts/publish_start_pose.py
   scripts/urdf_footprint.py
   scripts/nav_cmd_relay.py
+  scripts/chassis_backend_manager.py
+  scripts/nav_control_guard.py
   scripts/escape_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -144,6 +147,7 @@ install(PROGRAMS
 # The launch file imports urdf_footprint to derive the costmap footprint, which
 # only resolves inside a symlink build; keep a plain copy in share/ as well so a
 # copied install still finds it.
+install(FILES launch/nav_domain_manager.py DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/urdf_footprint.py
   DESTINATION share/${PROJECT_NAME}/scripts
 )
