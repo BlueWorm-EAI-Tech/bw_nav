@@ -849,7 +849,10 @@ void PCLLocalization::cloudReceived(const sensor_msgs::msg::PointCloud2::ConstSh
 
   applySoftOdomCorrectionGate(pipeline_result);
   logAlignmentPipelineRecovery(pipeline_result);
-  if (chassisStillHoldActive()) {
+  if (
+    chassisStillHoldActive() && pipeline_result.should_continue &&
+    !pipeline_result.gate_result.reject_measurement)
+  {
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 5000,
       "chassis still hold: freezing NDT anchor and planar pose");

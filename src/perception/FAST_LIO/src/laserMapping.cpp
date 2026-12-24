@@ -57,6 +57,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
@@ -548,13 +549,27 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
 
 void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
 {
-    int size = feats_undistort->points.size();
+    if (!Measures.lidar)
+    {
+        return;
+    }
+    // Publish the raw body-frame scan with the fixed LiDAR->IMU extrinsic.
+    // feats_undistort depends on the EKF velocity/pose; when FAST-LIO
+    // diverges, feeding it to localization/obstacles would distort the scan
+    // with a false motion estimate.
+    const int size = Measures.lidar->points.size();
     PointCloudXYZI::Ptr laserCloudIMUBody(new PointCloudXYZI(size, 1));
 
     for (int i = 0; i < size; i++)
     {
-        RGBpointBodyLidarToIMU(&feats_undistort->points[i], \
-                            &laserCloudIMUBody->points[i]);
+        const PointType &pi = Measures.lidar->points[i];
+        V3D p_body_lidar(pi.x, pi.y, pi.z);
+        V3D p_body_imu = Lidar_R_wrt_IMU * p_body_lidar + Lidar_T_wrt_IMU;
+        PointType &po = laserCloudIMUBody->points[i];
+        po.x = p_body_imu(0);
+        po.y = p_body_imu(1);
+        po.z = p_body_imu(2);
+        po.intensity = pi.intensity;
     }
 
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
@@ -986,6 +1001,16 @@ public:
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
         }
         sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
+        sub_fastlio_reset_ = this->create_subscription<std_msgs::msg::Bool>(
+            "/localization/fastlio_reset_request",
+            rclcpp::QoS(1).reliable(),
+            [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
+                if (!msg->data) {return;}
+                RCLCPP_WARN(
+                    this->get_logger(),
+                    "FAST-LIO reset requested; exiting for launch respawn");
+                rclcpp::shutdown();
+            });
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
@@ -1196,6 +1221,7 @@ private:
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_fastlio_reset_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl_pc_;
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;
 

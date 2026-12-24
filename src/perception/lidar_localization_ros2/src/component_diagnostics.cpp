@@ -152,7 +152,10 @@ PCLLocalization::AlignmentStatusEvaluation PCLLocalization::evaluateAlignmentSta
   evaluation.status_input = makeAlignmentStatusInput(publish_input);
   evaluation.status_preparation =
     lidar_localization::prepareAlignmentStatus(evaluation.status_input);
-  if (chassisStillHoldActive()) {
+  if (
+    chassisStillHoldActive() &&
+    evaluation.status_input.level == diagnostic_msgs::msg::DiagnosticStatus::OK)
+  {
     reinitialization_request_latch_ = {};
     evaluation.reinitialization_request = ReinitializationRequestDecision{};
     evaluation.reinitialization_request.reason = "chassis_still_hold";

@@ -328,6 +328,40 @@ def _decompose_base_pose(
     return body_position, body_orientation
 
 
+def _apply_planar_offset_to_body(
+    position: tuple[float, float, float],
+    orientation: tuple[float, float, float, float],
+    offset_x: float,
+    offset_y: float,
+    offset_yaw: float,
+) -> tuple[
+    tuple[float, float, float], tuple[float, float, float, float]
+]:
+    if offset_x == 0.0 and offset_y == 0.0 and offset_yaw == 0.0:
+        return position, orientation
+    x, y, z = position
+    cos_yaw = math.cos(offset_yaw)
+    sin_yaw = math.sin(offset_yaw)
+    out_position = (
+        cos_yaw * x - sin_yaw * y + offset_x,
+        sin_yaw * x + cos_yaw * y + offset_y,
+        z,
+    )
+    if abs(offset_yaw) < 1.0e-12:
+        return out_position, orientation
+    half_yaw = 0.5 * offset_yaw
+    offset_rotation = (
+        0.0,
+        0.0,
+        math.sin(half_yaw),
+        math.cos(half_yaw),
+    )
+    out_orientation = _normalized_quaternion(
+        _quaternion_multiply(offset_rotation, orientation)
+    )
+    return out_position, out_orientation
+
+
 def _derive_planar_twist(
     previous: PlanarPose,
     current: PlanarPose,
@@ -393,6 +427,16 @@ class FastlioPlanarOdom(Node):
             "chassis_still_hold_topic", "/localization/chassis_still_hold")
         self.declare_parameter("chassis_still_publish_period_sec", 0.2)
         self.declare_parameter("hold_log_period_sec", 2.0)
+        self.declare_parameter("fastlio_reset_enabled", True)
+        self.declare_parameter(
+            "fastlio_reset_request_topic",
+            "/localization/fastlio_reset_request",
+        )
+        self.declare_parameter("fastlio_reset_reject_count", 15)
+        self.declare_parameter("fastlio_reset_gap_sec", 1.0)
+        self.declare_parameter("fastlio_reset_cooldown_sec", 5.0)
+        self.declare_parameter("fallback_publish_period_sec", 0.05)
+        self.declare_parameter("raw_odom_timeout_sec", 0.25)
 
         self.output_topic = str(self.get_parameter("output_topic").value)
         self.base_frame = str(self.get_parameter("base_frame_id").value)
@@ -501,6 +545,27 @@ class FastlioPlanarOdom(Node):
         self.hold_log_period = float(
             self.get_parameter("hold_log_period_sec").value
         )
+        self.fastlio_reset_enabled = bool(
+            self.get_parameter("fastlio_reset_enabled").value
+        )
+        self.fastlio_reset_topic = str(
+            self.get_parameter("fastlio_reset_request_topic").value
+        )
+        self.fastlio_reset_reject_count = int(
+            self.get_parameter("fastlio_reset_reject_count").value
+        )
+        self.fastlio_reset_gap = float(
+            self.get_parameter("fastlio_reset_gap_sec").value
+        )
+        self.fastlio_reset_cooldown = float(
+            self.get_parameter("fastlio_reset_cooldown_sec").value
+        )
+        self.fallback_publish_period = float(
+            self.get_parameter("fallback_publish_period_sec").value
+        )
+        self.raw_odom_timeout = float(
+            self.get_parameter("raw_odom_timeout_sec").value
+        )
         if not 0.0 < self.alpha <= 1.0:
             raise ValueError("filter_alpha must be in (0, 1]")
         if not 0.0 < self.min_dt < self.max_dt:
@@ -526,6 +591,18 @@ class FastlioPlanarOdom(Node):
             or self.chassis_still_publish_period <= 0.0
         ):
             raise ValueError("chassis still hold limits are invalid")
+        if (
+            self.fastlio_reset_reject_count <= 0
+            or not math.isfinite(self.fastlio_reset_gap)
+            or self.fastlio_reset_gap <= 0.0
+            or not math.isfinite(self.fastlio_reset_cooldown)
+            or self.fastlio_reset_cooldown < 0.0
+            or not math.isfinite(self.fallback_publish_period)
+            or self.fallback_publish_period <= 0.0
+            or not math.isfinite(self.raw_odom_timeout)
+            or self.raw_odom_timeout <= 0.0
+        ):
+            raise ValueError("FAST-LIO reset parameters are invalid")
 
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -591,6 +668,20 @@ class FastlioPlanarOdom(Node):
             self.chassis_still_publish_period,
             self._publish_chassis_still_hold,
         )
+        self._fastlio_reset_pub = self.create_publisher(
+            Bool, self.fastlio_reset_topic, 10
+        )
+        self.create_timer(
+            self.fallback_publish_period, self._publish_fallback_on_timeout
+        )
+        self._last_odom_receipt_wall = 0.0
+        self._fastlio_reject_streak = 0
+        self._fastlio_reset_requested = False
+        self._last_reset_request_time = -1.0e9
+        self._last_raw_stamp: float | None = None
+        self._odom_offset_x = 0.0
+        self._odom_offset_y = 0.0
+        self._odom_offset_yaw = 0.0
         self.previous: PlanarPose | None = None
         self.filtered_twist = (0.0, 0.0, 0.0)
         self.rejected_samples = 0
@@ -608,6 +699,11 @@ class FastlioPlanarOdom(Node):
         self._last_valid_chassis_pose: PlanarPose | None = None
         self._last_hold_log_at = 0.0
         self._last_fallback_log_at = 0.0
+        self.get_logger().info(
+            f"FAST-LIO reset enabled={self.fastlio_reset_enabled} "
+            f"rejects={self.fastlio_reset_reject_count} "
+            f"topic={self.fastlio_reset_topic}"
+        )
         self.get_logger().info(
             f"FAST-LIO planar odometry: {self.get_parameter('input_topic').value} "
             f"-> {self.output_topic}, child={self.base_frame}, "
@@ -847,6 +943,7 @@ class FastlioPlanarOdom(Node):
         base_orientation: tuple[float, float, float, float],
         twist: tuple[float, float, float],
     ) -> None:
+        self._fastlio_reject_streak = 0
         self.previous = current
         self._last_valid_pose = current
         if self._chassis_tracker is not None and self.chassis_gate_enabled:
@@ -860,6 +957,131 @@ class FastlioPlanarOdom(Node):
         self._publish_tf_transform(
             source.header.stamp, body_position, body_orientation
         )
+
+    def _publish_fallback_on_timeout(self) -> None:
+        if self.previous is None or self._last_odom_receipt_wall <= 0.0:
+            return
+        now_wall = time.monotonic()
+        if now_wall - self._last_odom_receipt_wall <= self.raw_odom_timeout:
+            return
+        now = self.get_clock().now()
+        stamp_sec = now.nanoseconds * 1.0e-9
+        source = Odometry()
+        source.header.stamp = now.to_msg()
+        source.header.frame_id = self.tf_parent_frame
+        source.child_frame_id = self.base_frame
+        current = PlanarPose(
+            stamp_sec,
+            self._last_valid_pose.x if self._last_valid_pose else 0.0,
+            self._last_valid_pose.y if self._last_valid_pose else 0.0,
+            self._last_valid_pose.yaw if self._last_valid_pose else 0.0,
+        )
+        if not self._publish_chassis_fallback(
+            source, current, "raw odometry timeout"
+        ):
+            self._hold_last_valid(source, "raw odometry timeout")
+
+    def _note_fastlio_result(self, accepted: bool, reason: str) -> None:
+        if accepted:
+            self._fastlio_reject_streak = 0
+            return
+        if not self.fastlio_reset_enabled:
+            return
+        if "chassis jump" not in reason and "map divergence" not in reason:
+            return
+        self._fastlio_reject_streak += 1
+        if self._fastlio_reject_streak < self.fastlio_reset_reject_count:
+            return
+        if self._fastlio_reset_requested:
+            return
+        now_monotonic = time.monotonic()
+        if now_monotonic - self._last_reset_request_time < self.fastlio_reset_cooldown:
+            return
+        self._fastlio_reset_requested = True
+        self._last_reset_request_time = now_monotonic
+        self._fastlio_reject_streak = 0
+        message = Bool()
+        message.data = True
+        self._fastlio_reset_pub.publish(message)
+        self.get_logger().error(
+            f"FAST-LIO raw odometry diverged persistently ({reason}); "
+            "requested node reset"
+        )
+
+    def _reanchor_fastlio_epoch(
+        self,
+        msg: Odometry,
+        raw_body_position: tuple[float, float, float],
+        raw_body_orientation: tuple[float, float, float, float],
+        raw_base_position: tuple[float, float, float],
+        raw_base_yaw: float,
+        stamp_sec: float,
+    ) -> bool:
+        if self._last_valid_pose is None:
+            return False
+        target = self._last_valid_pose
+        tracker = self._chassis_tracker
+        if (
+            tracker is not None
+            and self.chassis_gate_enabled
+            and tracker.fresh(self.chassis_feedback_max_age)
+            and self._last_valid_chassis_pose is not None
+        ):
+            chassis_now = tracker.pose_at(stamp_sec)
+            if chassis_now is not None:
+                target = _predicted_pose_from_chassis(
+                    self._last_valid_pose,
+                    self._last_valid_chassis_pose,
+                    chassis_now,
+                )
+        offset_yaw = _normalize_angle(target.yaw - raw_base_yaw)
+        cos_yaw = math.cos(offset_yaw)
+        sin_yaw = math.sin(offset_yaw)
+        raw_x = raw_base_position[0]
+        raw_y = raw_base_position[1]
+        self._odom_offset_x = target.x - (cos_yaw * raw_x - sin_yaw * raw_y)
+        self._odom_offset_y = target.y - (sin_yaw * raw_x + cos_yaw * raw_y)
+        self._odom_offset_yaw = offset_yaw
+        body_position, body_orientation = _apply_planar_offset_to_body(
+            raw_body_position,
+            raw_body_orientation,
+            self._odom_offset_x,
+            self._odom_offset_y,
+            self._odom_offset_yaw,
+        )
+        base_position, base_orientation = _compose_base_pose(
+            body_position,
+            body_orientation,
+            self.body_to_base_translation,
+            self.body_to_base_yaw,
+        )
+        base_yaw = _yaw_from_quaternion(base_orientation)
+        current = PlanarPose(
+            stamp_sec, base_position[0], base_position[1], base_yaw
+        )
+        self._odom_base_samples.clear()
+        self._odom_base_samples.append(current)
+        self.previous = current
+        self.rejected_samples = 0
+        self._fastlio_reject_streak = 0
+        self._fastlio_reset_requested = False
+        self._zero_filter()
+        self._accept_sample(
+            msg,
+            current,
+            body_position,
+            body_orientation,
+            base_position,
+            base_orientation,
+            (0.0, 0.0, 0.0),
+        )
+        self.get_logger().info(
+            "FAST-LIO epoch re-anchored without output jump "
+            f"offset=({self._odom_offset_x:.3f}, "
+            f"{self._odom_offset_y:.3f}, "
+            f"{self._odom_offset_yaw:.3f}rad)"
+        )
+        return True
 
     def _publish_chassis_fallback(
         self, source: Odometry, current: PlanarPose, reason: str
@@ -962,17 +1184,52 @@ class FastlioPlanarOdom(Node):
             )
 
     def _on_odometry(self, msg: Odometry) -> None:
+        self._last_odom_receipt_wall = time.monotonic()
         stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1.0e-9
-        body_position = (
+        raw_body_position = (
             msg.pose.pose.position.x,
             msg.pose.pose.position.y,
             msg.pose.pose.position.z,
         )
-        body_orientation = (
+        raw_body_orientation = (
             msg.pose.pose.orientation.x,
             msg.pose.pose.orientation.y,
             msg.pose.pose.orientation.z,
             msg.pose.pose.orientation.w,
+        )
+        try:
+            raw_base_position, raw_base_orientation = _compose_base_pose(
+                raw_body_position,
+                raw_body_orientation,
+                self.body_to_base_translation,
+                self.body_to_base_yaw,
+            )
+            raw_base_yaw = _yaw_from_quaternion(raw_base_orientation)
+        except ValueError as exc:
+            self.get_logger().error(f"Rejected invalid FAST-LIO orientation: {exc}")
+            return
+
+        raw_gap = (
+            self._last_raw_stamp is not None
+            and stamp - self._last_raw_stamp > self.fastlio_reset_gap
+        )
+        self._last_raw_stamp = stamp
+        if raw_gap and self._reanchor_fastlio_epoch(
+            msg,
+            raw_body_position,
+            raw_body_orientation,
+            raw_base_position,
+            raw_base_yaw,
+            stamp,
+        ):
+            return
+
+        body_position, body_orientation = _apply_planar_offset_to_body(
+            raw_body_position,
+            raw_body_orientation,
+            self._odom_offset_x,
+            self._odom_offset_y,
+            self._odom_offset_yaw,
         )
         try:
             base_position, base_orientation = _compose_base_pose(
@@ -1007,6 +1264,17 @@ class FastlioPlanarOdom(Node):
 
         if self._chassis_still_now():
             self.previous = current
+            map_diverged, _, map_detail = self._map_pose_gate(
+                current.stamp_sec
+            )
+            chassis_jump, chassis_detail = self._chassis_jump(current)
+            if chassis_jump:
+                hold_reason = f"chassis jump {chassis_detail}"
+            elif map_diverged:
+                hold_reason = f"map divergence {map_detail}"
+            else:
+                hold_reason = ""
+            self._note_fastlio_result(not hold_reason, hold_reason)
             self._hold_last_valid(msg, "chassis still hold")
             return
 
@@ -1050,6 +1318,7 @@ class FastlioPlanarOdom(Node):
                     reason = f"chassis jump {chassis_detail}"
                 else:
                     reason = f"step={translation:.3f}m yaw={yaw_step:.3f}rad"
+                self._note_fastlio_result(False, reason)
                 if not self._publish_chassis_fallback(msg, current, reason):
                     self._hold_last_valid(msg, reason)
                 return
@@ -1091,6 +1360,7 @@ class FastlioPlanarOdom(Node):
                     f"step={translation:.3f}m yaw={yaw_step:.3f}rad "
                     f"speed={speed:.3f}m/s omega={raw_w:.3f}rad/s"
                 )
+            self._note_fastlio_result(False, reason)
             if not self._publish_chassis_fallback(msg, current, reason):
                 self._hold_last_valid(msg, reason)
             return
