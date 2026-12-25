@@ -83,7 +83,7 @@ controller_server:
       # MINCO normal forward speed limit (m/s), also used as the fit cruise speed.
       # 上坡目标 0.70 m/s; 平地/下坡通过 terrain_speed 比例保持 0.51/0.27 m/s.
       max_linear_speed: 0.70
-      # 与 max_linear_speed 按同比例调整, 保持平地/下坡角速度上限不变.
+      # 角速度上限独立于地形百分比限速, 全地形保持同一转向能力.
       max_angular_speed: 0.6417
       # 控制器换成 Regulated Pure Pursuit（纯追踪）。为什么从 MPPI 换过来：
       # 14:37 的包里，车头最后停在 -10.7°，而它面前 0.6 m 处的路径方向是 -47°，

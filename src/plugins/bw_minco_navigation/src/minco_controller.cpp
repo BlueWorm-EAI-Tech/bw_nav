@@ -506,8 +506,8 @@ public:
     // 末端对位已限制到低速, 不再叠加地形限速, 避免无法完成 5cm 对位.
     if (!dock_phase && speed_limit_ != nav2_costmap_2d::NO_SPEED_LIMIT) {
       if (percentage_) {
+        // 地形限速只压低线速度, 角速度上限保持不变, 避免上坡时转向增益被放大.
         linear_cap *= speed_limit_ / 100.0;
-        angular_cap *= speed_limit_ / 100.0;
       } else {
         linear_cap = std::min(linear_cap, speed_limit_);
       }
