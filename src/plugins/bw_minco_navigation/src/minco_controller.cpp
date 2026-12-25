@@ -348,13 +348,17 @@ public:
     dock_speed_ = parameter(node, prefix + "terminal_speed", 0.10);
     dock_timeout_ = parameter(node, prefix + "terminal_timeout", 15.0);
     dock_radius_ = parameter(node, prefix + "terminal_radius", TerminalControl::radius_m);
+    dock_enter_radius_ = parameter(node, prefix + "terminal_enter_radius", 0.20);
     if (dock_radius_ > TerminalControl::radius_m) {
       throw PlannerException("MINCO terminal_radius cannot exceed 0.40 m");
+    }
+    if (dock_enter_radius_ > dock_radius_) {
+      throw PlannerException("MINCO terminal_enter_radius cannot exceed terminal_radius");
     }
     frequency_ = parameter(node, "controller_frequency", 10.0);
     for (const auto x : {pending_timeout_, rearm_timeout_, pose_timeout_, transform_timeout_,
       collision_horizon_, tracking_limit_, vmax_, wmax_, amax_, awmax_, dock_speed_,
-      dock_timeout_, dock_radius_, frequency_})
+      dock_timeout_, dock_radius_, dock_enter_radius_, frequency_})
     {
       if (!positive(x)) {
         throw PlannerException("MINCO limits and timeouts must be positive finite numbers");
@@ -539,7 +543,7 @@ public:
     const double yaw_tol = yawTolerance();
     const double c = std::cos(raw_state.z()), sn = std::sin(raw_state.z());
     error_body_ = Eigen::Vector2d(c * error.x() + sn * error.y(), -sn * error.x() + c * error.y());
-    if (phase_ != Phase::dock && !partial_ && distance <= dock_radius_) {
+    if (phase_ != Phase::dock && !partial_ && distance <= dock_enter_radius_) {
       beginDock();
     }
     if (phase_ != Phase::dock && debug_reference_ &&
@@ -1348,7 +1352,7 @@ private:
   static constexpr int horizon_ = 12;
   double pending_timeout_{}, rearm_timeout_{}, pose_timeout_{}, transform_timeout_{};
   double vmax_{}, wmax_{}, amax_{}, awmax_{}, tracking_limit_{}, collision_horizon_{};
-  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, frequency_{}, dt_{}, fit_ms_{};
+  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, dock_enter_radius_{}, frequency_{}, dt_{}, fit_ms_{};
   double progress_{}, dock_elapsed_{}, speed_limit_{nav2_costmap_2d::NO_SPEED_LIMIT};
 };
 }  // namespace bw_minco_navigation
