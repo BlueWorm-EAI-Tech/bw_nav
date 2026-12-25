@@ -28,6 +28,7 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
   <exec_depend>bw_nav_domain_bridge</exec_depend>
+  <exec_depend>bw_bt</exec_depend>
   <exec_depend>rmw_cyclonedds_cpp</exec_depend>
   <exec_depend>bw_serial</exec_depend>
   <exec_depend>bw_utils</exec_depend>

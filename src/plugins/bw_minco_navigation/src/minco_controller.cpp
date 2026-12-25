@@ -349,7 +349,7 @@ public:
     dock_timeout_ = parameter(node, prefix + "terminal_timeout", 15.0);
     dock_radius_ = parameter(node, prefix + "terminal_radius", TerminalControl::radius_m);
     if (dock_radius_ > TerminalControl::radius_m) {
-      throw PlannerException("MINCO terminal_radius cannot exceed 0.20 m");
+      throw PlannerException("MINCO terminal_radius cannot exceed 0.40 m");
     }
     frequency_ = parameter(node, "controller_frequency", 10.0);
     for (const auto x : {pending_timeout_, rearm_timeout_, pose_timeout_, transform_timeout_,

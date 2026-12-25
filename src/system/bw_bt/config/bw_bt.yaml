@@ -8,7 +8,9 @@ navigate_action: /navigate_to_pose
 
 # 先取消高层任务，再取消仍在执行的底层任务。填写 Nav2 实际启用的 action。
 mission_actions: [/navigate_to_pose, /navigate_through_poses, /follow_waypoints]
-execution_actions: [/compute_path_to_pose, /compute_path_through_poses, /smooth_path, /follow_path, /backup, /spin, /wait, /drive_on_heading]
+# 与导航 launch 中 behavior_server 的 behavior_plugins 保持一致：
+# 该 launch 用 esdf_forward_recovery + wait 替换了 spin/backup/drive_on_heading。
+execution_actions: [/compute_path_to_pose, /compute_path_through_poses, /smooth_path, /follow_path, /wait, /esdf_forward_recovery]
 
 robot_base_frame: base_footprint
 map_topic: /map

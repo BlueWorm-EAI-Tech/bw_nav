@@ -51,6 +51,52 @@ def _as_bool(context, name):
     return LaunchConfiguration(name).perform(context).lower() in ("true", "1", "yes")
 
 
+def _load_bw_bt_points(points_file, names):
+    # Resolve bw_bt point names from the JSON written by ./points.
+    resolved = {key: None for key in names}
+    path = Path(points_file).expanduser()
+    data = None
+    message = None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        message = f"点位文件不存在：{path}；bw_bt 巡逻点保持未配置"
+    except (OSError, json.JSONDecodeError) as exc:
+        message = f"点位文件无法读取：{path}：{exc}；bw_bt 巡逻点保持未配置"
+    if message is None and not isinstance(data, dict):
+        message = f"点位文件格式错误（顶层必须是 JSON 对象）：{path}；bw_bt 巡逻点保持未配置"
+    if message:
+        get_logger('bw_bt').error(message)
+        data = None
+    for key, raw_name in names.items():
+        name = str(raw_name).strip()
+        if not name:
+            continue
+        point = data.get(name) if isinstance(data, dict) else None
+        try:
+            if not isinstance(point, dict):
+                raise ValueError('未找到该名称')
+            if point.get('frame_id') != 'map' or point.get('child_frame_id') != 'base_footprint':
+                raise ValueError(
+                    f"frame_id/child_frame_id={point.get('frame_id')!r}/{point.get('child_frame_id')!r}")
+            x, y = float(point['x']), float(point['y'])
+            if 'yaw_rad' in point:
+                yaw = float(point['yaw_rad'])
+            else:
+                qx, qy, qz, qw = (float(point[k]) for k in ('qx', 'qy', 'qz', 'qw'))
+                yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+            if not all(math.isfinite(value) for value in (x, y, yaw)):
+                raise ValueError('坐标不是有限数值')
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            get_logger('bw_bt').error(
+                f"巡逻点 {key}='{name}' 读取失败（{path}）：{exc}；该项保持未配置")
+            continue
+        resolved[key] = [x, y, yaw]
+        get_logger('bw_bt').info(
+            f"巡逻点 {key} <- {name}: x={x:.3f} y={y:.3f} yaw={yaw:.3f}")
+    return resolved
+
+
 def _visualization_actions(context, integration_share, use_sim_time):
     if _as_bool(context, "foxglove"):
         try:
@@ -477,6 +523,7 @@ def _launch_setup(context):
         ),
     }
     use_minco = LaunchConfiguration("controller_mode").perform(context) == "minco"
+    use_esdf = use_minco and _as_bool(context, "minco_esdf")
     if use_minco:
         rewrites.update(_minco_goal_overrides(context, nav2_params))
     footprint = _costmap_footprint(context)
@@ -485,7 +532,7 @@ def _launch_setup(context):
     use_sim_time = LaunchConfiguration("use_sim_time")
     esdf_actions = []
     nav_source = str(nav2_params)
-    if use_minco:
+    if use_esdf:
         esdf_actions, margin = _esdf_sensor_actions(context, fast_lio_share, use_sim_time)
         nav_source = _esdf_minco_params(nav2_params, footprint, margin)
         for param, tree in (("default_nav_to_pose_bt_xml", "navigate_to_pose_esdf_minco.xml"),
@@ -1026,7 +1073,7 @@ def _launch_setup(context):
             "shutdown_mode": int(arg('shutdown_mode')),
             "input_topic": "/cmd_vel",
             "use_sim_time": _as_bool(context, "use_sim_time"),
-            "esdf_recovery_enabled": use_minco,
+            "esdf_recovery_enabled": use_esdf,
             "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
             "power_service": "set_ctrl_src",
             "command_timeout_sec": 0.25,
@@ -1230,6 +1277,54 @@ def _launch_setup(context):
     rmw = middleware_for(robot_sn)
     nav_id, release = reserve(robot_sn, arg('nav_domain_id'), external, rmw=rmw)
     atexit.register(release)
+    # bw_bt patrol supervisor: same navigation domain as this launch. Its
+    # command/status server domain defaults to the external domain the bridge
+    # uses (teleop/task side), unless explicitly overridden.
+    bw_bt_launch = []
+    try:
+        bw_bt_share = get_package_share_directory('bw_bt')
+        bw_bt_source = Path(bw_bt_share) / 'config' / 'bw_bt.yaml'
+        bw_bt_cfg = yaml.safe_load(bw_bt_source.read_text(encoding='utf-8'))
+        if not isinstance(bw_bt_cfg, dict):
+            raise ValueError(f'{bw_bt_source} 顶层必须是 YAML 映射')
+        server_arg = arg('bw_bt_server_domain_id').strip()
+        if server_arg.lower() == 'auto':
+            bw_bt_server = int(external) if external is not None else 0
+        else:
+            bw_bt_server = int(server_arg)
+        names = {'patrol_a': arg('bw_bt_patrol_a'),
+                 'patrol_b': arg('bw_bt_patrol_b'),
+                 'standby': arg('bw_bt_standby')}
+        points = _load_bw_bt_points(arg('bw_bt_points_file'), names)
+        bw_bt_cfg['nav_domain_id'] = int(nav_id)
+        bw_bt_cfg['server_domain_id'] = bw_bt_server
+        bw_bt_cfg['execution_actions'] = (
+            ['/compute_path_to_pose', '/compute_path_through_poses', '/smooth_path', '/follow_path', '/wait', '/esdf_forward_recovery']
+            if use_esdf else
+            ['/compute_path_to_pose', '/compute_path_through_poses', '/smooth_path', '/follow_path', '/backup', '/spin', '/wait', '/drive_on_heading']
+        )
+        for key in ('patrol_a', 'patrol_b', 'standby'):
+            bw_bt_cfg[key] = points.get(key)
+        if not str(bw_bt_cfg.get('robot_sn', '')).strip():
+            bw_bt_cfg['robot_sn'] = robot_sn
+        if bw_bt_server == int(nav_id):
+            raise ValueError(f'bw_bt 服务域 {bw_bt_server} 与导航域 {nav_id} 相同')
+        with tempfile.NamedTemporaryFile(mode='w', prefix='bw_bt_', suffix='.yaml',
+                                         delete=False, encoding='utf-8') as stream:
+            yaml.safe_dump(bw_bt_cfg, stream, sort_keys=False, allow_unicode=True)
+            bw_bt_config_path = Path(stream.name)
+        atexit.register(bw_bt_config_path.unlink, missing_ok=True)
+        get_logger('bw_bt').info(
+            f'bw_bt: nav_domain={nav_id}, server_domain={bw_bt_server}, '
+            f'patrol_a={names["patrol_a"]}->{bw_bt_cfg["patrol_a"]}, '
+            f'patrol_b={names["patrol_b"]}->{bw_bt_cfg["patrol_b"]}, '
+            f'standby={names["standby"]}->{bw_bt_cfg["standby"]}')
+        bw_bt_launch = [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(bw_bt_share, 'launch', 'bw_bt.launch.py')),
+            launch_arguments={'config': str(bw_bt_config_path)}.items(),
+        )]
+    except Exception as exc:
+        get_logger('bw_bt').error(f'bw_bt 未启动：{exc}')
     return [
         SetEnvironmentVariable('ROS_DOMAIN_ID', str(nav_id)),
         SetEnvironmentVariable('RMW_IMPLEMENTATION', rmw),
@@ -1244,6 +1339,7 @@ def _launch_setup(context):
         planar_odom,
         *([guard] if chassis_backend != 'none' else []),
         backend_manager,
+        *bw_bt_launch,
         # Do not let independent escape commands bypass MINCO's limits/checks.
         *([] if use_minco else [escape_node]),
         navigation_startup_handler,
@@ -1299,6 +1395,12 @@ def generate_launch_description():
             description="Select the controller: MINCO by default, or rpp for the legacy RPP controller.",
         ),
         DeclareLaunchArgument(
+            "minco_esdf",
+            default_value="false",
+            choices=["true", "false"],
+            description="Use ESDF optimization and ESDF recovery with MINCO; default off restores ESDF-free MINCO.",
+        ),
+        DeclareLaunchArgument(
             "minco_xy_goal_tolerance",
             default_value="0.05",
             description="MINCO-only goal position tolerance in meters.",
@@ -1346,6 +1448,19 @@ def generate_launch_description():
             "start_pose_points_file",
             default_value=str(workspace / "maps/points.json"),
         ),
+        DeclareLaunchArgument(
+            "bw_bt_points_file",
+            default_value=str(workspace / "maps/points.json"),
+            description="Point file written by ./points for bw_bt patrol goals",
+        ),
+        DeclareLaunchArgument("bw_bt_patrol_a", default_value="p1",
+                              description="Named point from ./points used as patrol point A"),
+        DeclareLaunchArgument("bw_bt_patrol_b", default_value="p2",
+                              description="Named point from ./points used as patrol point B"),
+        DeclareLaunchArgument("bw_bt_standby", default_value="standby",
+                              description="Named point from ./points used as the standby pose"),
+        DeclareLaunchArgument("bw_bt_server_domain_id", default_value="auto",
+                              description="bw_bt command/status domain; auto = bridge external domain"),
         DeclareLaunchArgument("start_lidar", default_value="true"),
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument(
@@ -1375,7 +1490,7 @@ def generate_launch_description():
         # slope in every bag recorded so far. MPPI plans in m/s, so a 0.30 m/s
         # command has to leave here as ~0.88 or the arc it drew is three times
         # wider than the one the base actually drives.
-        DeclareLaunchArgument("linear_scale", default_value="3.0"),
+        DeclareLaunchArgument("linear_scale", default_value="1.0"),
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],

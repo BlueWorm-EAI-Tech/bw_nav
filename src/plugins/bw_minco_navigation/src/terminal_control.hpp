@@ -43,7 +43,7 @@ inline Eigen::Vector3d integrateBodyTwist(
 class TerminalControl
 {
 public:
-  static constexpr double radius_m = 0.20;
+  static constexpr double radius_m = 0.40;
 
   void reset() {aligning_ = true;}
   bool aligning() const {return aligning_;}
