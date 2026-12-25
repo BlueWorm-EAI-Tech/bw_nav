@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """坡道状态估计与 Nav2 SpeedLimit 发布节点.
 
-输入为 /nav2_odom 的车体平面速度和独立 3D 姿态话题 (默认 /fastlio/attitude).
-沿实际运动方向计算坡度, 经过低通、滞回和持续时间确认后输出平地/上坡/下坡
-三档速度比例, 通过 nav2_msgs/SpeedLimit 交给 controller_server 的 speed_limit_topic.
+输入为 /nav2_odom 的完整姿态四元数和车体平面速度. 沿实际运动方向计算坡度,
+经过低通、滞回和持续时间确认后输出平地/上坡/下坡三档速度比例, 通过
+nav2_msgs/SpeedLimit 交给 controller_server 的 speed_limit_topic.
+支持 /terrain/mode_override 固定覆盖 UPHILL, 在返程 C0 后提前进入上坡速度模式.
 """
 from __future__ import annotations
 
@@ -14,13 +15,15 @@ from typing import Optional
 
 import rclpy
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from geometry_msgs.msg import QuaternionStamped, Twist
+from geometry_msgs.msg import Twist
 from nav2_msgs.msg import SpeedLimit
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Float32, String
 
 
+AUTO = "AUTO"
 UNKNOWN = "UNKNOWN"
 FLAT = "FLAT"
 UPHILL = "UPHILL"
@@ -292,12 +295,8 @@ class TerrainSpeedNode(Node):
     def __init__(self) -> None:
         super().__init__("terrain_speed")
         self._odom_topic = str(self.declare_parameter("odom_topic", "/nav2_odom").value)
-        self._attitude_topic = str(
-            self.declare_parameter("attitude_topic", "/fastlio/attitude").value)
-        self._attitude_timeout = float(
-            self.declare_parameter("attitude_timeout_sec", 0.5).value)
-        if not math.isfinite(self._attitude_timeout) or self._attitude_timeout <= 0.0:
-            raise ValueError("attitude_timeout_sec 必须为正有限数")
+        self._mode_override_topic = str(self.declare_parameter(
+            "mode_override_topic", "/terrain/mode_override").value)
         self._base_frame_id = str(
             self.declare_parameter("base_frame_id", "base_footprint").value)
         self._speed_limit_topic = str(
@@ -350,10 +349,9 @@ class TerrainSpeedNode(Node):
                 "scale_down_rate_per_sec", 1.5).value),
         )
         self._classifier = TerrainClassifier(self._config)
+        self._mode_override = AUTO
         self._last_logged_state = UNKNOWN
         self._last_odom_frame = ""
-        self._attitude: Optional[tuple] = None
-        self._attitude_at: Optional[float] = None
         self._stale_warned = False
         self._command_x = 0.0
         self._command_y = 0.0
@@ -367,14 +365,29 @@ class TerrainSpeedNode(Node):
         self.create_subscription(
             Odometry, self._odom_topic, self._on_odom, 10)
         self.create_subscription(
-            QuaternionStamped, self._attitude_topic, self._on_attitude, 10)
+            String, self._mode_override_topic, self._on_mode_override,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                       reliability=ReliabilityPolicy.RELIABLE))
         self.create_subscription(
             Twist, self._cmd_vel_topic, self._on_command, 10)
         self.create_timer(self._publish_period, self._publish)
         self.get_logger().info(
-            f"terrain_speed: {self._odom_topic} + {self._attitude_topic} -> {self._speed_limit_topic} "
-            f"(UP={self._config.uphill_scale:.2f}, FLAT={self._config.flat_scale:.2f}, "
+            f"terrain_speed: {self._odom_topic} -> {self._speed_limit_topic} "
+            f"(override={self._mode_override_topic}, "
+            f"UP={self._config.uphill_scale:.2f}, FLAT={self._config.flat_scale:.2f}, "
             f"DOWN={self._config.downhill_scale:.2f}, UNKNOWN={self._config.unknown_scale:.2f})")
+
+    def _on_mode_override(self, message: String) -> None:
+        mode = str(message.data).strip().upper()
+        if mode not in (AUTO, UPHILL):
+            self.get_logger().warning(
+                f"忽略未知 terrain override: {message.data!r}",
+                throttle_duration_sec=5.0)
+            return
+        if mode == self._mode_override:
+            return
+        self._mode_override = mode
+        self.get_logger().info(f"terrain mode override -> {mode}")
 
     def _on_command(self, message: Twist) -> None:
         x = float(message.linear.x)
@@ -385,60 +398,49 @@ class TerrainSpeedNode(Node):
         self._command_y = y
         self._command_at = time.monotonic()
 
-    def _on_attitude(self, message: QuaternionStamped) -> None:
-        q = message.quaternion
-        quaternion = normalize_quaternion(q.x, q.y, q.z, q.w)
-        if quaternion is None:
-            return
-        self._attitude = quaternion
-        self._attitude_at = time.monotonic()
-
     def _on_odom(self, message: Odometry) -> None:
         if message.child_frame_id and message.child_frame_id != self._base_frame_id:
             self.get_logger().warning(
                 f"忽略 child_frame_id={message.child_frame_id} 的里程计, 期望 {self._base_frame_id}",
                 throttle_duration_sec=5.0)
             return
-        now = time.monotonic()
         q = message.pose.pose.orientation
         quaternion = normalize_quaternion(q.x, q.y, q.z, q.w)
-        if (self._attitude is not None and self._attitude_at is not None
-                and now - self._attitude_at <= self._attitude_timeout):
-            quaternion = self._attitude
-        else:
-            self.get_logger().warning(
-                f"3D attitude 不可用或已超时, 回退到 {self._odom_topic} 姿态",
-                throttle_duration_sec=5.0)
+        now = time.monotonic()
         command_x = command_y = 0.0
         if (self._command_at is not None
                 and now - self._command_at <= self._config.command_timeout_sec):
             command_x, command_y = self._command_x, self._command_y
-        changed = self._classifier.update(
+        self._classifier.update(
             now, quaternion, float(message.twist.twist.linear.x),
             float(message.twist.twist.linear.y), command_x, command_y,
             float(message.twist.twist.angular.z))
         self._last_odom_frame = message.header.frame_id
         self._stale_warned = False
-        if changed or self._classifier.state != self._last_logged_state:
-            self._last_logged_state = self._classifier.state
-            self.get_logger().info(
-                f"terrain state -> {self._classifier.state}: "
-                f"slope={math.degrees(self._classifier.slope_rad):+.2f} deg, "
-                f"speed={self._classifier.speed:.2f} m/s, "
-                f"scale={self._classifier.scale:.2f}, "
-                f"dir={self._classifier.direction_source}")
 
     def _publish(self) -> None:
         now = time.monotonic()
-        changed = self._classifier.mark_stale(now)
-        if changed:
-            self._last_logged_state = self._classifier.state
+        stale_changed = self._classifier.mark_stale(now)
+        if stale_changed:
             self.get_logger().warning("terrain state -> UNKNOWN: 里程计超时")
         if (self._classifier.odom_age_at(now) is None and not self._stale_warned):
             self._stale_warned = True
             self.get_logger().warning("terrain_speed 尚未收到里程计, 使用保守速度比例")
         state = self._classifier.state
         scale = self._classifier.scale
+        if self._mode_override == UPHILL and state != UNKNOWN:
+            state = UPHILL
+            scale = self._config.scale_for(UPHILL)
+        if state != self._last_logged_state:
+            self._last_logged_state = state
+            if not (state == UNKNOWN and stale_changed):
+                self.get_logger().info(
+                    f"terrain state -> {state}: "
+                    f"slope={math.degrees(self._classifier.slope_rad):+.2f} deg, "
+                    f"speed={self._classifier.speed:.2f} m/s, "
+                    f"scale={scale:.2f}, "
+                    f"dir={self._classifier.direction_source}, "
+                    f"override={self._mode_override}")
         slope = self._classifier.slope_rad
         limit = SpeedLimit()
         limit.header.stamp = self.get_clock().now().to_msg()
@@ -455,6 +457,7 @@ class TerrainSpeedNode(Node):
         status.message = state
         status.values = [
             KeyValue(key="state", value=state),
+            KeyValue(key="mode_override", value=self._mode_override),
             KeyValue(key="slope_rad", value=f"{slope:.6f}"),
             KeyValue(key="slope_deg", value=f"{math.degrees(slope):.3f}"),
             KeyValue(key="grade_percent", value=f"{math.tan(slope) * 100.0:.3f}"),
