@@ -59,24 +59,20 @@ def _visualization_actions(context, integration_share, use_sim_time):
             raise RuntimeError(
                 "foxglove:=true requires foxglove_bridge; install ros-humble-foxglove-bridge."
             ) from exc
-        light = _as_bool(context, 'foxglove_light')
-        layout = 'mid360_nav2.foxglove.json' if light else 'mid360_nav2.full.foxglove.json'
-        preview = []
-        bridge_limits = {}
-        if light:
-            preview.append(Node(package='bw_fastlio_nav2', executable='foxglove_preview.py',
-                                output='screen'))
-            # Keep raw cloud/grid channels out of the WebSocket even with a cached layout.
-            # Client publishers and service names are independent of this display list.
-            channels = [
-                '^/(tf|tf_static|map|map_metadata|robot_description|nav2_odom|Odometry)$',
-                '^/(plan|received_global_plan|local_plan|goal_pose|initialpose|clicked_point|waypoints)$',
-                '^/(cmd_vel|cmd_vel_nav|cmd_vel_safe|speed_limit|behavior_tree_log)$',
-                '^/(nav/preview/.*|nav/viz/.*|planning_zones/markers|esdf_work/recovery_path)$',
-                '^/(localization/pose_with_covariance|odom_bridge_pose|nav/control_ready|nav/control_clear)$',
-                '^/.*/_action/status$',
-            ]
-            bridge_limits = {'topic_whitelist': repr(channels), 'message_backlog_size': '48'}
+        layout = 'mid360_nav2.foxglove.json'
+        preview = [Node(package='bw_fastlio_nav2', executable='foxglove_preview.py',
+                        output='screen')]
+        # Keep raw cloud/grid channels out of the WebSocket even with a cached layout.
+        # Client publishers and service names are independent of this display list.
+        channels = [
+            '^/(tf|tf_static|map|map_metadata|robot_description|nav2_odom|Odometry)$',
+            '^/(plan|received_global_plan|local_plan|goal_pose|initialpose|clicked_point|waypoints)$',
+            '^/(cmd_vel|cmd_vel_nav|cmd_vel_safe|speed_limit|behavior_tree_log)$',
+            '^/(nav/preview/.*|nav/viz/.*|planning_zones/markers|esdf_work/recovery_path)$',
+            '^/(localization/pose_with_covariance|odom_bridge_pose|nav/control_ready|nav/control_clear)$',
+            '^/.*/_action/status$',
+        ]
+        bridge_limits = {'topic_whitelist': repr(channels), 'message_backlog_size': '48'}
         # Scope the included XML's launch arguments to avoid overriding Nav2's.
         return [*preview, Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
                      name="nav_collision_markers", output="screen",
@@ -1370,8 +1366,6 @@ def generate_launch_description():
                               description='0: power off and release; 1: stop without requesting power off or release'),
         DeclareLaunchArgument('sdk_startup_timeout', default_value='30.0'),
         DeclareLaunchArgument('feedback_bridge_rate', default_value='0.0'),
-        DeclareLaunchArgument('foxglove_light', default_value='true', choices=['true','false'],
-                              description='Publish bandwidth-limited display copies and hide heavy raw topics'),
         DeclareLaunchArgument('foxglove_address', default_value='0.0.0.0',
                               description='Navigation Foxglove bind address; use 127.0.0.1 for local access only.'),
         DeclareLaunchArgument('foxglove_port', default_value='8766'),
