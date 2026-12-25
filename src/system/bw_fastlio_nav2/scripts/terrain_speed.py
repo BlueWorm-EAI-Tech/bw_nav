@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """坡道状态估计与 Nav2 SpeedLimit 发布节点.
 
-输入为 /nav2_odom 的完整姿态四元数和车体平面速度. 沿实际运动方向计算坡度,
-经过低通、滞回和持续时间确认后输出平地/上坡/下坡三档速度比例, 通过
-nav2_msgs/SpeedLimit 交给 controller_server 的 speed_limit_topic.
+输入为 /nav2_odom 的车体平面速度和独立 3D 姿态话题 (默认 /fastlio/attitude).
+沿实际运动方向计算坡度, 经过低通、滞回和持续时间确认后输出平地/上坡/下坡
+三档速度比例, 通过 nav2_msgs/SpeedLimit 交给 controller_server 的 speed_limit_topic.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Optional
 
 import rclpy
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import QuaternionStamped, Twist
 from nav2_msgs.msg import SpeedLimit
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
@@ -292,6 +292,12 @@ class TerrainSpeedNode(Node):
     def __init__(self) -> None:
         super().__init__("terrain_speed")
         self._odom_topic = str(self.declare_parameter("odom_topic", "/nav2_odom").value)
+        self._attitude_topic = str(
+            self.declare_parameter("attitude_topic", "/fastlio/attitude").value)
+        self._attitude_timeout = float(
+            self.declare_parameter("attitude_timeout_sec", 0.5).value)
+        if not math.isfinite(self._attitude_timeout) or self._attitude_timeout <= 0.0:
+            raise ValueError("attitude_timeout_sec 必须为正有限数")
         self._base_frame_id = str(
             self.declare_parameter("base_frame_id", "base_footprint").value)
         self._speed_limit_topic = str(
@@ -346,6 +352,8 @@ class TerrainSpeedNode(Node):
         self._classifier = TerrainClassifier(self._config)
         self._last_logged_state = UNKNOWN
         self._last_odom_frame = ""
+        self._attitude: Optional[tuple] = None
+        self._attitude_at: Optional[float] = None
         self._stale_warned = False
         self._command_x = 0.0
         self._command_y = 0.0
@@ -359,10 +367,12 @@ class TerrainSpeedNode(Node):
         self.create_subscription(
             Odometry, self._odom_topic, self._on_odom, 10)
         self.create_subscription(
+            QuaternionStamped, self._attitude_topic, self._on_attitude, 10)
+        self.create_subscription(
             Twist, self._cmd_vel_topic, self._on_command, 10)
         self.create_timer(self._publish_period, self._publish)
         self.get_logger().info(
-            f"terrain_speed: {self._odom_topic} -> {self._speed_limit_topic} "
+            f"terrain_speed: {self._odom_topic} + {self._attitude_topic} -> {self._speed_limit_topic} "
             f"(UP={self._config.uphill_scale:.2f}, FLAT={self._config.flat_scale:.2f}, "
             f"DOWN={self._config.downhill_scale:.2f}, UNKNOWN={self._config.unknown_scale:.2f})")
 
@@ -375,15 +385,30 @@ class TerrainSpeedNode(Node):
         self._command_y = y
         self._command_at = time.monotonic()
 
+    def _on_attitude(self, message: QuaternionStamped) -> None:
+        q = message.quaternion
+        quaternion = normalize_quaternion(q.x, q.y, q.z, q.w)
+        if quaternion is None:
+            return
+        self._attitude = quaternion
+        self._attitude_at = time.monotonic()
+
     def _on_odom(self, message: Odometry) -> None:
         if message.child_frame_id and message.child_frame_id != self._base_frame_id:
             self.get_logger().warning(
                 f"忽略 child_frame_id={message.child_frame_id} 的里程计, 期望 {self._base_frame_id}",
                 throttle_duration_sec=5.0)
             return
+        now = time.monotonic()
         q = message.pose.pose.orientation
         quaternion = normalize_quaternion(q.x, q.y, q.z, q.w)
-        now = time.monotonic()
+        if (self._attitude is not None and self._attitude_at is not None
+                and now - self._attitude_at <= self._attitude_timeout):
+            quaternion = self._attitude
+        else:
+            self.get_logger().warning(
+                f"3D attitude 不可用或已超时, 回退到 {self._odom_topic} 姿态",
+                throttle_duration_sec=5.0)
         command_x = command_y = 0.0
         if (self._command_at is not None
                 and now - self._command_at <= self._config.command_timeout_sec):
