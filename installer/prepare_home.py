@@ -1,4 +1,4 @@
-"""首次部署导航工作空间。只提权创建空目录，文件复制和编译使用运行用户。"""
+"""首次部署导航工作空间。用机器人运行用户复制到其主目录，保留原工作空间。"""
 import fcntl
 import json
 import os
@@ -8,7 +8,7 @@ import subprocess
 
 
 SOURCE = Path(__file__).resolve().parents[1]
-TARGET = Path('/opt/bw_nav')
+TARGET = Path.home() / 'bw_nav'
 
 
 def rebase_manifest(source: Path, target: Path) -> None:
@@ -39,9 +39,9 @@ def copy_workspace(source: Path, target: Path) -> None:
 
 def main() -> None:
     if os.geteuid() == 0:
-        raise SystemExit('请以机器人运行用户执行，创建 /opt/bw_nav 时会请求 sudo')
+        raise SystemExit('请使用机器人运行用户执行，不要使用 sudo')
     if TARGET.exists() or TARGET.is_symlink():
-        raise SystemExit('目标 /opt/bw_nav 已存在，拒绝覆盖。请在该目录内更新和编译')
+        raise SystemExit(f'目标 {TARGET} 已存在，拒绝覆盖。请在该目录内更新和编译')
     if not shutil.which('rsync'):
         raise SystemExit('请先安装 rsync')
     maps = SOURCE / 'maps'
@@ -53,11 +53,10 @@ def main() -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit('正在建图，请结束后再迁移') from None
-    # mkdir 不带 -p，避免并发执行时接管另一安装进程创建的目录。
-    subprocess.run(['sudo', 'mkdir', '-m', '0755', str(TARGET)], check=True)
-    subprocess.run(['sudo', 'chown', f'{os.getuid()}:{os.getgid()}', str(TARGET)], check=True)
+    # 并发执行时只有创建成功的进程可以继续复制。
+    TARGET.mkdir(mode=0o755)
     copy_workspace(SOURCE, TARGET)
-    print('已复制到 /opt/bw_nav。请进入新目录执行 ./install.sh 或 ./install.sh --build-only')
+    print(f'已复制到 {TARGET}。请进入新目录执行 ./install.sh 或 ./install.sh --build-only')
 
 
 if __name__ == '__main__':
