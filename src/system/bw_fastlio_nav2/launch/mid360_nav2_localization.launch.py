@@ -360,22 +360,29 @@ def _footprint_module():
 def _hull_polygon(context):
     """Convex hull of the chassis in base_footprint, before any padding.
 
-    The hull is cached so the costmap footprint and the collision_monitor
-    polygon share a single parse of the very same meshes.
+    Links matching ``footprint_exclude_links`` are left out, so folded arms do
+    not extend the navigation hull.  The hull is cached so the costmap
+    footprint and the collision_monitor polygon share one parse of the meshes.
     """
     urdf_path = _robot_urdf_path(context)
-    key = str(urdf_path)
+    exclude_links = _footprint_exclude_links(context)
+    key = (str(urdf_path), exclude_links)
     if key not in _FOOTPRINT_HULLS:
         _FOOTPRINT_HULLS[key] = _footprint_module().compute_polygon(
-            urdf_path, padding=0.0)
+            urdf_path, padding=0.0, exclude_links=exclude_links)
     return _FOOTPRINT_MODULES["module"], _FOOTPRINT_HULLS[key]
+
+
+def _footprint_exclude_links(context):
+    text = LaunchConfiguration("footprint_exclude_links").perform(context).strip()
+    return tuple(pattern.strip() for pattern in text.split(",") if pattern.strip())
 
 
 def _costmap_footprint(context):
     """Derive the Nav2 footprint from the URDF, or "" to keep the YAML value.
 
-    Nav2 accepts only a flat vertex list, so the convex hull of every collision
-    mesh is computed here at launch time and injected through RewrittenYaml.
+    Nav2 accepts only a flat vertex list, so the convex hull of the selected collision
+    meshes is computed here at launch time and injected through RewrittenYaml.
     Any failure is reported and leaves the footprint from the parameter file in
     place, so a broken model never blocks navigation.
     """
@@ -1452,6 +1459,11 @@ def generate_launch_description():
         # radius in the YAML the padding is applied on top of 0.10 m instead.
         DeclareLaunchArgument("costmap_footprint_padding", default_value="0.0"),
         DeclareLaunchArgument("costmap_footprint", default_value=""),
+        DeclareLaunchArgument(
+            "footprint_exclude_links", default_value="",
+            description="Comma-separated fnmatch patterns omitted from navigation and RadarStopZone "
+                        "hulls. By default include all links. Verify clearance before excluding any.",
+        ),
         # The stop polygon has its own margin, so it gets its own arguments.
         DeclareLaunchArgument(
             "collision_monitor_polygon_from_urdf", default_value="true"),
