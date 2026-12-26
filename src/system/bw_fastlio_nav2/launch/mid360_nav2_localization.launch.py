@@ -43,7 +43,8 @@ _LAUNCH_DIR = Path(__file__).resolve().parent
 if str(_LAUNCH_DIR) not in sys.path:
     sys.path.insert(0, str(_LAUNCH_DIR))
 
-from nav_domain_manager import discover, middleware_for, reserve
+from nav_domain_manager import discover, domain, middleware_for, reserve
+from patrol_config import build_patrol_config
 from urdf_model import resolve_urdf_model
 
 
@@ -462,7 +463,8 @@ def _launch_setup(context):
     use_sim_time = LaunchConfiguration("use_sim_time")
     esdf_actions = []
     nav_source = str(nav2_params)
-    if use_minco:
+    use_esdf = use_minco and _as_bool(context, "minco_esdf")
+    if use_esdf:
         esdf_actions, margin = _esdf_sensor_actions(context, fast_lio_share, use_sim_time)
         nav_source = _esdf_minco_params(nav2_params, footprint, margin)
         for param, tree in (("default_nav_to_pose_bt_xml", "navigate_to_pose_esdf_minco.xml"),
@@ -1004,7 +1006,7 @@ def _launch_setup(context):
             "shutdown_mode": int(arg('shutdown_mode')),
             "input_topic": "/cmd_vel",
             "use_sim_time": _as_bool(context, "use_sim_time"),
-            "esdf_recovery_enabled": use_minco,
+            "esdf_recovery_enabled": use_esdf,
             "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
             "power_service": "set_ctrl_src",
             "command_timeout_sec": 0.25,
@@ -1210,11 +1212,35 @@ def _launch_setup(context):
     rmw = os.environ.get('RMW_IMPLEMENTATION') or 'rmw_fastrtps_cpp'
     if bridged and arg('teleop_domain_id') == 'auto':
         rmw = middleware_for(robot_sn)
+    start_patrol = _as_bool(context, 'start_bw_bt')
+    server = external if external is not None else 0
+    if start_patrol and arg('bw_bt_server_domain_id') != 'auto':
+        server = domain(arg('bw_bt_server_domain_id'))
     wanted = arg('nav_domain_id')
     if wanted == 'default':
         wanted = 'auto' if bridged else (os.environ.get('ROS_DOMAIN_ID') or '0')
-    nav_id, release = reserve(robot_sn, wanted, external, rmw=rmw)
+        if start_patrol and not bridged and int(wanted) == server:
+            wanted = 'auto'
+    nav_id, release = reserve(robot_sn, wanted, external, rmw=rmw,
+                              excluded={server} if start_patrol else set())
     atexit.register(release)
+    patrol_actions = []
+    if start_patrol:
+        share = Path(get_package_share_directory('bw_bt'))
+        names = {key: arg('bw_bt_' + key) for key in ('patrol_a', 'patrol_b', 'standby')}
+        config = build_patrol_config(
+            share / 'config/bw_bt.yaml', nav_source, robot_sn, nav_id, server,
+            arg('bw_bt_points_file'), names, get_logger('bw_bt'))
+        config['use_sim_time'] = _as_bool(context, 'use_sim_time')
+        with tempfile.NamedTemporaryFile(mode='w', prefix='bw_bt_', suffix='.yaml',
+                                         delete=False, encoding='utf-8') as stream:
+            atexit.register(Path(stream.name).unlink, missing_ok=True)
+            yaml.safe_dump(config, stream, sort_keys=False, allow_unicode=True)
+        patrol_actions = [GroupAction(actions=[IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(share / 'launch/bw_bt.launch.py')),
+            launch_arguments={'config': stream.name}.items(),
+        )])]
+        get_logger('bw_bt').info(f'Patrol nav={nav_id}, server={server}, actions={config["execution_actions"]}')
     return [
         SetEnvironmentVariable("ROS_DOMAIN_ID", str(nav_id)),
         SetEnvironmentVariable("RMW_IMPLEMENTATION", rmw),
@@ -1230,6 +1256,7 @@ def _launch_setup(context):
         planar_odom,
         *([guard] if motion else []),
         backend_manager,
+        *patrol_actions,
         # Do not let independent escape commands bypass MINCO's limits/checks.
         *([] if use_minco else [escape_node]),
         navigation_startup_handler,
@@ -1284,6 +1311,7 @@ def generate_launch_description():
             choices=["rpp", "minco"],
             description="Select the controller: MINCO by default, or rpp for the legacy RPP controller.",
         ),
+        DeclareLaunchArgument("minco_esdf", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument(
             "minco_xy_goal_tolerance",
             default_value="0.05",
@@ -1332,6 +1360,20 @@ def generate_launch_description():
             "start_pose_points_file",
             default_value=str(workspace / "maps/points.json"),
         ),
+        DeclareLaunchArgument("start_bw_bt", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument(
+            "bw_bt_points_file",
+            default_value=str(workspace / "maps/points.json"),
+            description="Point file written by ./points for bw_bt patrol goals",
+        ),
+        DeclareLaunchArgument("bw_bt_patrol_a", default_value="p1",
+                              description="Named point from ./points used as patrol point A"),
+        DeclareLaunchArgument("bw_bt_patrol_b", default_value="p2",
+                              description="Named point from ./points used as patrol point B"),
+        DeclareLaunchArgument("bw_bt_standby", default_value="standby",
+                              description="Named point from ./points used as the standby pose"),
+        DeclareLaunchArgument("bw_bt_server_domain_id", default_value="auto",
+                              description="bw_bt command/status domain; auto = bridge external domain"),
         DeclareLaunchArgument("start_lidar", default_value="true"),
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument(

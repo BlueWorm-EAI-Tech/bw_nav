@@ -78,7 +78,7 @@ def lock_session(root=None):
     return lock
 
 
-def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp'):
+def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp', excluded=()):
     root = root or Path.home()/'.ros/bw_nav'
     root.mkdir(parents=True, exist_ok=True)
     if not sn or not sn.replace('_', 'a').isalnum() or sn[0].isdigit():
@@ -94,7 +94,7 @@ def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp'):
     choices = list(range(1, 102)) if wanted == 'auto' else [domain(wanted)]
     secrets.SystemRandom().shuffle(choices)
     for n in choices:
-        if n == remote or (wanted == 'auto' and n in used):
+        if n == remote or n in excluded or (wanted == 'auto' and n in used):
             continue
         lock = (root/f'domain-{n}.lock').open('a')
         try:
