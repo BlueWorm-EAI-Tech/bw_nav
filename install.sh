@@ -131,6 +131,7 @@ UDEV_RULE="/etc/udev/rules.d/99-bw-nav-serial.rules"
 ASSUME_YES=false
 DRY_RUN=false
 CHECK_ONLY=false
+BUILD_ONLY=false
 DDS_ONLY=false
 JOBS="$(nproc 2>/dev/null || echo 4)"
 # lidar_localization 组件每个 TU 的编译峰值约 2.9 GiB（PCL/rclcpp/Eigen 模板
@@ -224,6 +225,8 @@ ${SCRIPT_NAME} — nav_1 一键部署
 选项：
   -y, --yes             所有确认都取默认值（雷达 IP 修改、DDS 配置取“不修改”）
       --dds-only        仅配置 DDS，不扫描硬件、不重新编译
+      --prepare-opt     单独使用。首次复制源码和地图到 /opt/bw_nav，保留原目录
+      --build-only      使用已有依赖重新编译，不配置硬件、网络或 DDS
       --check           只检查依赖，不安装、不写配置、不编译
       --dry-run         只打印将要执行的动作，不改系统
       --host-ip <ip>    主机在雷达网段的 IP（不填则现场探测或询问）
@@ -255,6 +258,7 @@ parse_args() {
     case "$1" in
       -y|--yes) ASSUME_YES=true; shift ;;
       --check) CHECK_ONLY=true; shift ;;
+      --build-only) BUILD_ONLY=true; shift ;;
       --dds-only) DDS_ONLY=true; shift ;;
       --dry-run) DRY_RUN=true; shift ;;
       --host-ip) HOST_IP_ARG="${2:?--host-ip 需要 IP}"; shift 2 ;;
@@ -268,6 +272,10 @@ parse_args() {
     esac
   done
   [[ $JOBS =~ ^[1-9][0-9]*$ ]] || { err "--jobs 需要正整数：$JOBS"; exit 2; }
+  if $BUILD_ONLY && { $CHECK_ONLY || $DDS_ONLY; }; then
+    err "--build-only 不能与 --check 或 --dds-only 同时使用"
+    exit 2
+  fi
   if [[ -n $LIDAR_MODEL_ARG ]]; then
     if ! LIDAR_MODEL="$(normalize_lidar_model "$LIDAR_MODEL_ARG")"; then
       err "无法识别 --lidar-model：${LIDAR_MODEL_ARG}（可选 MID360 / MID360S / MID360L）"
@@ -1072,6 +1080,9 @@ on_error() {
 }
 
 main() {
+  if [[ $# == 1 && $1 == --prepare-opt ]]; then
+    exec python3 "$WS/installer/prepare_opt.py"
+  fi
   parse_args "$@"
   init_log
   trap 'on_error "$LINENO" "$?" "${BASH_SOURCE[0]}"' ERR
@@ -1083,6 +1094,12 @@ main() {
   info "时间：$(date '+%F %T')"
   $DRY_RUN && warn "dry-run 模式：只打印动作，不修改系统"
   [[ -n $LOG_FILE ]] && info "日志：$LOG_FILE"
+
+  if $BUILD_ONLY; then
+    run_build
+    (( ${#ERRORS[@]} == 0 )) || exit 1
+    exit 0
+  fi
 
   if $DDS_ONLY && ! $CHECK_ONLY; then
     configure_dds

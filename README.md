@@ -19,10 +19,11 @@
 
 ## 快速开始
 
-以下命令均在工作空间根目录执行（示例路径为 `~/nav`，请按实际部署路径调整）：
+标准工作空间为 `/opt/bw_nav`。在源码根目录以机器人运行用户执行以下命令。首次复制需要 `rsync`，只在创建目录和设置所有者时使用 sudo。若已直接部署在标准目录，跳过第一步。
 
 ```bash
-cd ~/nav
+./install.sh --prepare-opt
+cd /opt/bw_nav
 ./install.sh
 ```
 
@@ -37,6 +38,23 @@ cd ~/nav
 跨网段迁移雷达时，请使用专用有线网口。若网口使用 DHCP 或没有活动连接，安装脚本会临时启用静态连接，保留原 DHCP 配置。脚本在写入雷达前失败时会尝试恢复原连接。写入开始后若迁移中断，请保持连线并重新运行安装脚本。验证新地址上的雷达序列号后，脚本才会持久化有线配置。
 
 已有工作空间可以运行 `./install.sh --dds-only` 单独切换 DDS，跳过硬件扫描和编译。交互确认后会按需安装所选 RMW 包并更新已有的 `~/.bashrc` 和 `~/.zshrc`。如需在当前 Bash 终端立即生效，使用 `source ./install.sh --dds-only`。与 `--check` 同用时只检查依赖。
+
+### 从已有工作空间迁移
+
+先停巡检、导航和建图，停止旧的建图用户服务。保留旧工作空间以便回退。在装好 ROS 和依赖的机器上，打开未加载旧工作空间的终端，在旧工作空间根目录执行以下命令。
+
+```bash
+./install.sh --prepare-opt
+cd /opt/bw_nav
+./install.sh --build-only
+source install/setup.bash
+ros2 pkg prefix bw_fastlio_nav2
+test -w maps && test -w log
+```
+
+`--prepare-opt` 拒绝覆盖已有的目标目录。它复制当前源码、离线依赖和地图，更新 `maps/map_sources_bwnav.json` 中指向旧地图目录的路径，跳过 Git 元数据、旧构建输出和日志。若地图使用外部软链接，迁移前请检查链接目标。后续更新应在新目录部署源码，保留 `maps/`。编译完成后包前缀应位于 `/opt/bw_nav/install` 下。
+
+按下文重新安装建图用户服务，更新并重启任务代理。核对 `BW_MAP_SOURCE_DIR`、`BW_MAP_CLOUD_PATH` 和 ROS 参数，清除旧路径覆盖。空闲时在 Skynet 选择「获取地图」验证原图，无需重新扫描。回退时先停新服务，恢复旧启动入口和代理地图目录。新目录中保存的地图不会自动回写到旧目录。
 
 `install.sh` 会显式使用 `Release` 和 `-DBUILD_TESTING=OFF`，跳过测试目标。
 手动运行 `colcon build` 时，如需与安装脚本保持一致，请显式传入这两个参数。
@@ -73,10 +91,10 @@ bash mapping.sh
 
 #### 从 Skynet 巡检地图建图
 
-首次部署需要更新 Skynet（含 Nginx）、机器人任务代理 `bw_task_agent` 和本工作空间。以下示例使用 Ubuntu 22.04 的用户服务，工作空间为 `~/nav`，ROS 域为 0。按实际安装路径和雷达所在域调整。不要同时运行导航。宿主程序不监听 TCP，不需要 SSH 密钥。
+首次部署需要更新 Skynet（含 Nginx）、机器人任务代理 `bw_task_agent` 和本工作空间。以下示例使用 Ubuntu 22.04 的用户服务，工作空间为 `/opt/bw_nav`，ROS 域为 0。自定义部署时同步调整服务的 `WorkingDirectory`、`ExecStart` 和代理的 `BW_MAP_SOURCE_DIR`，服务的 ROS 域应与雷达一致。不要同时运行导航。宿主程序不监听 TCP，不需要 SSH 密钥。
 
 ```bash
-cd ~/nav
+cd /opt/bw_nav
 test -r install/setup.bash && test -r map_build_host.py
 mkdir -p ~/.config/systemd/user
 cp bw-map-build.service ~/.config/systemd/user/
@@ -84,10 +102,10 @@ systemctl --user daemon-reload
 systemctl --user enable --now bw-map-build.service
 sudo loginctl enable-linger "$USER"
 systemctl --user status bw-map-build.service
-test -S ~/nav/maps/.mapping.sock
+test -S /opt/bw_nav/maps/.mapping.sock
 ```
 
-该服务只负责本机建图。任务代理需要看到同一份 `~/nav/maps` 父目录，容器可只读挂载，使用相同 UID 连接 `.mapping.sock`。只挂载 `pgm_v2` 不可用。服务默认环境不读取交互式终端配置，需要的 ROS 网络参数请写入用户服务。更新服务文件后重新复制、执行 daemon-reload 并重启该服务。
+该服务只负责本机建图。任务代理需要看到同一份 `/opt/bw_nav/maps` 父目录，容器可只读挂载，使用相同 UID 连接 `.mapping.sock`。只挂载 `pgm_v2` 不可用。服务默认环境不读取交互式终端配置，需要的 ROS 网络参数请写入用户服务。更新服务文件后重新复制、执行 daemon-reload 并重启该服务。
 
 在 Skynet 的「巡检地图」选择设备，点「构建地图」。确认停稳并停止巡检与导航后启动扫描，收到首帧后人工遥控。停车后点击「已停车，结束扫描」。对比 PNG 并选择放弃或确认保存。确认前新图仅在 `maps/runs/` 内，预览超时、未确认即断开代理或建图失败均不会主动发布。确认后替换本地目录，点「获取地图」才发布到 Skynet。点位及旧禁行区需按新图复核，不自动重启导航。检查日志用 `journalctl --user -u bw-map-build.service`。定期清理不需要的扫描和备份目录。
 
@@ -100,7 +118,7 @@ test -S ~/nav/maps/.mapping.sock
 在本地 PowerShell 中下载并打开图片（将示例中的账号、地址和路径替换为实际值）：
 
 ```powershell
-scp user@robot:/home/user/nav/maps/nav2/pgm_v2/map_preview.png .
+scp user@robot:/opt/bw_nav/maps/nav2/pgm_v2/map_preview.png .
 if ($LASTEXITCODE -eq 0) { Start-Process .\map_preview.png }
 ```
 
@@ -124,7 +142,7 @@ if ($LASTEXITCODE -eq 0) { Start-Process .\map_preview.png }
 终端 1：
 
 ```bash
-cd ~/nav
+cd /opt/bw_nav
 source install/setup.zsh
 
 ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
@@ -143,7 +161,7 @@ ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
 保持终端 1 继续运行，另开终端 2：
 
 ```bash
-cd ~/nav
+cd /opt/bw_nav
 source install/setup.zsh
 
 ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
@@ -154,7 +172,7 @@ ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
 #### 重建一致性三维地图
 
 ```bash
-cd ~/nav
+cd /opt/bw_nav
 source install/setup.zsh
 
 ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
@@ -173,7 +191,7 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
 #### 生成 Nav2 二维栅格
 
 ```bash
-cd ~/nav
+cd /opt/bw_nav
 mkdir -p maps/nav2
 source install/setup.zsh
 ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
@@ -186,7 +204,7 @@ ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
 确认建图已结束，在当前终端加载导航环境：
 
 ```bash
-cd ~/nav
+cd /opt/bw_nav
 source install/setup.zsh
 
 # 按网络规划选择，避免与其它 ROS 2 节点重复（范围 0–232）
