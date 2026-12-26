@@ -1,0 +1,16 @@
+[Unit]
+Description=BW local mapping service for Skynet
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nav
+Environment=ROS_DOMAIN_ID=0
+ExecStart=/usr/bin/python3 -u %h/nav/map_build_host.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=80
+KillMode=control-group
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

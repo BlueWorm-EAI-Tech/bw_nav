@@ -67,6 +67,26 @@ bash mapping.sh
 - 建图完成后，终端会列出地图、扫描关键帧和日志的绝对路径。日志保存在 `maps/runs/<本次目录>/`，如有旧地图，脚本会将其备份到该目录下的 `previous/`。失败时保留本次数据，定期检查磁盘空间。
 - 重新建图可能改变坐标原点。脚本不会转换已保存的点位或禁行区，使用前请核对。
 
+#### 从 Skynet 巡检地图建图
+
+首次部署需要更新 Skynet（含 Nginx）、机器人任务代理 `bw_task_agent` 和本工作空间。以下示例使用 Ubuntu 22.04 的用户服务，工作空间为 `~/nav`，ROS 域为 0。按实际安装路径和雷达所在域调整。不要同时运行导航。宿主程序不监听 TCP，不需要 SSH 密钥。
+
+```bash
+cd ~/nav
+test -r install/setup.bash && test -r map_build_host.py
+mkdir -p ~/.config/systemd/user
+cp bw-map-build.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now bw-map-build.service
+sudo loginctl enable-linger "$USER"
+systemctl --user status bw-map-build.service
+test -S ~/nav/maps/.mapping.sock
+```
+
+该服务只负责本机建图。任务代理需要看到同一份 `~/nav/maps` 父目录，容器可只读挂载，使用相同 UID 连接 `.mapping.sock`。只挂载 `pgm_v2` 不可用。服务默认环境不读取交互式终端配置，需要的 ROS 网络参数请写入用户服务。更新服务文件后重新复制、执行 daemon-reload 并重启该服务。
+
+在 Skynet 的「巡检地图」选择设备，点「构建地图」。确认停稳并停止巡检与导航后启动扫描，收到首帧后人工遥控。停车后点击「已停车，结束扫描」。对比 PNG 并选择放弃或确认保存。确认前新图仅在 `maps/runs/` 内，预览超时、未确认即断开代理或建图失败均不会主动发布。确认后替换本地目录，点「获取地图」才发布到 Skynet。点位及旧禁行区需按新图复核，不自动重启导航。检查日志用 `journalctl --user -u bw-map-build.service`。定期清理不需要的扫描和备份目录。
+
 #### 导出建图预览图
 
 建图完成后，脚本会自动生成 `maps/nav2/pgm_v2/map_preview.png` 并打印绝对路径。左图是 Nav2 导航栅格（CSF），右图是 BBS 重定位栅格。标题标明各自的像素尺寸和每格米数。通过 SSH 或使用 `--no-rviz` 时也会生成图片。
