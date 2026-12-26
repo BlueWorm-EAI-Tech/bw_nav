@@ -209,6 +209,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 ```text
 .
 ├── install.sh                      # 一键部署脚本
+├── installer/                      # install.sh 依赖的雷达发现、迁移和配置模块
 ├── mapping.sh                      # 单终端扫描、优化和建图
 ├── maps/                           # 本地地图与点位数据
 └── src/

@@ -36,6 +36,7 @@ ament_export_dependencies(rosidl_default_runtime)
 # Component Library
 add_library(mantis_comm_node_component SHARED
   src/mantis_comm_node.cpp
+  src/mantis_feedback.cpp
   src/pelvis_jog_controller.cpp
   src/waist_jog_controller.cpp
   src/v3_frame_codec.cpp
