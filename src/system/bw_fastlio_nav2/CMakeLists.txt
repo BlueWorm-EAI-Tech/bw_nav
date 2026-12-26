@@ -137,6 +137,8 @@ install(PROGRAMS
   scripts/publish_start_pose.py
   scripts/urdf_footprint.py
   scripts/nav_cmd_relay.py
+  scripts/chassis_backend_manager.py
+  scripts/nav_control_guard.py
   scripts/escape_node.py
   DESTINATION lib/${PROJECT_NAME}
 )

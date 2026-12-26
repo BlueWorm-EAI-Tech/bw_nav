@@ -1,6 +1,7 @@
 """MID360 3D localization, automatic relocalization, Nav2 and chassis bridge."""
 
 import atexit
+import json
 import os
 import sys
 import math
@@ -42,7 +43,7 @@ _LAUNCH_DIR = Path(__file__).resolve().parent
 if str(_LAUNCH_DIR) not in sys.path:
     sys.path.insert(0, str(_LAUNCH_DIR))
 
-from nav_domain_manager import reserve
+from nav_domain_manager import discover, middleware_for, reserve
 from urdf_model import resolve_urdf_model
 
 
@@ -977,18 +978,19 @@ def _launch_setup(context):
         )
     )
 
-    serial = Node(
-        package="bw_serial",
-        executable="mantis_comm_node",
-        name="mantis_comm_node",
-        namespace=robot_sn,
-        output="screen",
-        emulate_tty=True,
-        condition=IfCondition(LaunchConfiguration("start_serial")),
-        parameters=[{
-            "port_name": LaunchConfiguration("port_name"),
-            "baud_rate": LaunchConfiguration("baud_rate"),
-            "publish_frequency": LaunchConfiguration("serial_frequency"),
+    def arg(key):
+        return LaunchConfiguration(key).perform(context).strip()
+
+    chassis_backend = arg('chassis_backend')
+    if chassis_backend == 'auto':
+        chassis_backend = 'serial' if _as_bool(context, 'start_serial') else 'external'
+    if chassis_backend == 'sdk' and mantis_protocol != 'v3':
+        raise ValueError('SDK requires full-body V3 feedback')
+    motion = _as_bool(context, 'enable_motion') and chassis_backend != 'none'
+    serial_params = {
+            "port_name": arg("port_name"),
+            "baud_rate": int(arg("baud_rate")),
+            "publish_frequency": int(arg("serial_frequency")),
             "serial_command_diagnostics": True,
             "chassis_cmd_vel_timeout_sec": 0.25,
             "protocol_version": mantis_protocol,
@@ -996,30 +998,14 @@ def _launch_setup(context):
             "robot_version": robot_profile.robot_version,
             "pelvis_startup_init_enabled": False,
             **pelvis_params,
-        }],
-    )
-    # Minimal relay: forward /cmd_vel verbatim, emit zero velocity when the
-    # command stream goes stale, and request the V3 arm/lower-body enable. All
-    # of the old speed shaping (V2 calibration tables, 0.427 m/s breakaway
-    # boost, lateral suppression, rear-turn latching, goal-rotation shaping,
-    # output clamping) used to live here and handed the chassis commands Nav2
-    # never asked for.
-    # The relay takes the velocity_smoother output directly, so collision_monitor
-    # is bypassed: /cmd_vel_safe is still published but nothing consumes it.
-    cmd_relay = Node(
-        package="bw_fastlio_nav2",
-        executable="nav_cmd_relay.py",
-        name="nav_cmd_relay",
-        namespace=robot_sn,
-        output="screen",
-        emulate_tty=True,
-        parameters=[{
-            "enable_motion": _as_bool(context, "enable_motion"),
+    }
+    relay_params = {
+            "enable_motion": motion,
+            "shutdown_mode": int(arg('shutdown_mode')),
             "input_topic": "/cmd_vel",
-            "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
+            "use_sim_time": _as_bool(context, "use_sim_time"),
             "esdf_recovery_enabled": use_minco,
             "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
-            "output_topic": "Teleop/cmd_vel",
             "power_service": "set_ctrl_src",
             "command_timeout_sec": 0.25,
             "escape_topic": "/escape_cmd_vel",
@@ -1041,8 +1027,18 @@ def _launch_setup(context):
             "bumper_slow_m": 0.90,
             "bumper_half_width_m": 0.32,
             "bumper_blocked_cost": 100,
-        }],
-    )
+    }
+    # Native Nav2 action names stay unchanged; guard observes status only.
+    backend_config = dict(sn=robot_sn, backend=chassis_backend, motion=motion,
+                          fallback=_as_bool(context, 'sdk_serial_fallback'),
+                          timeout=float(arg('sdk_startup_timeout')),
+                          rate=float(arg('feedback_bridge_rate')), teleop=arg('teleop_domain_id'),
+                          serial=serial_params, relay=relay_params)
+    backend_manager = Node(package='bw_fastlio_nav2', executable='chassis_backend_manager.py',
+                           arguments=[json.dumps(backend_config)], output='screen',
+                           sigterm_timeout='10', sigkill_timeout='5')
+    guard = Node(package='bw_fastlio_nav2', executable='nav_control_guard.py', output='screen',
+                 parameters=[{'use_sim_time': ParameterValue(use_sim_time, value_type=bool)}])
 
     # Drives the robot out of a corner when Nav2 asks for motion and the base
     # has not moved for a second and a half. It bypasses collision_monitor,
@@ -1209,12 +1205,21 @@ def _launch_setup(context):
             "use_sim_time": use_sim_time,
         }.items(),
     )
-    nav_id, release = reserve(
-        robot_sn, LaunchConfiguration("nav_domain_id").perform(context), None,
-        rmw=os.environ.get("RMW_IMPLEMENTATION") or "rmw_fastrtps_cpp")
+    bridged = chassis_backend in ('sdk', 'none')
+    external = discover(robot_sn, arg('teleop_domain_id')) if bridged else None
+    rmw = os.environ.get('RMW_IMPLEMENTATION') or 'rmw_fastrtps_cpp'
+    if bridged and arg('teleop_domain_id') == 'auto':
+        rmw = middleware_for(robot_sn)
+    wanted = arg('nav_domain_id')
+    if wanted == 'default':
+        wanted = 'auto' if bridged else (os.environ.get('ROS_DOMAIN_ID') or '0')
+    nav_id, release = reserve(robot_sn, wanted, external, rmw=rmw)
     atexit.register(release)
     return [
         SetEnvironmentVariable("ROS_DOMAIN_ID", str(nav_id)),
+        SetEnvironmentVariable("RMW_IMPLEMENTATION", rmw),
+        LogInfo(msg=f'{robot_sn} navigation domain={nav_id}, external={external}, RMW={rmw}, '
+                    f'backend={chassis_backend}, motion={motion}'),
         planning_zones,
         livox_driver,
         body_to_base,
@@ -1223,8 +1228,8 @@ def _launch_setup(context):
         *([robot_state_publisher] if robot_state_publisher else []),
         *([robot_joint_states] if robot_joint_states else []),
         planar_odom,
-        serial,
-        cmd_relay,
+        *([guard] if motion else []),
+        backend_manager,
         # Do not let independent escape commands bypass MINCO's limits/checks.
         *([] if use_minco else [escape_node]),
         navigation_startup_handler,
@@ -1338,7 +1343,16 @@ def generate_launch_description():
                 "still waits for the startup gate either way."
             ),
         ),
-        DeclareLaunchArgument("nav_domain_id", default_value=os.environ.get("ROS_DOMAIN_ID") or "0"),
+        DeclareLaunchArgument("chassis_backend", default_value="auto",
+                              choices=["auto", "sdk", "serial", "none"],
+                              description="auto retains the original start_serial behavior"),
+        DeclareLaunchArgument("nav_domain_id", default_value="default",
+                              description="default inherits the shell domain for serial, auto for SDK/none"),
+        DeclareLaunchArgument("teleop_domain_id", default_value="auto"),
+        DeclareLaunchArgument("shutdown_mode", default_value="0", choices=["0", "1"]),
+        DeclareLaunchArgument("sdk_startup_timeout", default_value="30.0"),
+        DeclareLaunchArgument("sdk_serial_fallback", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("feedback_bridge_rate", default_value="0.0"),
         DeclareLaunchArgument("start_serial", default_value="true"),
         DeclareLaunchArgument("enable_motion", default_value="false"),
         # The chassis turns linear.x into roughly a third of that in metres per
