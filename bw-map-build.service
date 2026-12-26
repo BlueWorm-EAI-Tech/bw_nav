@@ -3,9 +3,9 @@ Description=BW local mapping service for Skynet
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/bw_nav
+WorkingDirectory=%h/bw_nav
 Environment=ROS_DOMAIN_ID=0
-ExecStart=/usr/bin/python3 -u /opt/bw_nav/map_build_host.py
+ExecStart=/usr/bin/python3 -u %h/bw_nav/map_build_host.py
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=80

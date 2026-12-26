@@ -225,7 +225,7 @@ ${SCRIPT_NAME} — nav_1 一键部署
 选项：
   -y, --yes             所有确认都取默认值（雷达 IP 修改、DDS 配置取“不修改”）
       --dds-only        仅配置 DDS，不扫描硬件、不重新编译
-      --prepare-opt     单独使用。首次复制源码和地图到 /opt/bw_nav，保留原目录
+      --prepare-home    单独使用。首次复制源码和地图到 ~/bw_nav，保留原目录
       --build-only      使用已有依赖重新编译，不配置硬件、网络或 DDS
       --check           只检查依赖，不安装、不写配置、不编译
       --dry-run         只打印将要执行的动作，不改系统
@@ -1080,8 +1080,8 @@ on_error() {
 }
 
 main() {
-  if [[ $# == 1 && $1 == --prepare-opt ]]; then
-    exec python3 "$WS/installer/prepare_opt.py"
+  if [[ $# == 1 && $1 == --prepare-home ]]; then
+    exec python3 "$WS/installer/prepare_home.py"
   fi
   parse_args "$@"
   init_log
