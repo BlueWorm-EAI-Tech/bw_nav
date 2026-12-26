@@ -14,6 +14,10 @@
 
 ## 配置与启动
 
+使用导航的 `start_bw_bt:=true` 可自动生成双点巡检配置，按实际行为插件选择取消服务。已运行独立巡检服务时保持关闭。独立启动时，默认 YAML 对应 MINCO + ESDF。RPP 或关闭 ESDF 时，按 YAML 注释调整执行动作。
+
+默认配置要求收到 `/nav/control_clear` 的有效放行信号。控制权变化或放行信号超过 0.5 秒未更新，巡检和返航任务都将中止，恢复后需要新指令。旧版独立配置缺少 `require_control_guard` 时沿用旧模式，升级时建议显式设置为 `true`。
+
 复制 `config/bw_bt.yaml`，填写 `patrol_a`、`patrol_b` 与 `standby`（`map` 坐标系下的 `[x米,y米,yaw弧度]`），并核对 Nav2 action 列表和域号。`standby_xy_tolerance`、`standby_yaw_tolerance` 应与 Nav2 goal checker 一致。Docker 域默认 `0`，导航域默认 `42`。两端应使用同一 SN；`robot_sn` 默认留空，由 launch 调用 `bw_utils.sn_utils.get_robot_sn()`，在测试环境可通过 YAML 显式覆盖。直接调用 `bw_bt_node` 时须提供有 `robot_sn` 的 YAML，或在文件路径后传入 SN。
 
 ```bash

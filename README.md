@@ -193,7 +193,7 @@ source install/setup.zsh
 export ROS_DOMAIN_ID=42
 ```
 
-> `ROS_DOMAIN_ID` 用于隔离同一网络中的 DDS 通信。如果与其它 ROS 2 节点（仿真环境、其他机器人、调试工具等）使用相同 ID，彼此的节点发现和话题流量会互相干扰，可能导致启动变慢、定位异常或导航性能下降。RViz、`./points` 等所有相关终端都需要设置相同的 `ROS_DOMAIN_ID`。
+> `ROS_DOMAIN_ID` 用于隔离同一网络中的 DDS 通信。如果与其它 ROS 2 节点（仿真环境、其他机器人、调试工具等）使用相同 ID，彼此的节点发现和话题流量会互相干扰，可能导致启动变慢、定位异常或导航性能下降。导航会写入 `~/.ros/bw_nav/nav_env.sh`。独立调试终端在加载工作空间后执行 `source ~/.ros/bw_nav/nav_env.sh`，`./points` 默认自动读取该文件。
 
 单底盘：
 
@@ -223,16 +223,46 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `enable_motion` | `false` | 是否允许底盘运动 |
 | `controller_mode` | `minco` | 控制器选择：默认 `minco`（`bw_minco_navigation/MincoController`，同时启用 ESDF/ROGMap 与末端对位）；`rpp` 使用原 RPP 控制器；切换需重启导航 |
 | `mantis_protocol_version` | `v3` | 整机使用默认值，单底盘显式指定 `v3_chassis` |
-| `start_serial` | `true` | 是否启动 `mantis_comm_node`；串口节点已另行启动时设为 `false` |
+| `chassis_backend` | `auto` | 沿用原串口方式。可显式选择 `serial`、`sdk` 或只接收反馈的 `none` |
+| `start_serial` | `true` | 仅 `auto` 使用。设为 `false` 时对接同域的独立串口节点，仍可转发导航命令 |
+| `nav_domain_id` | `default` | 串口沿用当前域，SDK 和观察模式自动选域。也可传 `auto` 或 0–232 |
+| `teleop_domain_id` | `auto` | 按本机 SN 发现遥操作域，容器隔离时显式传入域号 |
+| `sdk_serial_fallback` | `false` | 允许 SDK 启动时收不到有效反馈且确认串口空闲时尝试一次直连 |
+| `sdk_startup_timeout` | `30.0` | 首次等待 SDK 反馈的秒数 |
+| `feedback_bridge_rate` | `0.0` | 反馈桥频率上限，0 表示不限频。使能 SDK 时 0–2 Hz 按不限频处理 |
+| `shutdown_mode` | `0` | 0 停车并请求下电，SDK 确认后释放控制权。1 只停车，不请求下电或释放 |
+| `start_bw_bt` | `false` | 同时启动本仓库的双点巡检，已有独立巡检宿主时保持关闭 |
+| `minco_esdf` | `true` | MINCO 模式下同时控制 ESDF 优化、地图和恢复动作 |
+| `footprint_exclude_links` | 空 | 按逗号分隔的通配符排除导航和 RadarStopZone 凸包中的链接。默认保留全部碰撞几何，自过滤始终使用完整模型 |
+| `foxglove_light` | `true` | 开启 Foxglove 时使用限频预览，设为 `false` 使用完整调试布局 |
+| `foxglove_address` / `foxglove_port` | `127.0.0.1` / `8765` | 监听地址和端口 |
 | `rviz` | `true` | 未启用 Foxglove 时，是否启动 RViz |
 | `foxglove` | `false` | 设为 `true` 启动 Foxglove Bridge；此时该 launch 不启动 RViz |
 | `urdf_model` | `std` | 按型号选择 URDF：`pro`、`std`，或 description 包中任意 `<名称>.urdf` 的 stem；仅当 `robot_urdf` 为空时生效，默认使用 STD 模型 |
 
 底盘协议 `protocol_version`、机器人版本 `robot_version`、串口 `port_name`、波特率 `baud_rate` 和串口频率 `serial_frequency` 分别默认使用 `v3`、`2.0`、`/dev/bw_chassis`、`4000000` 和 `1000`，按上述配置启动时无需传入。
 
+#### 接入遥操作与巡检
+
+升级后重新编译 `bw_serial`、`bw_nav_domain_bridge`、`bw_bt`、`bw_fastlio_nav2` 及所有 `bw_serial/srv/SetCtrlSrc` 客户端。该服务增加来源、代际和请求编号。SDK 需要外部遥操作端提供相同接口和 V3 控制权仲裁，独立串口只处理本地直连请求。安装脚本已加入跨域桥依赖。
+
+以下示例假设遥操作运行在域 0，机器人采用 Pro 2.0 整机 V3。先保持禁止运动并确认反馈、定位和碰撞轮廓。
+
+```bash
+ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
+  chassis_backend:=sdk teleop_domain_id:=0 nav_domain_id:=auto \
+  urdf_model:=pro enable_motion:=false start_bw_bt:=true
+```
+
+- SDK 只在使能运动且来源为空闲时主动请求一次控制权。遥操作接管、反馈失效或保护节点心跳过期时停止转发。旧目标取消后需重新下发指令。控制权信号不提供 DDS 身份认证，请使用可信的隔离网络。
+- 需要完全避免本进程打开串口时选择 `none` 或关闭串口回退的 `sdk`。默认串口模式在 `enable_motion:=false` 时仍启动驱动以获取关节反馈。回退依赖 `fuser` 和足够的进程可见性，无法确定串口空闲时保持禁用。
+- `start_bw_bt:=true` 只启动巡检服务。默认从 `maps/points.json` 解析 `p1`、`p2`、`standby`，可通过 `bw_bt_points_file`、`bw_bt_patrol_a`、`bw_bt_patrol_b`、`bw_bt_standby` 指定。业务域 `bw_bt_server_domain_id` 默认使用启动时发现的遥操作域，未发现时使用 0。业务域与导航域须不同。若串口沿用的默认域与业务域重复，将另选导航域，已有外部驱动时应提前显式分配好两个域。
+- 同一 Linux 用户下，导航和建图共用 `~/.ros/bw_nav/navigation.lock`。手动启动 PGO、命令行建图和网页建图都会检查，单独刷新 PNG 可并行。其他用户或不同 HOME 的容器仍需自行协调设备占用。
+- 远端部署前先运行 `python3 scripts/check_nav_integration.py`（需 NumPy、PyYAML），再在 ROS 2 Humble 环境编译并检查启动。现场核对实际速度缩放、急停、反馈断开、VR 接管、任务取消及停机行为。离线检查仅模拟 ROS 消息和启动动作。
+
 ### 3. 点位记录与导航
 
-导航程序启动后，在设置了相同 `ROS_DOMAIN_ID` 的终端、工作空间根目录执行：
+导航程序启动后，在工作空间根目录执行以下命令。设置 `POINTS_NAV_ENV` 可以指定导航环境文件，设为空字符串可跳过自动加载。
 
 ```bash
 ./points          # 记录当前位姿，按提示确认并输入点位名称
@@ -272,6 +302,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
     │   └── esdf_rogmap             # ROGMap、ESDF 与导航恢复插件
     └── system/                     # 系统启动与导航编排
         ├── bw_bringup              # 系统启动
+        ├── bw_nav_domain_bridge    # 按 SN 转发 SDK 控制与反馈
         ├── bw_bt                   # 行为树任务执行
         └── bw_fastlio_nav2          # 建图、栅格生成、定位与 Nav2 启动
 ```
