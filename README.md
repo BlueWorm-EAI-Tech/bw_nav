@@ -34,6 +34,8 @@ cd ~/nav
 4. 执行 `colcon build` 编译工作空间
 5. 可选配置 DDS（fastdds / cyclonedds）
 
+跨网段迁移雷达时，请使用专用有线网口。若网口使用 DHCP 或没有活动连接，安装脚本会临时启用静态连接，保留原 DHCP 配置。脚本在写入雷达前失败时会尝试恢复原连接。写入开始后若迁移中断，请保持连线并重新运行安装脚本。验证新地址上的雷达序列号后，脚本才会持久化有线配置。
+
 已有工作空间可以运行 `./install.sh --dds-only` 单独切换 DDS，跳过硬件扫描和编译。交互确认后会按需安装所选 RMW 包并更新已有的 `~/.bashrc` 和 `~/.zshrc`。如需在当前 Bash 终端立即生效，使用 `source ./install.sh --dds-only`。与 `--check` 同用时只检查依赖。
 
 `install.sh` 会显式使用 `Release` 和 `-DBUILD_TESTING=OFF`，跳过测试目标。

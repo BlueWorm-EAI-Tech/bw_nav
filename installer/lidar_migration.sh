@@ -162,17 +162,63 @@ print("|".join(values))
 PY_STATE
 }
 
-persist_migrated_network() { # iface, old IP, new host, new lidar, serial
-  local iface="$1" old_ip="$2" new_host="$3" new_lidar="$4" serial="$5" conn cidr
+restore_lidar_connection() {
+  local iface="$1" selected="$2" previous="$3"
+  [[ -n $selected && $selected != "$previous" ]] || return 0
+  run_root nmcli connection delete uuid "$selected" || warn "未能移除临时连接 $selected"
+  if [[ -n $previous && $previous != -- ]]; then
+    run_root nmcli --wait 5 connection up uuid "$previous" ifname "$iface" ||
+      warn "已保留原连接 $previous，当前可能没有 DHCP 服务"
+  fi
+}
+
+# 返回选中和原有的连接 UUID。直连时先在内存中启用静态连接，避免 DHCP 超时
+# 清掉临时地址。只有在新地址验证雷达序列号后才通过 connection modify 持久化。
+prepare_lidar_connection() {
+  local iface="$1" host="$2" profile="livox-$1" uuid method
+  local -n selected="$3" previous="$4"
+  previous="$(nmcli -g GENERAL.CON-UUID device show "$iface")" || return 1
+  if [[ -n $previous && $previous != -- ]]; then
+    method="$(nmcli -g ipv4.method connection show uuid "$previous")" || return 1
+    if [[ $method == manual ]]; then
+      selected="$previous"
+      return 0
+    fi
+  fi
+  if ! ip -4 -o addr show dev "$iface" | awk '{print $4}' | grep -Fxq "$host/24"; then
+    run_root arping -D -q -c 2 -w 2 -I "$iface" "$host" || {
+      err "主机地址 $host 已占用或 ARP 检查失败"; return 1;
+    }
+  fi
+  act "启用雷达专用连接 $profile：$host/24（保留原 DHCP 配置）"
+  # 连接名可以重名。只操作本次新建的 UUID，避免改写同名的用户配置。
+  uuid="$(python3 -c 'import uuid; print(uuid.uuid4(), end="")')" || return 1
+  run_root nmcli connection add save no type ethernet ifname "$iface" con-name "$profile" \
+    connection.uuid "$uuid" connection.autoconnect yes connection.autoconnect-priority 100 \
+    ipv4.method manual ipv4.addresses "$host/24" ipv4.never-default yes \
+    ipv6.method disabled || return 1
+  if ! run_root nmcli connection up uuid "$uuid" ifname "$iface"; then
+    restore_lidar_connection "$iface" "$uuid" "$previous"
+    return 1
+  fi
+  selected="$uuid"
+}
+
+persist_migrated_network() { # iface, old IP, new host, new lidar, serial, optional prepared UUID
+  local iface="$1" old_ip="$2" new_host="$3" new_lidar="$4" serial="$5" conn="${6:-}" cidr prior
   local old_sub="${old_ip%.*}"
-  conn="$(nmcli -g GENERAL.CON-UUID device show "$iface")" || return 1
-  [[ -n $conn && $conn != -- ]] || { err "$iface 没有活跃的 NetworkManager 连接"; return 1; }
+  if [[ -z $conn ]]; then
+    prepare_lidar_connection "$iface" "$new_host" conn prior || return 1
+  fi
   if ! ip -4 -o addr show dev "$iface" | awk '{print $4}' | grep -qx "$new_host/24"; then
     run_root arping -D -q -c 2 -w 2 -I "$iface" "$new_host" || return 1
     run_root ip addr add "$new_host/24" dev "$iface" || return 1
   fi
   verify_migrated_lidar "$new_lidar" "$serial" "$iface" || {
     err "未在新 IP 验证到同一序列号的雷达"; return 1;
+  }
+  [[ -n $conn && $(nmcli -g GENERAL.CON-UUID device show "$iface") == "$conn" ]] || {
+    err "迁移过程中 $iface 的活动连接已变化，停止写入网络配置"; return 1;
   }
   run_root nmcli connection modify uuid "$conn" ipv4.method manual \
     ipv4.addresses "$new_host/24" ipv4.gateway "" ipv4.routes "" \
@@ -221,12 +267,11 @@ resume_lidar_migration() {
 migration_transaction() ( # isolate temporary-file cleanup from the installer EXIT trap
   local iface="$1" old_ip="$2" serial="$3" dev="$4" new_sub="$5" new_host="$6" new_lidar="$7"
   local old_sub="${old_ip%.*}"
-  local dir conn old_host="" cidr candidate rc old_added=false route_added=false new_added=false write_started=false complete=false
+  local dir old_host="" cidr candidate rc old_added=false route_added=false new_added=false write_started=false complete=false
+  local conn="" prior=""
   command -v nmcli >/dev/null && command -v arping >/dev/null || {
     err "自动迁移需要 NetworkManager/nmcli 和 arping"; return 1;
   }
-  conn="$(nmcli -g GENERAL.CON-UUID device show "$iface")" || return 1
-  [[ -n $conn && $conn != -- ]] || { err "$iface 没有活跃的 NetworkManager 连接，停止迁移"; return 1; }
   livox_ok || { err "缺少支持 MID360L 的 Livox-SDK2，不能写入雷达 IP"; return 1; }
   if [[ -n $(ss -H -lun '( sport = :56000 or sport = :56101 or sport = :56201 or sport = :56301 or sport = :56401 or sport = :56501 )') ]]; then
     err "Livox UDP 端口已占用，请先停止雷达驱动或其他 SDK 程序"; return 1
@@ -235,9 +280,11 @@ migration_transaction() ( # isolate temporary-file cleanup from the installer EX
   transaction_cleanup() {
     # Before sending a write, remove only temporary state created by this transaction.
     if ! $write_started; then
+      err "本次尚未向雷达写入新 IP，原地址为 $old_ip"
       if $route_added; then run_root ip route del "$old_ip/32" dev "$iface" >/dev/null 2>&1 || true; fi
       if $old_added; then run_root ip addr del "$old_host/32" dev "$iface" >/dev/null 2>&1 || true; fi
       if $new_added; then run_root ip addr del "$new_host/24" dev "$iface" >/dev/null 2>&1 || true; fi
+      restore_lidar_connection "$iface" "$conn" "$prior"
     elif ! $complete; then
       err "迁移未完成：雷达可能位于 $old_ip 或 $new_lidar（SN $serial）。"
       err "保留 $iface 上的临时地址以便恢复；检查雷达/重启后重新运行脚本。未写入 ROS 配置。"
@@ -246,6 +293,7 @@ migration_transaction() ( # isolate temporary-file cleanup from the installer EX
   }
   trap transaction_cleanup EXIT
   build_lidar_ip_setter "$dir" || return 1
+  prepare_lidar_connection "$iface" "$new_host" conn prior || return 1
   while read -r cidr; do
     if [[ ${cidr%/*} == "$old_sub".* && ${cidr%/*} != "$old_ip" ]]; then old_host="${cidr%/*}"; break; fi
   done < <(ip -4 -o addr show dev "$iface" | awk '$3 == "inet" {print $4}')
@@ -303,7 +351,7 @@ PY_CFG
   save_migration_state "$iface" "$old_ip" "$serial" "$dev" "$new_sub" "$new_host" "$new_lidar" || return 1
   write_started=true
   "$dir/set_ip" "$dir/config.json" "$old_ip" "$serial" "$new_lidar" "$new_sub.1" || return 1
-  persist_migrated_network "$iface" "$old_ip" "$new_host" "$new_lidar" "$serial" || return 1
+  persist_migrated_network "$iface" "$old_ip" "$new_host" "$new_lidar" "$serial" "$conn" || return 1
   complete=true
 )
 
@@ -527,7 +575,7 @@ maybe_change_lidar_ip() { # 侦测到雷达 IP 后询问是否经 SDK 改写
     act "跨网段修改雷达 IP：${LIDAR_IP} → ${target}，主机 ${new_host}/24"
     if ! migration_transaction "$LIDAR_IFACE" "$LIDAR_IP" "$LIDAR_SN" "$LIDAR_DEV_TYPE" \
          "$target_sub" "$new_host" "$target"; then
-      err "雷达 IP 修改失败，停止部署；雷达可能位于 ${LIDAR_IP} 或 ${target}"
+      err "雷达 IP 迁移未完成，停止部署；请查看上方具体原因"
       return 1
     fi
     HOST_IP="$new_host"; HOST_CIDR="$new_host/24"
