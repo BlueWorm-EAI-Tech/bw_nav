@@ -48,11 +48,13 @@ PY
 }
 
 rviz=true
+web=false
 z_max=15.0
 preview_only=false
 while (( $# )); do
     case "$1" in
         --no-rviz) rviz=false ;;
+        --web) web=true; rviz=false ;;
         --preview-only) preview_only=true ;;
         --z-max)
             [[ ${2:-} =~ ^[0-9]+([.][0-9]+)?$ && $2 =~ [1-9] ]] ||
@@ -63,6 +65,7 @@ while (( $# )); do
         -h|--help)
             echo "用法：bash mapping.sh [--no-rviz] [--z-max 米]"
             echo "      bash mapping.sh --preview-only  从现有地图重新生成 PNG，不启动雷达"
+            echo "      --web  供本机建图服务调用，必须显式确认才替换地图"
             echo "默认启动 RViz，保留高度上限 15.0 米。扫描结束并停车后按回车，Ctrl+C 取消。"
             exit 0
             ;;
@@ -71,6 +74,7 @@ while (( $# )); do
     shift
 done
 
+[[ $web == false || $preview_only == false ]] || fail "网页建图不能同时使用 --preview-only"
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 final_session=$PWD/maps/pgo_session
 final_grids=$PWD/maps/nav2/pgm_v2
@@ -86,6 +90,18 @@ fi
 set -u
 exec 9>maps/.mapping.lock
 flock -n 9 || fail "当前工作空间已有建图脚本在运行"
+
+# 只在宿主服务模式检查同域冲突，不自动停止导航或接管底盘。
+check_idle() {
+    local nodes
+    nodes=$(timeout 12 ros2 node list --no-daemon --spin-time 2) || fail "无法确认 ROS 节点状态"
+    if grep -Eq '/(laser_mapping|global_localization_node|map_server|controller_server|bt_navigator|laserPGO|pgo_node)$' <<<"$nodes"; then
+        fail "检测到导航或建图节点，请先停止导航和其他建图任务"
+    fi
+}
+if [[ $web == true ]]; then
+    check_idle
+fi
 
 if [[ $preview_only == true ]]; then
     generate_preview "$final_grids" || fail "生成 PNG 失败，请检查栅格文件和 Python 依赖"
@@ -164,11 +180,15 @@ until [[ -s $session/Scans/000000.pcd ]]; do
 done
 
 echo "已开始记录。请遥控机器人缓慢扫描，覆盖目标区域，尽量走闭环。"
+if [[ $web == true ]]; then
+    echo "BW_MAP scanning"
+fi
 echo "扫描完成并停车后按回车，Ctrl+C 取消。"
 while true; do
     wait_for_enter
     scans=("$session"/Scans/*.pcd)
     (( ${#scans[@]} >= 2 )) && break
+    [[ $web == false ]] || fail "不足两个关键帧，请重新建图并扩大扫描范围"
     echo "重建至少需要两个关键帧，请继续扫描，停车后再按回车。"
 done
 
@@ -187,6 +207,7 @@ while true; do
     fi
     # 位姿图仍在 PGO 节点内存中，允许重试而无需重新扫描。
     echo "请保持停车，按回车重试 PGO，或按 Ctrl+C 取消。"
+    [[ $web == false ]] || fail "PGO 优化失败，请检查雷达和扫描范围"
     wait_for_enter
 done
 stop_mapper
@@ -206,7 +227,15 @@ for file in "$grids"/mid360_pgo_{csf,bbs}.{pgm,yaml}; do
 done
 echo "正在生成 PNG 对比预览图。"
 if ! generate_preview "$grids"; then
+    [[ $web == false ]] || fail "无法生成预览，请检查 Python 依赖"
     echo "警告：PNG 生成失败，继续保存地图。可用 bash mapping.sh --preview-only 重试。" >&2
+fi
+
+if [[ $web == true ]]; then
+    [[ -s $grids/map_preview.png ]] || fail "缺少预览图"
+    echo "BW_MAP preview $grids/map_preview.png"
+    IFS= read -r -t 900 answer && [[ $answer == confirm ]] || fail "未确认地图，保留原图"
+    check_idle
 fi
 
 # 同一文件系统内移动目录。切换期间避免 Ctrl+C 留下新旧混用的地图。
