@@ -128,6 +128,7 @@ UDEV_RULE="/etc/udev/rules.d/99-bw-nav-serial.rules"
 ASSUME_YES=false
 DRY_RUN=false
 CHECK_ONLY=false
+DDS_ONLY=false
 JOBS="$(nproc 2>/dev/null || echo 4)"
 # lidar_localization 组件每个 TU 的编译峰值约 2.9 GiB（PCL/rclcpp/Eigen 模板
 # 在 -O3 下全部展开，-O 级别几乎不影响），最重的 component_subscribers.cpp
@@ -219,6 +220,7 @@ ${SCRIPT_NAME} — nav_1 一键部署
 
 选项：
   -y, --yes             所有确认都取默认值（雷达 IP 修改、DDS 配置取“不修改”）
+      --dds-only        仅配置 DDS，不扫描硬件、不重新编译
       --check           只检查依赖，不安装、不写配置、不编译
       --dry-run         只打印将要执行的动作，不改系统
       --host-ip <ip>    主机在雷达网段的 IP（不填则现场探测或询问）
@@ -250,6 +252,7 @@ parse_args() {
     case "$1" in
       -y|--yes) ASSUME_YES=true; shift ;;
       --check) CHECK_ONLY=true; shift ;;
+      --dds-only) DDS_ONLY=true; shift ;;
       --dry-run) DRY_RUN=true; shift ;;
       --host-ip) HOST_IP_ARG="${2:?--host-ip 需要 IP}"; shift 2 ;;
       --lidar-ip) LIDAR_IP_ARG="${2:?--lidar-ip 需要 IP}"; shift 2 ;;
@@ -464,21 +467,22 @@ apt_install() {
   local -a pkgs=("$@")
   (( ${#pkgs[@]} )) || return 0
   if $DRY_RUN; then
-    act "[dry-run] sudo apt-get install -y ${pkgs[*]}"
+    act "[dry-run] sudo apt-get -o DPkg::Lock::Timeout=600 install -y ${pkgs[*]}"
     return 0
   fi
   ensure_sudo
   info "apt-get update"
   run_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq || warn "apt-get update 失败，继续用现有索引"
-  info "apt-get install -y ${pkgs[*]}"
-  if run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"; then
+  info "apt-get install -y ${pkgs[*]}（如系统正在更新，自动等待 dpkg 锁，最长 600 秒）"
+  if run_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "${pkgs[@]}"; then
     ok "apt 安装完成：${#pkgs[@]} 个包"
   else
+    (( ${#pkgs[@]} > 1 )) || return 1
     err "批量安装失败，改为逐个安装定位问题包"
     local p failed=0
     for p in "${pkgs[@]}"; do
       if pkg_installed "$p"; then skip "已安装：$p"; continue; fi
-      if run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$p"; then
+      if run_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "$p"; then
         ok "已安装：$p"
       else
         err "安装失败：$p"; failed=$((failed + 1))
@@ -1076,6 +1080,14 @@ main() {
   info "时间：$(date '+%F %T')"
   $DRY_RUN && warn "dry-run 模式：只打印动作，不修改系统"
   [[ -n $LOG_FILE ]] && info "日志：$LOG_FILE"
+
+  if $DDS_ONLY && ! $CHECK_ONLY; then
+    configure_dds
+    info "DDS 实现：$DDS_RESULT"
+    finish_dds
+    (( ${#ERRORS[@]} == 0 )) || exit 1
+    exit 0
+  fi
 
   check_dependencies
   if $CHECK_ONLY; then

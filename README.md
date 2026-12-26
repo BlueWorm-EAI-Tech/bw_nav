@@ -34,6 +34,8 @@ cd ~/nav
 4. 执行 `colcon build` 编译工作空间
 5. 可选配置 DDS（fastdds / cyclonedds）
 
+已有工作空间可以运行 `./install.sh --dds-only` 单独切换 DDS，跳过硬件扫描和编译。交互确认后会按需安装所选 RMW 包并更新已有的 `~/.bashrc` 和 `~/.zshrc`。如需在当前 Bash 终端立即生效，使用 `source ./install.sh --dds-only`。与 `--check` 同用时只检查依赖。
+
 `install.sh` 会显式使用 `Release` 和 `-DBUILD_TESTING=OFF`，跳过测试目标。
 手动运行 `colcon build` 时，如需与安装脚本保持一致，请显式传入这两个参数。
 需要构建测试时，显式开启：
