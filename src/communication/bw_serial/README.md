@@ -31,7 +31,8 @@ bw_serial/
 │   ├── comm_utils.hpp        # 串口通用工具函数 (CRC校验等)
 │   └── logger.hpp            # 串口数据日志工具
 ├── src/                      # 源代码目录
-│   ├── mantis_comm_node.cpp  # 机器人主控通信节点
+│   ├── mantis_comm_node.cpp  # 主控通信节点初始化、控制输入及命令发送
+│   ├── mantis_feedback.cpp   # 串口接收、反馈帧解码及 ROS 反馈发布
 │   └── force_fdb_comm_node.cpp # 力反馈控制器通信节点
 ├── srv/                      # 服务定义
 │   └── SetCtrlSrc.srv        # 设置控制源服务

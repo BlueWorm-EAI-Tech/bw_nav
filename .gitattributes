@@ -3,3 +3,5 @@
 src/plugins/esdf_rogmap/vendor/** -whitespace
 src/perception/robot_self_filter/** -whitespace
 /mapping.sh text eol=lf
+/install.sh text eol=lf
+/installer/*.sh text eol=lf
