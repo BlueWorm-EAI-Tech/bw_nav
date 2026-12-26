@@ -56,14 +56,14 @@
           "drawBehind": true,
           "frameLocked": true
         },
-        "/global_costmap/costmap": {
+        "/nav/preview/global_costmap/costmap": {
           "visible": true,
           "colorMode": "costmap",
           "alpha": 0.35,
           "drawBehind": true,
           "frameLocked": true
         },
-        "/local_costmap/costmap": {
+        "/nav/preview/local_costmap/costmap": {
           "visible": true,
           "colorMode": "costmap",
           "alpha": 0.8,
@@ -109,40 +109,12 @@
           "axisScale": 0.8,
           "showCovariance": false
         },
-        "/cloud_self_filtered": {
+        "/nav/preview/cloud_self_filtered": {
           "visible": true,
           "colorMode": "flat",
           "flatColor": "#f0412d",
           "pointSize": 3,
           "decayTime": 0
-        },
-        "/ground_points_live": {
-          "visible": false,
-          "colorMode": "flat",
-          "flatColor": "#28d246e6",
-          "pointSize": 2,
-          "decayTime": 0
-        },
-        "/cloud_registered": {
-          "visible": false,
-          "colorMode": "colormap",
-          "colorMap": "rainbow",
-          "colorField": "z",
-          "pointSize": 2,
-          "decayTime": 0
-        },
-        "/initial_map": {
-          "visible": false,
-          "colorMode": "flat",
-          "flatColor": "#aaaaaa59",
-          "pointSize": 1,
-          "decayTime": 0
-        },
-        "/cloud_registered_body": {
-          "visible": false
-        },
-        "/livox/lidar": {
-          "visible": false
         },
         "/nav/viz/collision/local_costmap": {
           "visible": true
@@ -155,6 +127,13 @@
         },
         "/nav/viz/collision/recovery_footprint": {
           "visible": true
+        },
+        "/nav/preview/Laser_map": {
+          "visible": false,
+          "colorMode": "flat",
+          "flatColor": "#778ca6",
+          "pointSize": 2,
+          "decayTime": 0
         }
       },
       "publish": {
@@ -298,7 +277,7 @@
       "followTf": "base_footprint",
       "followMode": "follow-position",
       "topics": {
-        "/esdf_work/viz/occupied_voxels": {
+        "/nav/preview/esdf_work/viz/occupied_voxels": {
           "visible": true,
           "colorMode": "flat",
           "flatColor": "#ff4351",
@@ -357,7 +336,7 @@
       "followTf": "base_footprint",
       "followMode": "follow-position",
       "topics": {
-        "/esdf_work/viz/occupied_voxels": {
+        "/nav/preview/esdf_work/viz/occupied_voxels": {
           "visible": true,
           "colorMode": "flat",
           "flatColor": "#ff4351",
@@ -373,7 +352,7 @@
             "#ffe041"
           ]
         },
-        "/esdf_work/viz/esdf": {
+        "/nav/preview/esdf_work/viz/esdf": {
           "visible": true,
           "colorField": "distance_m",
           "colorMode": "colormap",

@@ -10,6 +10,8 @@ it by a fixed margin.
 Usage:
     python3 urdf_footprint.py MODEL.urdf
     python3 urdf_footprint.py MODEL.urdf --padding 0.08 --ascii
+    python3 urdf_footprint.py MODEL.urdf \
+        --exclude-links 'L_Shoulder*,L_Elbow*,L_Wrist*,L_Hand*'
 
 The outline is cached under ``$XDG_CACHE_HOME/bw_fastlio_nav2/urdf_footprint``
 (override the location with ``BW_URDF_FOOTPRINT_CACHE``) and keyed on the URDF
@@ -23,6 +25,7 @@ Exit codes: 0 ok, 1 bad input, 2 geometry check failed.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import math
@@ -138,8 +141,14 @@ def _shape_vertices(geometry: ET.Element) -> np.ndarray:
     return np.empty((0, 3))
 
 
-def load_urdf(urdf_path: Path, prefer: str, log) -> tuple[np.ndarray, list[dict]]:
-    """Return every mesh vertex in the root-link frame plus per-link records."""
+def load_urdf(urdf_path: Path, prefer: str, log,
+              exclude_links: tuple[str, ...] = ()) -> tuple[np.ndarray, list[dict]]:
+    """Return every mesh vertex in the root-link frame plus per-link records.
+
+    Links matching any fnmatch pattern in ``exclude_links`` are skipped.  The
+    kinematic tree is left untouched, so an arm chain can be omitted from the
+    navigation hull without changing the rest of the model.
+    """
     root = ET.parse(urdf_path).getroot()
     urdf_dir = urdf_path.parent
 
@@ -172,8 +181,11 @@ def load_urdf(urdf_path: Path, prefer: str, log) -> tuple[np.ndarray, list[dict]
 
     all_points = []
     records = []
+    excluded = tuple(exclude_links)
     for link in root.findall("link"):
         name = link.get("name")
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in excluded):
+            continue
         elements = link.findall(prefer)
         source = prefer
         if not elements:
@@ -462,7 +474,7 @@ def _cache_inputs(urdf_path: Path) -> list[Path]:
 
 
 def _cache_key(urdf_path: Path, prefer: str, quantize: float, simplify: float,
-               padding: float) -> str:
+               padding: float, exclude_links: tuple[str, ...] = ()) -> str:
     """Hash the settings and the size/mtime of every input file."""
     parts = [
         f"v{_CACHE_VERSION}",
@@ -471,6 +483,7 @@ def _cache_key(urdf_path: Path, prefer: str, quantize: float, simplify: float,
         f"{quantize:.6g}",
         f"{simplify:.6g}",
         f"{padding:.6g}",
+        *[f"exclude:{pattern}" for pattern in sorted(set(exclude_links))],
     ]
     for path in _cache_inputs(urdf_path):
         try:
@@ -508,6 +521,7 @@ def _load_cached(path: Path, urdf_path: Path, padding: float) -> dict | None:
             "padding": float(padding),
             "polygon": polygon,
             "hull": hull,
+            "exclude_links": list(payload.get("exclude_links", [])),
             "records": _restore_records(payload["records"]),
         }
     except (OSError, ValueError, KeyError, TypeError):
@@ -530,6 +544,7 @@ def _store_cached(path: Path, result: dict, log) -> None:
         "padding": result["padding"],
         "polygon": np.asarray(result["polygon"], dtype=float).round(6).tolist(),
         "hull": np.asarray(result["hull"], dtype=float).round(6).tolist(),
+        "exclude_links": list(result.get("exclude_links", [])),
         "records": result["records"],
     }
     temporary = path.with_name(path.name + ".tmp")
@@ -550,7 +565,8 @@ def compute_polygon(urdf_path: Path,
                     prefer: str = "collision",
                     log=print,
                     max_points: int = 4_000_000,
-                    use_cache: bool = True) -> dict:
+                    use_cache: bool = True,
+                    exclude_links: tuple[str, ...] = ()) -> dict:
     """Project ``urdf_path`` onto the ground plane and return its footprint.
 
     The result is a counter-clockwise convex polygon in the ``base_footprint``
@@ -563,12 +579,15 @@ def compute_polygon(urdf_path: Path,
         raise ValueError(f"{urdf_path} not found")
     if padding < 0.0:
         raise ValueError("padding must be >= 0")
+    exclude_links = tuple(
+        str(pattern).strip() for pattern in exclude_links if str(pattern).strip())
 
     cache_file = None
     if use_cache:
         directory = _cache_directory()
         if directory is not None:
-            key = _cache_key(urdf_path, prefer, quantize, simplify, padding)
+            key = _cache_key(urdf_path, prefer, quantize, simplify, padding,
+                             exclude_links)
             cache_file = directory / f"{key}.json"
             cached = _load_cached(cache_file, urdf_path, padding)
             if cached is not None:
@@ -576,7 +595,7 @@ def compute_polygon(urdf_path: Path,
                     f"vertices, {cached['area']:.4f} m^2, padding {padding:.3f} m)")
                 return cached
 
-    points, records = load_urdf(urdf_path, prefer, log)
+    points, records = load_urdf(urdf_path, prefer, log, exclude_links)
     if not len(points):
         raise ValueError(f"{urdf_path} references no usable geometry")
 
@@ -605,6 +624,7 @@ def compute_polygon(urdf_path: Path,
         "padding": float(padding),
         "polygon": polygon,
         "hull": hull,
+        "exclude_links": list(exclude_links),
         "area": float(area),
         "radius": radius,
         "records": records,
@@ -643,6 +663,9 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="machine readable output")
     parser.add_argument("--no-cache", action="store_true",
                         help="recompute even when a cached outline exists")
+    parser.add_argument(
+        "--exclude-links", default="",
+        help="comma-separated fnmatch patterns of link names to omit from the hull")
     args = parser.parse_args()
 
     urdf_path = args.urdf.expanduser().resolve()
@@ -654,10 +677,13 @@ def main() -> int:
         return 1
 
     log = (lambda *args, **kwargs: None) if args.json else print
+    exclude_links = tuple(
+        pattern.strip() for pattern in args.exclude_links.split(",") if pattern.strip())
     try:
         result = compute_polygon(urdf_path, args.padding, args.quantize,
                                  args.simplify, "collision", log,
-                                 args.max_points, use_cache=not args.no_cache)
+                                 args.max_points, use_cache=not args.no_cache,
+                                 exclude_links=exclude_links)
     except ValueError as exc:
         message = str(exc)
         print(f"error: {message}", file=sys.stderr)
@@ -683,6 +709,7 @@ def main() -> int:
             "points": result["points"],
             "unique_points": result["unique_points"],
             "padding": args.padding,
+            "exclude_links": list(exclude_links),
             "vertices": [[round(float(x), 4), round(float(y), 4)] for x, y in polygon],
             "area": round(area, 4),
             "radius": round(radius, 4),

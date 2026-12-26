@@ -75,6 +75,7 @@ LIDAR_DRIVER_LAUNCH_FILES=(
 # 依赖清单（适配 src/ 五分类生产包及其运行依赖）
 # ----------------------------------------------------------------------------
 BASE_APT=(
+  psmisc
   build-essential cmake git curl wget unzip pkg-config ca-certificates lsb-release util-linux
   iproute2 iputils-arping
   python3-pip python3-dev python3-setuptools python3-wheel python3-colcon-common-extensions
@@ -84,6 +85,7 @@ BASE_APT=(
   libbullet-dev libassimp-dev libfmt-dev libtinyxml2-dev
 )
 ROS_APT=(
+  ros-humble-domain-bridge ros-humble-rmw-cyclonedds-cpp
   ros-humble-navigation2 ros-humble-nav2-bringup ros-humble-nav2-common
   ros-humble-nav2-map-server ros-humble-nav2-costmap-2d ros-humble-nav2-collision-monitor
   ros-humble-nav2-lifecycle-manager ros-humble-nav2-mppi-controller
@@ -107,6 +109,7 @@ declare -A PY_PIP_NAME=(
 )
 
 BUILD_PACKAGES=(
+  bw_nav_domain_bridge
   bw_interface bw_utils bw_bringup bw_serial fast_lio fastlio_lc_pgo ndt_omp_ros2
   lidar_localization_ros2 livox_ros_driver2 bw_planning_zones bw_fastlio_nav2 bw_std_description
   bw_pro_description bw_minco_navigation esdf_rogmap robot_self_filter bw_bt

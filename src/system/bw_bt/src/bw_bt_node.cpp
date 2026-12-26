@@ -7,6 +7,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int64.hpp>
 #include <yaml-cpp/yaml.h>
 #include <algorithm>
 #include <array>
@@ -56,6 +57,7 @@ struct Config {
     map_topic=y["map_topic"].as<std::string>();
     diagnostics_topic=y["diagnostics_topic"].as<std::string>();
     mission_actions=y["mission_actions"].as<std::vector<std::string>>();
+    require_guard = y["require_control_guard"].as<bool>(false);
     execution_actions=y["execution_actions"].as<std::vector<std::string>>();
     std::set<std::string> actions;
     for (const auto & group:{mission_actions,execution_actions}) for (const auto & a:group) {
@@ -83,6 +85,7 @@ struct Config {
     standby_xy_tolerance = y["standby_xy_tolerance"] ? positive(y, "standby_xy_tolerance") : 0.10;
     standby_yaw_tolerance = y["standby_yaw_tolerance"] ? positive(y, "standby_yaw_tolerance") : 0.20;
   }
+  bool require_guard;
   int nav_domain_id,server_domain_id;
   std::string robot_sn,command_topic,status_topic;
   std::string navigate_action,robot_base_frame,map_topic,diagnostics_topic;
@@ -219,10 +222,25 @@ public:
     action_ = rclcpp_action::create_client<Navigate>(nav_, cfg_.navigate_action);
     for (const auto & name : cfg_.mission_actions) mission_.push_back(std::make_unique<CancelEndpoint>(*nav_, name));
     for (const auto & name : cfg_.execution_actions) execution_.push_back(std::make_unique<CancelEndpoint>(*nav_, name));
+    if (cfg_.require_guard) {
+      guard_sub_ = nav_->create_subscription<std_msgs::msg::UInt64>(
+        "/nav/control_clear", 1, [this](std_msgs::msg::UInt64::ConstSharedPtr msg) {
+          // A new token must never resume an interrupted patrol or return-to-standby.
+          if (moving_task() && (!guard_ready() || msg->data != guard_token_)) {
+            fault("导航控制权已变化，请重新下发巡检指令");
+          }
+          guard_token_ = msg->data;
+          guard_seen_ = Clock::now();
+        });
+    }
     command_sub_ = server->create_subscription<String>(cfg_.command_topic, 10,
       [this](String::ConstSharedPtr msg) {
         if (msg->data.size() > 16384) return;
         if (const auto command = bw_bt::parse_command(msg->data)) {
+          if (!guard_ready()) {
+            fault("导航控制权未就绪，未接收巡检或返航任务");
+            return;
+          }
           const auto next = *command == bw_bt::Command::start ? Mode::patrol : Mode::standby;
           if (mode_ == next) return;  // Repeated desired state must not restart/cancel the goal.
           mode_ = next;
@@ -247,6 +265,7 @@ public:
     leaf("StopNavigation",[this](){return stop();});
     tree_=factory.createTreeFromFile(ament_index_cpp::get_package_share_directory("bw_bt")+"/behavior_trees/patrol.xml");
     tick_timer_=nav_->create_wall_timer(cfg_.tick_period,[this,&server_executor]() {
+      if (moving_task() && !guard_ready()) fault("导航控制权心跳超时");
       server_executor.spin_some();
       telemetry_.update();
       tree_.tickRoot();
@@ -261,6 +280,17 @@ private:
   enum class Mode {idle, patrol, standby, fault};
   enum class GoalState {idle, sending, active, succeeded, failed};
   using Endpoints = std::vector<std::unique_ptr<CancelEndpoint>>;
+
+  bool moving_task() const
+  {
+    return mode_ == Mode::patrol || (mode_ == Mode::standby && !standby_reached_);
+  }
+
+  bool guard_ready() const
+  {
+    return !cfg_.require_guard ||
+           (guard_token_ != 0 && Clock::now() - guard_seen_ < std::chrono::milliseconds(500));
+  }
 
   bool own_goal_pending() const
   {
@@ -383,7 +413,13 @@ private:
       }
     };
     options.result_callback=[this](const GoalHandle::WrappedResult & r) {
-      goal_state_=r.code==rclcpp_action::ResultCode::SUCCEEDED?GoalState::succeeded:GoalState::failed;
+      if (r.code == rclcpp_action::ResultCode::CANCELED && !cancelling_) {
+        goal_state_ = GoalState::idle;
+        fault("导航任务被外部取消，请重新下发巡检指令");
+        return;
+      }
+      goal_state_ = r.code == rclcpp_action::ResultCode::SUCCEEDED ?
+        GoalState::succeeded : GoalState::failed;
     };
     goal_state_=GoalState::sending;goal_deadline_=Clock::now()+cfg_.action_timeout;
     action_->async_send_goal(goal,options);
@@ -394,6 +430,9 @@ private:
   rclcpp_action::Client<Navigate>::SharedPtr action_;
   Endpoints mission_, execution_;
   rclcpp::Publisher<String>::SharedPtr status_pub_;
+  rclcpp::Subscription<std_msgs::msg::UInt64>::SharedPtr guard_sub_;
+  uint64_t guard_token_{0};
+  Time guard_seen_{};
   rclcpp::Subscription<String>::SharedPtr command_sub_;
   rclcpp::TimerBase::SharedPtr tick_timer_, status_timer_;
   BT::Tree tree_;

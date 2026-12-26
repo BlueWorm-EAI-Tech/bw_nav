@@ -1,24 +1,7 @@
 #!/usr/bin/env python3
-"""Minimal replacement for v2_nav_cmd_bridge.py.
+"""Relay fresh commands only while chassis authority and the Action guard agree."""
 
-The bridge used to do a lot: V2 speed-table inversion, 0.427 m/s breakaway
-boost, lateral suppression, rear-turn latching, goal-rotation shaping, output
-clamping, localization/odometry freshness gates and an obstacle escape mode.
-All of that is gone. What is left is the only two things the chassis actually
-needs:
-
-  1. forward ``/cmd_vel`` to ``Teleop/cmd_vel`` byte for byte, and emit
-     zero velocity when no fresh command arrived within ``command_timeout_sec``
-     (Nav2 stalls for seconds at a time after a FollowPath abort, and the
-     chassis must not keep the last command during that gap);
-  2. request the V3 arm/lower-body enable once (``set_ctrl_src``), because the
-     chassis powers up in "software off" and nothing else in the stack asks
-     for it.
-
-The optional ESDF mode uses an ordered, stamped recovery lease rather than
-letting the legacy escape topic bypass the command watchdog and bumper.
-"""
-
+import signal
 import math
 import time
 
@@ -28,8 +11,17 @@ from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import OccupancyGrid
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
-from rclpy.qos import qos_profile_action_status_default
+from rclpy.qos import (
+    DurabilityPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_action_status_default,
+)
 from rclpy.time import Time
+from std_msgs.msg import String, UInt64
+from rclpy.signals import SignalHandlerOptions
+from sensor_msgs.msg import JointState
+from pro_feedback_joint_states import mapped_feedback
 
 import tf2_ros
 
@@ -251,6 +243,15 @@ class NavCmdRelay(Node):
         self.declare_parameter("power_service", "set_ctrl_src")
         self.declare_parameter("power_value", 1)
         self.declare_parameter("power_retry_period_sec", 2.0)
+        # Non-empty in the sdk backend: request this control source from the
+        # teleop control router before asking for chassis power.
+        self.declare_parameter("switch_input_mode", "")
+        self.declare_parameter("input_mode_topic", "sys/input_mode")
+        self.declare_parameter("input_mode_state_topic", "sys/input_mode_state")
+        self.shutdown_mode = self.declare_parameter("shutdown_mode", 0).value
+        if self.shutdown_mode not in (0, 1):
+            raise ValueError("shutdown_mode must be 0 or 1")
+        feedback_topic = self.declare_parameter("feedback_topic", "joint_states_fdb_V3").value
 
         # ------------------------------------------------------- look-ahead bumper
         # Nothing else in the stack can stop the base *before* contact: RPP's
@@ -281,10 +282,10 @@ class NavCmdRelay(Node):
             self.get_parameter("command_timeout_sec").value
         )
         self.linear_scale = float(self.get_parameter("linear_scale").value)
-        if self.linear_scale <= 0.0:
+        if not math.isfinite(self.linear_scale) or self.linear_scale <= 0.0:
             raise ValueError("linear_scale must be positive")
         self.lateral_scale = float(self.get_parameter("lateral_scale").value)
-        if self.lateral_scale <= 0.0:
+        if not math.isfinite(self.lateral_scale) or self.lateral_scale <= 0.0:
             raise ValueError("lateral_scale must be positive")
         self.enable_motion = bool(self.get_parameter("enable_motion").value)
         self.esdf_recovery_enabled = bool(
@@ -294,6 +295,11 @@ class NavCmdRelay(Node):
         self.power_retry_period = float(
             self.get_parameter("power_retry_period_sec").value
         )
+        self.switch_input_mode = str(
+            self.get_parameter("switch_input_mode").value
+        ).strip().lower()
+        if self.switch_input_mode not in ("", "sdk"):
+            raise ValueError("switch_input_mode must be empty or sdk")
 
         self.bumper_enabled = bool(self.get_parameter("bumper_enabled").value)
         self.bumper_costmap_timeout = float(
@@ -341,6 +347,36 @@ class NavCmdRelay(Node):
             Twist, input_topic, self.on_command,
             1 if self.esdf_recovery_enabled else 10,
         )
+
+        self.input_mode_state = None
+        self.input_mode_pub = None
+        self.input_mode_state_subscription = None
+        self.stopping = False
+        self.may_request_sdk = True
+        self.feedback_at = -math.inf
+        self.feedback_stamp = 0
+        self.feedback_count = 0
+        self.token = self.clear_token = 0
+        self.clear_at = self.ready_at = -math.inf
+        self.forwarding = False
+        self.ready_pub = self.create_publisher(UInt64, "/nav/control_ready", 1)
+        self.create_subscription(UInt64, "/nav/control_clear", self.on_guard, 1)
+        if self.enable_motion and self.switch_input_mode:
+            self.create_subscription(JointState, feedback_topic, self.on_feedback,
+                                     QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+            self.input_mode_pub = self.create_publisher(
+                String, str(self.get_parameter("input_mode_topic").value), 10
+            )
+            self.input_mode_state_subscription = self.create_subscription(
+                String,
+                str(self.get_parameter("input_mode_state_topic").value),
+                self.on_input_mode_state,
+                QoSProfile(
+                    depth=1,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                ),
+            )
         self.recovery = None
         self.normal_resume = 0.0
         if self.esdf_recovery_enabled:
@@ -351,9 +387,6 @@ class NavCmdRelay(Node):
                 raise ValueError("esdf_recovery_command_timeout_sec must be positive and finite")
             if not math.isfinite(self.command_timeout) or self.command_timeout <= 0.0:
                 raise ValueError("command_timeout_sec must be positive and finite")
-            if not all(math.isfinite(scale) for scale in
-                       (self.linear_scale, self.lateral_scale)):
-                raise ValueError("ESDF command scales must be finite")
             self.recovery = RecoveryLease(self.bumper_base_frame, recovery_timeout)
             self.recovery_subscription = self.create_subscription(
                 TwistStamped,
@@ -389,9 +422,11 @@ class NavCmdRelay(Node):
         self.last_escape_monotonic = None
         self.stale_logged = False
 
-        self.armed = not self.enable_motion and not self.esdf_recovery_enabled
-        self.power_pending = False
+        self.armed = False
+        self.power_pending = None
         self.last_power_attempt = 0.0
+        self.control_epoch = 0
+        self.power_request_id = 0
         self.power_client = None
         if self.enable_motion:
             self.power_client = self.create_client(
@@ -399,14 +434,8 @@ class NavCmdRelay(Node):
             )
 
         rate = max(1.0, float(self.get_parameter("publish_rate_hz").value))
-        if self.esdf_recovery_enabled:
-            # Stop even when /clock stops (e.g. a suspended simulator or bag).
-            self.watchdog_clock = Clock(clock_type=ClockType.STEADY_TIME)
-            self.timer = self.create_timer(
-                1.0 / rate, self.on_timer, clock=self.watchdog_clock
-            )
-        else:
-            self.timer = self.create_timer(1.0 / rate, self.on_timer)
+        self.watchdog_clock = Clock(clock_type=ClockType.STEADY_TIME)
+        self.timer = self.create_timer(1.0 / rate, self.on_timer, clock=self.watchdog_clock)
 
         self.get_logger().info(
             "nav_cmd_relay: %s -> %s, linear.x scaled by %.3f and linear.y by "
@@ -418,15 +447,15 @@ class NavCmdRelay(Node):
 
     # ------------------------------------------------------------------ input
     def on_command(self, msg: Twist) -> None:
+        if not self.forwarding:
+            return
         now = time.monotonic()
-        if self.recovery is not None:
-            if (not self.enable_motion or not self.armed or self.recovery.owned
-                    or now < self.normal_resume):
-                return
-            if not all(math.isfinite(value) for value in twist_values(msg)):
-                self.clear_command()
-                self.publisher.publish(Twist())
-                return
+        if now < self.normal_resume or (self.recovery is not None and self.recovery.owned):
+            return
+        if not all(math.isfinite(value) for value in twist_values(msg)):
+            self.clear_command()
+            self.publisher.publish(Twist())
+            return
         self.last_command = msg
         self.last_command_monotonic = now
         if self.stale_logged:
@@ -448,7 +477,8 @@ class NavCmdRelay(Node):
 
     def on_recovery_change(self) -> None:
         self.clear_command()
-        self.publisher.publish(Twist())
+        if self.forwarding:
+            self.publisher.publish(Twist())
         if not self.recovery.owned:
             # Humble cannot supply a source stamp for the normal Twist here.
             # Discard callbacks for a full normal watchdog after release; the
@@ -456,6 +486,11 @@ class NavCmdRelay(Node):
             self.normal_resume = time.monotonic() + self.command_timeout
 
     def on_escape(self, msg: Twist) -> None:
+        if not self.forwarding or time.monotonic() < self.normal_resume:
+            return
+        if not all(math.isfinite(value) for value in twist_values(msg)):
+            self.last_escape = None
+            return
         # A zero escape command means "I am not driving the base", so it must
         # release control rather than latch it: the relay treats any message on
         # this topic as authoritative for escape_timeout_sec, and an idle node
@@ -467,43 +502,154 @@ class NavCmdRelay(Node):
         self.last_escape = msg
         self.last_escape_monotonic = time.monotonic()
 
-    # ------------------------------------------------------------------ power
-    def request_power(self, now: float) -> None:
-        if self.armed or self.power_pending:
-            return
-        if now - self.last_power_attempt < self.power_retry_period:
-            return
-        if self.power_client is None or not self.power_client.service_is_ready():
-            return
+    # ---------------------------------------------------------- input source
+    def on_guard(self, msg):
+        self.clear_at = time.monotonic()
+        self.clear_token = msg.data
 
+    def on_feedback(self, msg):
+        stamp = stamp_ns(msg.header.stamp)
+        if (stamp <= self.feedback_stamp or not -0.05 <= (time.time_ns() - stamp) / 1e9 < 0.5
+                or mapped_feedback(msg, -100.0) is None):
+            return
+        now = time.monotonic()
+        if now - self.feedback_at >= 0.5:
+            self.feedback_count = 0
+            if self.armed or self.power_pending is not None:
+                self.lose_feedback()
+        self.feedback_at, self.feedback_stamp = now, stamp
+        self.feedback_count += 1
+
+    def fresh(self, now):
+        return not self.switch_input_mode or (
+            self.feedback_count >= 3 and now - self.feedback_at < 0.5)
+
+    def clear_inputs(self):
+        self.clear_command()
+        self.last_escape = self.last_escape_monotonic = None
+        if self.recovery is not None:
+            self.recovery.recovery_twist = None
+        self.forwarding = False
+
+    def invalidate(self):
+        self.clear_inputs()
+        self.armed = False
+        self.control_epoch = self.token = self.clear_token = 0
+        if self.power_pending is not None:
+            pending, self.power_pending = self.power_pending, None
+            pending.cancel()
+        self.ready_pub.publish(UInt64(data=0))
+
+    def lose_feedback(self):
+        if self.forwarding and self.input_mode_state == 'sdk':
+            self.publisher.publish(Twist())
+        self.may_request_sdk = False
+        self.invalidate()
+        self.get_logger().error('SDK feedback lost; previous commands and epoch discarded')
+
+    def on_input_mode_state(self, msg: String) -> None:
+        state = str(msg.data or '').strip().lower()
+        if state == self.input_mode_state:
+            return
+        self.input_mode_state = state
+        if state != 'none':
+            self.may_request_sdk = False
+        self.invalidate()
+        self.get_logger().warning(f'control owner: {state!r}; waiting for SDK authority')
+
+    def make_power_request(self, value):
+        self.power_request_id += 1
+        return SetCtrlSrc.Request(value=value, source=self.switch_input_mode,
+                                  control_epoch=self.control_epoch,
+                                  request_id=self.power_request_id)
+
+    def request_power(self, now):
+        if not self.enable_motion or self.stopping or self.armed or not self.fresh(now):
+            return
+        if self.switch_input_mode and self.input_mode_state != 'sdk':
+            # One startup request ONLY from idle. Never fight a human operator.
+            if (self.may_request_sdk and self.input_mode_state == 'none'
+                    and self.input_mode_pub.get_subscription_count() > 0
+                    and self.power_client.service_is_ready()):
+                self.may_request_sdk = False
+                self.input_mode_pub.publish(String(data='sdk'))
+                self.get_logger().info('requested SDK ownership once; waiting for confirmation')
+            return
+        if self.power_pending is not None:
+            if now - self.last_power_attempt > 3.0:
+                self.get_logger().error('enable response timed out; invalidating epoch')
+                self.invalidate()
+            return
+        if now - self.last_power_attempt < self.power_retry_period or not self.power_client.service_is_ready():
+            return
         self.last_power_attempt = now
-        self.power_pending = True
-        request = SetCtrlSrc.Request()
-        request.value = self.power_value
-        future = self.power_client.call_async(request)
-        future.add_done_callback(self.on_power_done)
+        request = self.make_power_request(self.power_value)
+        self.power_pending = self.power_client.call_async(request)
+        self.power_pending.add_done_callback(self.on_power_done)
 
-    def on_power_done(self, future) -> None:
-        self.power_pending = False
+    def matches_owner(self, response):
+        return (self.input_mode_state == 'sdk' and response.source == 'sdk'
+                and response.request_id == self.power_request_id and response.authorized
+                and response.control_epoch > 0 and self.fresh(time.monotonic()))
+
+    def on_power_done(self, future):
+        if future is not self.power_pending or self.stopping:
+            return
+        self.power_pending = None
         try:
             response = future.result()
-        except Exception as exc:  # rclpy service exceptions vary by RMW
-            self.get_logger().error(f"power request failed: {exc}")
+        except Exception as exc:
+            self.get_logger().error(f'power request failed: {exc}')
             return
-        if response.success:
-            self.armed = True
-            if self.recovery is not None:
-                self.clear_command()
-                self.recovery.recovery_twist = None
-                self.publisher.publish(Twist())
-            self.get_logger().warning(
-                f"chassis enable accepted (value={self.power_value}): "
-                f"{response.message}"
-            )
-        else:
-            self.get_logger().error(
-                f"chassis enable rejected: {response.message}"
-            )
+        if self.switch_input_mode:
+            if not self.matches_owner(response):
+                self.get_logger().error(f'SDK enable not authorized: {response.message}')
+                return
+            if not response.success and response.control_epoch != self.control_epoch:
+                self.control_epoch = response.control_epoch
+                self.last_power_attempt = -math.inf
+                return
+            if response.control_epoch != self.control_epoch:
+                return
+        if not response.success:
+            self.get_logger().error(f'chassis enable rejected: {response.message}')
+            return
+        self.clear_inputs()
+        self.armed = True
+        self.token = time.monotonic_ns()
+        self.get_logger().info(f'chassis enable request accepted: {response.message}')
+
+    def close_chassis(self):
+        # Keep the executor alive for the response. A stale SDK epoch is never
+        # renegotiated on exit: a new owner must not be powered off.
+        self.stopping = True
+        self.timer.cancel()
+        self.clear_inputs()
+        self.ready_pub.publish(UInt64(data=0))
+        if not self.enable_motion or not self.armed:
+            if self.enable_motion and self.power_pending is not None:
+                self.get_logger().warning('Shutdown during enable; no confirmed ownership for power-off')
+            return
+        if self.switch_input_mode and (self.input_mode_state != 'sdk' or not self.fresh(time.monotonic())):
+            return
+        self.publisher.publish(Twist())
+        if self.shutdown_mode == 1:
+            return
+        request = self.make_power_request(0)
+        future = self.power_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=1.8)
+        response = future.result() if future.done() else None
+        if not response or not response.success:
+            self.get_logger().error('power-off not confirmed; no ownership change requested')
+            return
+        if (self.switch_input_mode and self.armed and self.matches_owner(response)
+                and response.control_epoch == self.control_epoch):
+            self.input_mode_pub.publish(String(data='none'))
+            deadline = time.monotonic() + 0.6
+            while self.input_mode_state == 'sdk' and time.monotonic() < deadline:
+                rclpy.spin_once(self, timeout_sec=0.05)
+            if self.input_mode_state != 'none':
+                self.get_logger().warning('SDK release not confirmed')
 
     # ------------------------------------------------------------------ bumper
     def on_costmap(self, msg: OccupancyGrid) -> None:
@@ -619,12 +765,29 @@ class NavCmdRelay(Node):
     # ------------------------------------------------------------------ timer
     def on_timer(self) -> None:
         now = time.monotonic()
+        if not self.enable_motion or self.stopping:
+            return
+        if not self.fresh(now) and (self.armed or self.power_pending is not None):
+            self.lose_feedback()
         self.request_power(now)
-
-        if self.recovery is not None:
-            if not self.enable_motion or not self.armed:
+        if now - self.ready_at >= 0.09:
+            self.ready_pub.publish(UInt64(data=self.token))
+            self.ready_at = now
+        if not (self.armed and self.token and self.token == self.clear_token and now - self.clear_at < 0.5):
+            if self.forwarding:
                 self.publisher.publish(Twist())
-                return
+                self.clear_inputs()
+            return
+        if not self.forwarding:
+            self.clear_inputs()
+            self.forwarding = True
+            self.normal_resume = now + self.command_timeout
+        if now < self.normal_resume:
+            if self.recovery is not None:
+                self.recovery.recovery_twist = None
+            self.publisher.publish(Twist())
+            return
+        if self.recovery is not None:
             if self.recovery.owned:
                 command = self.recovery.command(now, self.get_clock().now().nanoseconds)
                 self.publisher.publish(
@@ -659,16 +822,27 @@ class NavCmdRelay(Node):
 
 
 def main() -> None:
-    rclpy.init()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
     node = NavCmdRelay()
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        while rclpy.ok() and not stopping:
+            rclpy.spin_once(node, timeout_sec=0.05)
     finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        try:
+            if rclpy.ok():
+                node.close_chassis()
+        finally:
+            node.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
 
 
 if __name__ == "__main__":

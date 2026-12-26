@@ -1,13 +1,29 @@
+import atexit
+import fcntl
 import os
+import sys
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+
+
+def _lock_mapping(context):
+    # mapping.sh already holds the lock through reconstruction and map publication.
+    # Direct ros2 launch invocations must also exclude navigation.
+    fd = os.environ.get('BW_MAPPING_LOCK_FD')
+    path = Path.home() / '.ros/bw_nav/navigation.lock'
+    if fd is not None and os.path.samestat(os.fstat(int(fd)), path.stat()):
+        fcntl.flock(int(fd), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from nav_domain_manager import lock_session
+    atexit.register(lock_session().close)
 
 
 def generate_launch_description():
@@ -156,6 +172,7 @@ def generate_launch_description():
                 default_value="mid360.yaml",
                 description="FAST-LIO configuration file.",
             ),
+            OpaqueFunction(function=_lock_mapping),
             livox_driver,
             TimerAction(period=3.0, actions=[fast_lio]),
             TimerAction(period=4.0, actions=[live_ground_grid]),

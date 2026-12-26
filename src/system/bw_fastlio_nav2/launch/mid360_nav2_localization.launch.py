@@ -1,5 +1,7 @@
 """MID360 3D localization, automatic relocalization, Nav2 and chassis bridge."""
 
+import atexit
+import json
 import os
 import sys
 import math
@@ -41,6 +43,8 @@ _LAUNCH_DIR = Path(__file__).resolve().parent
 if str(_LAUNCH_DIR) not in sys.path:
     sys.path.insert(0, str(_LAUNCH_DIR))
 
+from nav_domain_manager import discover, domain, middleware_for, reserve
+from patrol_config import build_patrol_config
 from urdf_model import resolve_urdf_model
 
 
@@ -56,17 +60,34 @@ def _visualization_actions(context, integration_share, use_sim_time):
             raise RuntimeError(
                 "foxglove:=true requires foxglove_bridge; install ros-humble-foxglove-bridge."
             ) from exc
+        light = _as_bool(context, 'foxglove_light')
+        layout = 'mid360_nav2.foxglove.json' if light else 'mid360_nav2.full.foxglove.json'
+        preview = [Node(package='bw_fastlio_nav2', executable='foxglove_preview.py',
+                        output='screen')] if light else []
+        # Keep raw cloud/grid channels out of the WebSocket even with a cached layout.
+        # Client publishers and service names are independent of this display list.
+        channels = [
+            '^/(tf|tf_static|map|map_metadata|robot_description|nav2_odom|Odometry)$',
+            '^/(plan|received_global_plan|local_plan|goal_pose|initialpose|clicked_point|waypoints)$',
+            '^/(cmd_vel|cmd_vel_nav|cmd_vel_safe|speed_limit|behavior_tree_log)$',
+            '^/(nav/preview/.*|nav/viz/.*|planning_zones/markers|esdf_work/recovery_path)$',
+            '^/(localization/pose_with_covariance|odom_bridge_pose|nav/control_ready|nav/control_clear)$',
+            '^/.*/_action/status$',
+        ]
+        bridge_limits = {'topic_whitelist': repr(channels), 'message_backlog_size': '48'} if light else {}
         # Scope the included XML's launch arguments to avoid overriding Nav2's.
-        return [Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
+        return [*preview, Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
                      name="nav_collision_markers", output="screen",
                      parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}]),
-                LogInfo(msg=f"Foxglove layout: {integration_share}/config/mid360_nav2.foxglove.json"),
+                LogInfo(msg=f"Foxglove layout: {integration_share}/config/{layout}"),
                 GroupAction(actions=[IncludeLaunchDescription(
             FrontendLaunchDescriptionSource(os.path.join(
                 bridge_share, "launch", "foxglove_bridge_launch.xml"
             )),
             launch_arguments={
-                "address": "127.0.0.1", "port": "8765", "use_sim_time": use_sim_time,
+                **bridge_limits,
+                "address": LaunchConfiguration("foxglove_address"),
+                "port": LaunchConfiguration("foxglove_port"), "use_sim_time": use_sim_time,
                 # Allow only the description package mesh directories (V6
                 # also uses uppercase .STL). Pro paths include version dots.
                 "asset_uri_allowlist": (
@@ -184,6 +205,7 @@ def _esdf_minco_params(params_path, footprint, fov_margin):
         'footprint': [float(v) for xy in polygon for v in xy],
     }
     with tempfile.NamedTemporaryFile(mode='w', prefix='bw_esdf_minco_', suffix='.yaml', delete=False) as tmp:
+        atexit.register(Path(tmp.name).unlink, missing_ok=True)
         yaml.safe_dump(data, tmp, sort_keys=False)
         return tmp.name
 
@@ -339,22 +361,29 @@ def _footprint_module():
 def _hull_polygon(context):
     """Convex hull of the chassis in base_footprint, before any padding.
 
-    The hull is cached so the costmap footprint and the collision_monitor
-    polygon share a single parse of the very same meshes.
+    Links matching ``footprint_exclude_links`` are left out, so folded arms do
+    not extend the navigation hull.  The hull is cached so the costmap
+    footprint and the collision_monitor polygon share one parse of the meshes.
     """
     urdf_path = _robot_urdf_path(context)
-    key = str(urdf_path)
+    exclude_links = _footprint_exclude_links(context)
+    key = (str(urdf_path), exclude_links)
     if key not in _FOOTPRINT_HULLS:
         _FOOTPRINT_HULLS[key] = _footprint_module().compute_polygon(
-            urdf_path, padding=0.0)
+            urdf_path, padding=0.0, exclude_links=exclude_links)
     return _FOOTPRINT_MODULES["module"], _FOOTPRINT_HULLS[key]
+
+
+def _footprint_exclude_links(context):
+    text = LaunchConfiguration("footprint_exclude_links").perform(context).strip()
+    return tuple(pattern.strip() for pattern in text.split(",") if pattern.strip())
 
 
 def _costmap_footprint(context):
     """Derive the Nav2 footprint from the URDF, or "" to keep the YAML value.
 
-    Nav2 accepts only a flat vertex list, so the convex hull of every collision
-    mesh is computed here at launch time and injected through RewrittenYaml.
+    Nav2 accepts only a flat vertex list, so the convex hull of the selected collision
+    meshes is computed here at launch time and injected through RewrittenYaml.
     Any failure is reported and leaves the footprint from the parameter file in
     place, so a broken model never blocks navigation.
     """
@@ -459,7 +488,11 @@ def _launch_setup(context):
     use_sim_time = LaunchConfiguration("use_sim_time")
     esdf_actions = []
     nav_source = str(nav2_params)
-    if use_minco:
+    use_esdf = use_minco and _as_bool(context, "minco_esdf")
+    if use_minco and not use_esdf:
+        # Also disable ESDF when a custom parameter file explicitly enabled it.
+        rewrites["controller_server.ros__parameters.FollowPath.esdf_enabled"] = "false"
+    if use_esdf:
         esdf_actions, margin = _esdf_sensor_actions(context, fast_lio_share, use_sim_time)
         nav_source = _esdf_minco_params(nav2_params, footprint, margin)
         for param, tree in (("default_nav_to_pose_bt_xml", "navigate_to_pose_esdf_minco.xml"),
@@ -975,72 +1008,67 @@ def _launch_setup(context):
         )
     )
 
-    serial = Node(
-        package="bw_serial",
-        executable="mantis_comm_node",
-        name="mantis_comm_node",
-        namespace=robot_sn,
-        output="screen",
-        emulate_tty=True,
-        condition=IfCondition(LaunchConfiguration("start_serial")),
-        parameters=[{
-            "port_name": LaunchConfiguration("port_name"),
-            "baud_rate": LaunchConfiguration("baud_rate"),
-            "publish_frequency": LaunchConfiguration("serial_frequency"),
-            "serial_command_diagnostics": True,
-            "chassis_cmd_vel_timeout_sec": 0.25,
-            "protocol_version": mantis_protocol,
-            "v3_arm_preset": arm_preset,
-            "robot_version": robot_profile.robot_version,
-            "pelvis_startup_init_enabled": False,
-            **pelvis_params,
-        }],
-    )
-    # Minimal relay: forward /cmd_vel verbatim, emit zero velocity when the
-    # command stream goes stale, and request the V3 arm/lower-body enable. All
-    # of the old speed shaping (V2 calibration tables, 0.427 m/s breakaway
-    # boost, lateral suppression, rear-turn latching, goal-rotation shaping,
-    # output clamping) used to live here and handed the chassis commands Nav2
-    # never asked for.
-    # The relay takes the velocity_smoother output directly, so collision_monitor
-    # is bypassed: /cmd_vel_safe is still published but nothing consumes it.
-    cmd_relay = Node(
-        package="bw_fastlio_nav2",
-        executable="nav_cmd_relay.py",
-        name="nav_cmd_relay",
-        namespace=robot_sn,
-        output="screen",
-        emulate_tty=True,
-        parameters=[{
-            "enable_motion": _as_bool(context, "enable_motion"),
-            "input_topic": "/cmd_vel",
-            "use_sim_time": ParameterValue(use_sim_time, value_type=bool),
-            "esdf_recovery_enabled": use_minco,
-            "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
-            "output_topic": "Teleop/cmd_vel",
-            "power_service": "set_ctrl_src",
-            "command_timeout_sec": 0.25,
-            "escape_topic": "/escape_cmd_vel",
-            "linear_scale": float(
-                LaunchConfiguration("linear_scale").perform(context)
-            ),
-            # Sideways speed gets the same m/s -> normalised conversion.
-            "lateral_scale": 3.0,
-            # Look-ahead bumper: sweep the direction the command points at and
-            # brake before contact. Everything else in the stack is either blind
-            # (RPP's use_collision_detection cannot be enabled, the body already
-            # sits inside the lethal+inscribed band of a 1 m corridor) or
-            # last-moment (RadarStopZone is hull + 5 cm, so the first reaction
-            # is the impact). Only lethal cells count, so the 253 band along a
-            # corridor does not pin the base in place.
-            "bumper_enabled": True,
-            "bumper_costmap_topic": "/local_costmap/costmap",
-            "bumper_stop_m": 0.28,
-            "bumper_slow_m": 0.90,
-            "bumper_half_width_m": 0.32,
-            "bumper_blocked_cost": 100,
-        }],
-    )
+    def arg(key):
+        return LaunchConfiguration(key).perform(context).strip()
+
+    chassis_backend = arg('chassis_backend')
+    if chassis_backend == 'auto':
+        chassis_backend = 'serial' if _as_bool(context, 'start_serial') else 'external'
+    if chassis_backend == 'sdk' and (protocol != 'v3' or mantis_protocol != 'v3'):
+        raise ValueError('SDK requires full-body V3 feedback')
+    motion = _as_bool(context, 'enable_motion') and chassis_backend != 'none'
+    serial_params = {
+        "port_name": arg("port_name"),
+        "baud_rate": int(arg("baud_rate")),
+        "publish_frequency": int(arg("serial_frequency")),
+        "serial_command_diagnostics": True,
+        "chassis_cmd_vel_timeout_sec": 0.25,
+        "protocol_version": mantis_protocol,
+        "v3_arm_preset": arm_preset,
+        "robot_version": robot_profile.robot_version,
+        "pelvis_startup_init_enabled": False,
+        **pelvis_params,
+    }
+    relay_params = {
+        "enable_motion": motion,
+        "shutdown_mode": int(arg('shutdown_mode')),
+        "input_topic": "/cmd_vel",
+        "use_sim_time": _as_bool(context, "use_sim_time"),
+        "esdf_recovery_enabled": use_esdf,
+        "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
+        "power_service": "set_ctrl_src",
+        "command_timeout_sec": 0.25,
+        "escape_topic": "/escape_cmd_vel",
+        "linear_scale": float(
+            LaunchConfiguration("linear_scale").perform(context)
+        ),
+        # Sideways speed gets the same m/s -> normalised conversion.
+        "lateral_scale": 3.0,
+        # Look-ahead bumper: sweep the direction the command points at and
+        # brake before contact. Everything else in the stack is either blind
+        # (RPP's use_collision_detection cannot be enabled, the body already
+        # sits inside the lethal+inscribed band of a 1 m corridor) or
+        # last-moment (RadarStopZone is hull + 5 cm, so the first reaction
+        # is the impact). Only lethal cells count, so the 253 band along a
+        # corridor does not pin the base in place.
+        "bumper_enabled": True,
+        "bumper_costmap_topic": "/local_costmap/costmap",
+        "bumper_stop_m": 0.28,
+        "bumper_slow_m": 0.90,
+        "bumper_half_width_m": 0.32,
+        "bumper_blocked_cost": 100,
+    }
+    # Keep native Nav2 action names. The guard cancels unauthorized goals by UUID.
+    backend_config = dict(sn=robot_sn, backend=chassis_backend, motion=motion,
+                          fallback=_as_bool(context, 'sdk_serial_fallback'),
+                          timeout=float(arg('sdk_startup_timeout')),
+                          rate=float(arg('feedback_bridge_rate')), teleop=arg('teleop_domain_id'),
+                          serial=serial_params, relay=relay_params)
+    backend_manager = Node(package='bw_fastlio_nav2', executable='chassis_backend_manager.py',
+                           arguments=[json.dumps(backend_config)], output='screen',
+                           sigterm_timeout='10', sigkill_timeout='5')
+    guard = Node(package='bw_fastlio_nav2', executable='nav_control_guard.py', output='screen',
+                 parameters=[{'use_sim_time': ParameterValue(use_sim_time, value_type=bool)}])
 
     # Drives the robot out of a corner when Nav2 asks for motion and the base
     # has not moved for a second and a half. It bypasses collision_monitor,
@@ -1207,7 +1235,45 @@ def _launch_setup(context):
             "use_sim_time": use_sim_time,
         }.items(),
     )
+    bridged = chassis_backend in ('sdk', 'none')
+    external = discover(robot_sn, arg('teleop_domain_id')) if bridged else None
+    rmw = os.environ.get('RMW_IMPLEMENTATION') or 'rmw_fastrtps_cpp'
+    if bridged and arg('teleop_domain_id') == 'auto':
+        rmw = middleware_for(robot_sn)
+    start_patrol = _as_bool(context, 'start_bw_bt')
+    server = external if external is not None else 0
+    if start_patrol and arg('bw_bt_server_domain_id') != 'auto':
+        server = domain(arg('bw_bt_server_domain_id'))
+    wanted = arg('nav_domain_id')
+    if wanted == 'default':
+        wanted = 'auto' if bridged else (os.environ.get('ROS_DOMAIN_ID') or '0')
+        if start_patrol and not bridged and int(wanted) == server:
+            wanted = 'auto'
+    nav_id, release = reserve(robot_sn, wanted, external, rmw=rmw,
+                              excluded={server} if start_patrol else set())
+    atexit.register(release)
+    patrol_actions = []
+    if start_patrol:
+        share = Path(get_package_share_directory('bw_bt'))
+        names = {key: arg('bw_bt_' + key) for key in ('patrol_a', 'patrol_b', 'standby')}
+        config = build_patrol_config(
+            share / 'config/bw_bt.yaml', nav_source, robot_sn, nav_id, server,
+            arg('bw_bt_points_file'), names, get_logger('bw_bt'))
+        config['use_sim_time'] = _as_bool(context, 'use_sim_time')
+        with tempfile.NamedTemporaryFile(mode='w', prefix='bw_bt_', suffix='.yaml',
+                                         delete=False, encoding='utf-8') as stream:
+            atexit.register(Path(stream.name).unlink, missing_ok=True)
+            yaml.safe_dump(config, stream, sort_keys=False, allow_unicode=True)
+        patrol_actions = [GroupAction(actions=[IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(share / 'launch/bw_bt.launch.py')),
+            launch_arguments={'config': stream.name}.items(),
+        )])]
+        get_logger('bw_bt').info(f'Patrol nav={nav_id}, server={server}, actions={config["execution_actions"]}')
     return [
+        SetEnvironmentVariable("ROS_DOMAIN_ID", str(nav_id)),
+        SetEnvironmentVariable("RMW_IMPLEMENTATION", rmw),
+        LogInfo(msg=f'{robot_sn} navigation domain={nav_id}, external={external}, RMW={rmw}, '
+                    f'backend={chassis_backend}, motion={motion}'),
         planning_zones,
         livox_driver,
         body_to_base,
@@ -1216,8 +1282,9 @@ def _launch_setup(context):
         *([robot_state_publisher] if robot_state_publisher else []),
         *([robot_joint_states] if robot_joint_states else []),
         planar_odom,
-        serial,
-        cmd_relay,
+        *([guard] if motion else []),
+        backend_manager,
+        *patrol_actions,
         # Do not let independent escape commands bypass MINCO's limits/checks.
         *([] if use_minco else [escape_node]),
         navigation_startup_handler,
@@ -1272,6 +1339,7 @@ def generate_launch_description():
             choices=["rpp", "minco"],
             description="Select the controller: MINCO by default, or rpp for the legacy RPP controller.",
         ),
+        DeclareLaunchArgument("minco_esdf", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument(
             "minco_xy_goal_tolerance",
             default_value="0.05",
@@ -1320,6 +1388,20 @@ def generate_launch_description():
             "start_pose_points_file",
             default_value=str(workspace / "maps/points.json"),
         ),
+        DeclareLaunchArgument("start_bw_bt", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument(
+            "bw_bt_points_file",
+            default_value=str(workspace / "maps/points.json"),
+            description="Point file written by ./points for bw_bt patrol goals",
+        ),
+        DeclareLaunchArgument("bw_bt_patrol_a", default_value="p1",
+                              description="Named point from ./points used as patrol point A"),
+        DeclareLaunchArgument("bw_bt_patrol_b", default_value="p2",
+                              description="Named point from ./points used as patrol point B"),
+        DeclareLaunchArgument("bw_bt_standby", default_value="standby",
+                              description="Named point from ./points used as the standby pose"),
+        DeclareLaunchArgument("bw_bt_server_domain_id", default_value="auto",
+                              description="bw_bt command/status domain; auto = bridge external domain"),
         DeclareLaunchArgument("start_lidar", default_value="true"),
         DeclareLaunchArgument("start_fastlio", default_value="true"),
         DeclareLaunchArgument(
@@ -1331,6 +1413,16 @@ def generate_launch_description():
                 "still waits for the startup gate either way."
             ),
         ),
+        DeclareLaunchArgument("chassis_backend", default_value="auto",
+                              choices=["auto", "sdk", "serial", "none"],
+                              description="auto retains the original start_serial behavior"),
+        DeclareLaunchArgument("nav_domain_id", default_value="default",
+                              description="default inherits the shell domain for serial, auto for SDK/none"),
+        DeclareLaunchArgument("teleop_domain_id", default_value="auto"),
+        DeclareLaunchArgument("shutdown_mode", default_value="0", choices=["0", "1"]),
+        DeclareLaunchArgument("sdk_startup_timeout", default_value="30.0"),
+        DeclareLaunchArgument("sdk_serial_fallback", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("feedback_bridge_rate", default_value="0.0"),
         DeclareLaunchArgument("start_serial", default_value="true"),
         DeclareLaunchArgument("enable_motion", default_value="false"),
         # The chassis turns linear.x into roughly a third of that in metres per
@@ -1342,8 +1434,11 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],
-            description="Start Foxglove Bridge on 127.0.0.1:8765 instead of RViz.",
+            description="Start Foxglove Bridge instead of RViz.",
         ),
+        DeclareLaunchArgument("foxglove_light", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("foxglove_address", default_value="127.0.0.1"),
+        DeclareLaunchArgument("foxglove_port", default_value="8765"),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
         DeclareLaunchArgument(
@@ -1368,6 +1463,11 @@ def generate_launch_description():
         # radius in the YAML the padding is applied on top of 0.10 m instead.
         DeclareLaunchArgument("costmap_footprint_padding", default_value="0.0"),
         DeclareLaunchArgument("costmap_footprint", default_value=""),
+        DeclareLaunchArgument(
+            "footprint_exclude_links", default_value="",
+            description="Comma-separated fnmatch patterns omitted from navigation and RadarStopZone "
+                        "hulls. By default include all links. Verify clearance before excluding any.",
+        ),
         # The stop polygon has its own margin, so it gets its own arguments.
         DeclareLaunchArgument(
             "collision_monitor_polygon_from_urdf", default_value="true"),
