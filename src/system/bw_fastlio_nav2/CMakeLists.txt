@@ -133,6 +133,7 @@ install(PROGRAMS
   scripts/fastlio_planar_odom.py
   scripts/pro_feedback_joint_states.py
   scripts/nav_collision_markers.py
+  scripts/foxglove_preview.py
   scripts/navigation_startup_gate.py
   scripts/publish_start_pose.py
   scripts/urdf_footprint.py

@@ -60,17 +60,34 @@ def _visualization_actions(context, integration_share, use_sim_time):
             raise RuntimeError(
                 "foxglove:=true requires foxglove_bridge; install ros-humble-foxglove-bridge."
             ) from exc
+        light = _as_bool(context, 'foxglove_light')
+        layout = 'mid360_nav2.foxglove.json' if light else 'mid360_nav2.full.foxglove.json'
+        preview = [Node(package='bw_fastlio_nav2', executable='foxglove_preview.py',
+                        output='screen')] if light else []
+        # Keep raw cloud/grid channels out of the WebSocket even with a cached layout.
+        # Client publishers and service names are independent of this display list.
+        channels = [
+            '^/(tf|tf_static|map|map_metadata|robot_description|nav2_odom|Odometry)$',
+            '^/(plan|received_global_plan|local_plan|goal_pose|initialpose|clicked_point|waypoints)$',
+            '^/(cmd_vel|cmd_vel_nav|cmd_vel_safe|speed_limit|behavior_tree_log)$',
+            '^/(nav/preview/.*|nav/viz/.*|planning_zones/markers|esdf_work/recovery_path)$',
+            '^/(localization/pose_with_covariance|odom_bridge_pose|nav/control_ready|nav/control_clear)$',
+            '^/.*/_action/status$',
+        ]
+        bridge_limits = {'topic_whitelist': repr(channels), 'message_backlog_size': '48'} if light else {}
         # Scope the included XML's launch arguments to avoid overriding Nav2's.
-        return [Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
+        return [*preview, Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
                      name="nav_collision_markers", output="screen",
                      parameters=[{"use_sim_time": ParameterValue(use_sim_time, value_type=bool)}]),
-                LogInfo(msg=f"Foxglove layout: {integration_share}/config/mid360_nav2.foxglove.json"),
+                LogInfo(msg=f"Foxglove layout: {integration_share}/config/{layout}"),
                 GroupAction(actions=[IncludeLaunchDescription(
             FrontendLaunchDescriptionSource(os.path.join(
                 bridge_share, "launch", "foxglove_bridge_launch.xml"
             )),
             launch_arguments={
-                "address": "127.0.0.1", "port": "8765", "use_sim_time": use_sim_time,
+                **bridge_limits,
+                "address": LaunchConfiguration("foxglove_address"),
+                "port": LaunchConfiguration("foxglove_port"), "use_sim_time": use_sim_time,
                 # Allow only the description package mesh directories (V6
                 # also uses uppercase .STL). Pro paths include version dots.
                 "asset_uri_allowlist": (
@@ -1406,8 +1423,11 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],
-            description="Start Foxglove Bridge on 127.0.0.1:8765 instead of RViz.",
+            description="Start Foxglove Bridge instead of RViz.",
         ),
+        DeclareLaunchArgument("foxglove_light", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("foxglove_address", default_value="127.0.0.1"),
+        DeclareLaunchArgument("foxglove_port", default_value="8765"),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
         DeclareLaunchArgument(
