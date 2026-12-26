@@ -47,7 +47,40 @@ MAKEFLAGS=-j3 colcon build --parallel-workers 1 \
 
 ## 操作流程
 
-### 1. 启动建图
+### 1. 扫描并建图
+
+先停止导航和其他建图进程。部署完成后，在工作空间根目录用一个终端执行：
+
+```bash
+bash mapping.sh
+```
+
+1. 保持机器人静止，等终端提示「已开始记录」。
+2. 遥控机器人缓慢覆盖目标区域，尽量走闭环，避免急转。
+3. **停车后按一次回车**，保持静止，等终端提示「建图完成」。扫描时按 `Ctrl+C` 会取消本次建图。
+
+脚本自动加载 ROS 环境，默认打开 RViz，沿用当前 `ROS_DOMAIN_ID`。停车确认后，脚本执行全局 PGO，检查成功后关闭采集进程，再重建三维点云并生成 Nav2 导航和 BBS 重定位两套栅格。完成后可按下一节启动导航。
+
+- 无显示器时用 `bash mapping.sh --no-rviz`。
+- 三维点云的高度上限默认是 15 米。高厂房等场地需设得略高于最高扫描结构，例如 `bash mapping.sh --z-max 20`，以免裁掉重定位所需的高处特征。
+- 如果 PGO 失败或 10 分钟内未返回，保持停车，按提示回车重试。此时不要关闭建图终端，否则会丢失内存中的位姿图。
+- 建图完成后，终端会列出地图、扫描关键帧和日志的绝对路径。日志保存在 `maps/runs/<本次目录>/`，如有旧地图，脚本会将其备份到该目录下的 `previous/`。失败时保留本次数据，定期检查磁盘空间。
+- 重新建图可能改变坐标原点。脚本不会转换已保存的点位或禁行区，使用前请核对。
+
+导航默认读取下列文件。复制地图时请保留同一次建图的全部五个文件，每个 `.yaml` 和对应的 `.pgm` 放在同一目录。
+
+| 用途 | 相对于工作空间根目录的路径 |
+| --- | --- |
+| 三维定位点云 | `maps/pgo_session/map_consistent.pcd` |
+| Nav2 导航 | `maps/nav2/pgm_v2/mid360_pgo_csf.yaml` 和 `mid360_pgo_csf.pgm` |
+| BBS 重定位 | `maps/nav2/pgm_v2/mid360_pgo_bbs.yaml` 和 `mid360_pgo_bbs.pgm` |
+
+<details>
+<summary>调试用：手动分步建图（使用脚本时跳过）</summary>
+
+手动启动 PGO 会清空默认目录下的旧扫描，需保留时请先备份。
+
+#### 启动建图
 
 终端 1：
 
@@ -66,7 +99,7 @@ ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
 - 闭环处缓慢通过，避免急转
 - 结束时让机器人静止
 
-### 2. 执行全局 PGO
+#### 执行全局 PGO
 
 保持终端 1 继续运行，另开终端 2：
 
@@ -79,7 +112,7 @@ ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
 
 确认返回 `success: true` 后，回到终端 1 按 `Ctrl+C` 停止建图。
 
-### 3. 重建一致性三维地图
+#### 重建一致性三维地图
 
 ```bash
 cd ~/nav
@@ -98,7 +131,7 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
 
 > `--z-max` 必须覆盖导航场景中扫描结构的高度。默认值是 `2.50`，在高空间场地（厂房、大厅）会把天花板和高处结构裁掉；这些点在地图中没有对应，会使重定位失败。先确认现场最高结构高度，再把 `--z-max` 设为略高于它。
 
-### 4. 生成 Nav2 二维栅格
+#### 生成 Nav2 二维栅格
 
 ```bash
 cd ~/nav
@@ -107,11 +140,11 @@ source install/setup.zsh
 ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
 ```
 
-默认参数已调好，一般直接 launch 即可。
+</details>
 
-### 5. 启动导航
+### 2. 启动导航
 
-停止上面的测试进程后：
+确认建图已结束，在当前终端加载导航环境：
 
 ```bash
 cd ~/nav
@@ -159,7 +192,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 
 底盘协议 `protocol_version`、机器人版本 `robot_version`、串口 `port_name`、波特率 `baud_rate` 和串口频率 `serial_frequency` 分别默认使用 `v3`、`2.0`、`/dev/bw_chassis`、`4000000` 和 `1000`，按上述配置启动时无需传入。
 
-### 6. 点位记录与导航
+### 3. 点位记录与导航
 
 导航程序启动后，在设置了相同 `ROS_DOMAIN_ID` 的终端、工作空间根目录执行：
 
@@ -177,6 +210,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 ```text
 .
 ├── install.sh                      # 一键部署脚本
+├── mapping.sh                      # 单终端扫描、优化和建图
 ├── maps/                           # 本地地图与点位数据
 └── src/
     ├── communication/              # 设备通讯与接口
