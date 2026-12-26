@@ -1,4 +1,5 @@
 #include "bw_serial/mantis_comm_node.hpp"
+#include "exclusive_serial.hpp"
 #include "bw_serial/v3_frame_codec.hpp"
 #include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "rclcpp_components/register_node_macro.hpp"
@@ -698,7 +699,11 @@ namespace bw_serial
             // 初始化 serial_driver_
             serial_driver_ = std::make_shared<drivers::serial_driver::SerialDriver>(*io_context_);
             serial_driver_->init_port(this->port_name_, config);
+            const dev_t tty = exclusive_serial::device_number(this->port_name_);
+            exclusive_serial::find_owner(tty, false);
             serial_driver_->port()->open();
+            if (!serial_driver_->port()->is_open()) throw std::runtime_error("driver did not open tty");
+            exclusive_serial::claim(tty);
 
             RCLCPP_INFO(this->get_logger(), "Serial port initialized successfully");
             RCLCPP_INFO(this->get_logger(), "Using device: %s", serial_driver_->port().get()->device_name().c_str());
@@ -707,7 +712,8 @@ namespace bw_serial
         catch (const std::exception &ex)
         {
             RCLCPP_ERROR(this->get_logger(), "Failed to initialize serial port: %s", ex.what());
-            return;
+            serial_driver_.reset();  // close the port before releasing its IO context
+            throw;
         }
 
         // 设置发送定时器（独立回调组 + MultiThreadedExecutor，保证发送节拍稳定）
