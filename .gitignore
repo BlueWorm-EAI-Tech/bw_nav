@@ -27,7 +27,9 @@ __pycache__/
 
 # 本地工具与内部文档（不上传到公开仓库）
 /manual.md
-/scripts/
+/scripts/*
+!/scripts/check_source_lines.py
+!/scripts/check_nav_integration.py
 /tools/
 /tests/
 /src/rqt_bw_map_tuner/

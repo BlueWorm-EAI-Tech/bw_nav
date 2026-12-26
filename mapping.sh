@@ -85,7 +85,11 @@ else
     # colcon 的环境脚本可能引用未设置的变量。
     source install/setup.bash
     command -v ros2 >/dev/null || fail "未找到 ros2，请检查 ROS 2 Humble 环境"
-    mkdir -p maps/runs maps/nav2
+    mkdir -p maps/runs maps/nav2 "$HOME/.ros/bw_nav"
+    # 与独立导航域共享互斥锁，直到地图切换或回滚完成。仅刷新预览无需加锁。
+    exec 8>>"$HOME/.ros/bw_nav/navigation.lock"
+    flock -n 8 || fail "同一用户已有导航或建图任务在运行"
+    export BW_MAPPING_LOCK_FD=8
 fi
 set -u
 exec 9>maps/.mapping.lock

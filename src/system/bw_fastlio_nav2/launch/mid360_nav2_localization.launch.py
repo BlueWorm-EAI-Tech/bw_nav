@@ -1,5 +1,6 @@
 """MID360 3D localization, automatic relocalization, Nav2 and chassis bridge."""
 
+import atexit
 import os
 import sys
 import math
@@ -41,6 +42,7 @@ _LAUNCH_DIR = Path(__file__).resolve().parent
 if str(_LAUNCH_DIR) not in sys.path:
     sys.path.insert(0, str(_LAUNCH_DIR))
 
+from nav_domain_manager import reserve
 from urdf_model import resolve_urdf_model
 
 
@@ -1207,7 +1209,12 @@ def _launch_setup(context):
             "use_sim_time": use_sim_time,
         }.items(),
     )
+    nav_id, release = reserve(
+        robot_sn, LaunchConfiguration("nav_domain_id").perform(context), None,
+        rmw=os.environ.get("RMW_IMPLEMENTATION") or "rmw_fastrtps_cpp")
+    atexit.register(release)
     return [
+        SetEnvironmentVariable("ROS_DOMAIN_ID", str(nav_id)),
         planning_zones,
         livox_driver,
         body_to_base,
@@ -1331,6 +1338,7 @@ def generate_launch_description():
                 "still waits for the startup gate either way."
             ),
         ),
+        DeclareLaunchArgument("nav_domain_id", default_value=os.environ.get("ROS_DOMAIN_ID") or "0"),
         DeclareLaunchArgument("start_serial", default_value="true"),
         DeclareLaunchArgument("enable_motion", default_value="false"),
         # The chassis turns linear.x into roughly a third of that in metres per

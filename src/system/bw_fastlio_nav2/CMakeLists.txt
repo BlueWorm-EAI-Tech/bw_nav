@@ -144,6 +144,7 @@ install(PROGRAMS
 # The launch file imports urdf_footprint to derive the costmap footprint, which
 # only resolves inside a symlink build; keep a plain copy in share/ as well so a
 # copied install still finds it.
+install(FILES launch/nav_domain_manager.py DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/urdf_footprint.py
   DESTINATION share/${PROJECT_NAME}/scripts
 )

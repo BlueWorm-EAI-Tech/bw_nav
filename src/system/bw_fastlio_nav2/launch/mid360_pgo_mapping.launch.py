@@ -1,4 +1,7 @@
+import atexit
+import fcntl
 import os
+import sys
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -10,7 +13,21 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 
 
+def _lock_mapping():
+    # mapping.sh already holds the lock through reconstruction and map publication.
+    # Direct ros2 launch invocations must also exclude navigation.
+    fd = os.environ.get('BW_MAPPING_LOCK_FD')
+    path = Path.home() / '.ros/bw_nav/navigation.lock'
+    if fd is not None and os.path.samestat(os.fstat(int(fd)), path.stat()):
+        fcntl.flock(int(fd), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from nav_domain_manager import lock_session
+    atexit.register(lock_session().close)
+
+
 def generate_launch_description():
+    _lock_mapping()
     fast_lio_share = get_package_share_directory("fast_lio")
     livox_share = get_package_share_directory("livox_ros_driver2")
     integration_share = get_package_share_directory("bw_fastlio_nav2")

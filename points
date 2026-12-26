@@ -162,7 +162,7 @@ def status_name(status) -> str:
 
 
 def ensure_ros_environment() -> None:
-    """在 ROS 2 和工作空间环境下重新执行自己，使 ./points 可直接运行。"""
+    """在 ROS 2、工作空间和当前导航域环境下重新执行自己，使 ./points 可直接运行。"""
     if os.environ.get("POINTS_ROS_ENV_READY") == "1":
         return
     ros_setup = Path("/opt/ros/humble/setup.bash")
@@ -170,12 +170,18 @@ def ensure_ros_environment() -> None:
     if not ros_setup.is_file() or not workspace_setup.is_file():
         return
     environment = dict(os.environ, POINTS_ROS_ENV_READY="1")
+    # 自动进入当前导航启动时写出的域（域号每次启动可能变化）。
+    # 需要改域时可设 POINTS_NAV_ENV 指向其他环境文件；设为空可跳过。
+    nav_env = Path(os.environ.get(
+        "POINTS_NAV_ENV", str(Path.home() / ".ros/bw_nav/nav_env.sh"))).expanduser()
     command = ('source "$1" >/dev/null 2>&1 && source "$2" >/dev/null 2>&1 && '
-               'exec /usr/bin/python3 "$3" "${@:4}"')
+               '{ [ ! -f "$4" ] || source "$4" >/dev/null 2>&1; } && '
+               'exec /usr/bin/python3 "$3" "${@:5}"')
     os.execvpe(
         "bash",
         ["bash", "-c", command, "points", str(ros_setup),
-         str(workspace_setup), str(Path(__file__).resolve()), *sys.argv[1:]],
+         str(workspace_setup), str(Path(__file__).resolve()), str(nav_env),
+         *sys.argv[1:]],
         environment)
 
 
