@@ -5,6 +5,8 @@ server_domain_id: 0
 # 默认由 launch 调用 bw_utils.sn_utils.get_robot_sn()；测试可显式覆盖。
 robot_sn: ''
 navigate_action: /navigate_to_pose
+# 仅接受保护节点已放行时的新指令，失权后不会自动续跑。
+require_control_guard: true
 
 # 先取消高层任务，再取消仍在执行的底层任务。填写 Nav2 实际启用的 action。
 mission_actions: [/navigate_to_pose, /navigate_through_poses, /follow_waypoints]

@@ -205,6 +205,7 @@ def _esdf_minco_params(params_path, footprint, fov_margin):
         'footprint': [float(v) for xy in polygon for v in xy],
     }
     with tempfile.NamedTemporaryFile(mode='w', prefix='bw_esdf_minco_', suffix='.yaml', delete=False) as tmp:
+        atexit.register(Path(tmp.name).unlink, missing_ok=True)
         yaml.safe_dump(data, tmp, sort_keys=False)
         return tmp.name
 
@@ -488,6 +489,9 @@ def _launch_setup(context):
     esdf_actions = []
     nav_source = str(nav2_params)
     use_esdf = use_minco and _as_bool(context, "minco_esdf")
+    if use_minco and not use_esdf:
+        # Also disable ESDF when a custom parameter file explicitly enabled it.
+        rewrites["controller_server.ros__parameters.FollowPath.esdf_enabled"] = "false"
     if use_esdf:
         esdf_actions, margin = _esdf_sensor_actions(context, fast_lio_share, use_sim_time)
         nav_source = _esdf_minco_params(nav2_params, footprint, margin)
@@ -1010,51 +1014,51 @@ def _launch_setup(context):
     chassis_backend = arg('chassis_backend')
     if chassis_backend == 'auto':
         chassis_backend = 'serial' if _as_bool(context, 'start_serial') else 'external'
-    if chassis_backend == 'sdk' and mantis_protocol != 'v3':
+    if chassis_backend == 'sdk' and (protocol != 'v3' or mantis_protocol != 'v3'):
         raise ValueError('SDK requires full-body V3 feedback')
     motion = _as_bool(context, 'enable_motion') and chassis_backend != 'none'
     serial_params = {
-            "port_name": arg("port_name"),
-            "baud_rate": int(arg("baud_rate")),
-            "publish_frequency": int(arg("serial_frequency")),
-            "serial_command_diagnostics": True,
-            "chassis_cmd_vel_timeout_sec": 0.25,
-            "protocol_version": mantis_protocol,
-            "v3_arm_preset": arm_preset,
-            "robot_version": robot_profile.robot_version,
-            "pelvis_startup_init_enabled": False,
-            **pelvis_params,
+        "port_name": arg("port_name"),
+        "baud_rate": int(arg("baud_rate")),
+        "publish_frequency": int(arg("serial_frequency")),
+        "serial_command_diagnostics": True,
+        "chassis_cmd_vel_timeout_sec": 0.25,
+        "protocol_version": mantis_protocol,
+        "v3_arm_preset": arm_preset,
+        "robot_version": robot_profile.robot_version,
+        "pelvis_startup_init_enabled": False,
+        **pelvis_params,
     }
     relay_params = {
-            "enable_motion": motion,
-            "shutdown_mode": int(arg('shutdown_mode')),
-            "input_topic": "/cmd_vel",
-            "use_sim_time": _as_bool(context, "use_sim_time"),
-            "esdf_recovery_enabled": use_esdf,
-            "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
-            "power_service": "set_ctrl_src",
-            "command_timeout_sec": 0.25,
-            "escape_topic": "/escape_cmd_vel",
-            "linear_scale": float(
-                LaunchConfiguration("linear_scale").perform(context)
-            ),
-            # Sideways speed gets the same m/s -> normalised conversion.
-            "lateral_scale": 3.0,
-            # Look-ahead bumper: sweep the direction the command points at and
-            # brake before contact. Everything else in the stack is either blind
-            # (RPP's use_collision_detection cannot be enabled, the body already
-            # sits inside the lethal+inscribed band of a 1 m corridor) or
-            # last-moment (RadarStopZone is hull + 5 cm, so the first reaction
-            # is the impact). Only lethal cells count, so the 253 band along a
-            # corridor does not pin the base in place.
-            "bumper_enabled": True,
-            "bumper_costmap_topic": "/local_costmap/costmap",
-            "bumper_stop_m": 0.28,
-            "bumper_slow_m": 0.90,
-            "bumper_half_width_m": 0.32,
-            "bumper_blocked_cost": 100,
+        "enable_motion": motion,
+        "shutdown_mode": int(arg('shutdown_mode')),
+        "input_topic": "/cmd_vel",
+        "use_sim_time": _as_bool(context, "use_sim_time"),
+        "esdf_recovery_enabled": use_esdf,
+        "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
+        "power_service": "set_ctrl_src",
+        "command_timeout_sec": 0.25,
+        "escape_topic": "/escape_cmd_vel",
+        "linear_scale": float(
+            LaunchConfiguration("linear_scale").perform(context)
+        ),
+        # Sideways speed gets the same m/s -> normalised conversion.
+        "lateral_scale": 3.0,
+        # Look-ahead bumper: sweep the direction the command points at and
+        # brake before contact. Everything else in the stack is either blind
+        # (RPP's use_collision_detection cannot be enabled, the body already
+        # sits inside the lethal+inscribed band of a 1 m corridor) or
+        # last-moment (RadarStopZone is hull + 5 cm, so the first reaction
+        # is the impact). Only lethal cells count, so the 253 band along a
+        # corridor does not pin the base in place.
+        "bumper_enabled": True,
+        "bumper_costmap_topic": "/local_costmap/costmap",
+        "bumper_stop_m": 0.28,
+        "bumper_slow_m": 0.90,
+        "bumper_half_width_m": 0.32,
+        "bumper_blocked_cost": 100,
     }
-    # Native Nav2 action names stay unchanged; guard observes status only.
+    # Keep native Nav2 action names. The guard cancels unauthorized goals by UUID.
     backend_config = dict(sn=robot_sn, backend=chassis_backend, motion=motion,
                           fallback=_as_bool(context, 'sdk_serial_fallback'),
                           timeout=float(arg('sdk_startup_timeout')),

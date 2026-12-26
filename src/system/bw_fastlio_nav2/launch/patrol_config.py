@@ -71,7 +71,7 @@ def build_patrol_config(source, nav_source, sn, nav_id, server, points_file, nam
     # Each behavior plugin exposes its own action under its configured name.
     actions = ['/compute_path_to_pose', '/compute_path_through_poses', '/smooth_path', '/follow_path']
     actions.extend('/' + name.lstrip('/') for name in plugins)
-    config.update(robot_sn=sn, nav_domain_id=nav_id, server_domain_id=server,
+    config.update(require_control_guard=True, robot_sn=sn, nav_domain_id=nav_id, server_domain_id=server,
                   execution_actions=list(dict.fromkeys(actions)))
     config.update(_load_bw_bt_points(points_file, names, logger))
     return config

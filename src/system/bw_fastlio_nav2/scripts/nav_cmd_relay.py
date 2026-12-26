@@ -282,10 +282,10 @@ class NavCmdRelay(Node):
             self.get_parameter("command_timeout_sec").value
         )
         self.linear_scale = float(self.get_parameter("linear_scale").value)
-        if self.linear_scale <= 0.0:
+        if not math.isfinite(self.linear_scale) or self.linear_scale <= 0.0:
             raise ValueError("linear_scale must be positive")
         self.lateral_scale = float(self.get_parameter("lateral_scale").value)
-        if self.lateral_scale <= 0.0:
+        if not math.isfinite(self.lateral_scale) or self.lateral_scale <= 0.0:
             raise ValueError("lateral_scale must be positive")
         self.enable_motion = bool(self.get_parameter("enable_motion").value)
         self.esdf_recovery_enabled = bool(
@@ -387,9 +387,6 @@ class NavCmdRelay(Node):
                 raise ValueError("esdf_recovery_command_timeout_sec must be positive and finite")
             if not math.isfinite(self.command_timeout) or self.command_timeout <= 0.0:
                 raise ValueError("command_timeout_sec must be positive and finite")
-            if not all(math.isfinite(scale) for scale in
-                       (self.linear_scale, self.lateral_scale)):
-                raise ValueError("ESDF command scales must be finite")
             self.recovery = RecoveryLease(self.bumper_base_frame, recovery_timeout)
             self.recovery_subscription = self.create_subscription(
                 TwistStamped,
@@ -776,7 +773,7 @@ class NavCmdRelay(Node):
         if now - self.ready_at >= 0.09:
             self.ready_pub.publish(UInt64(data=self.token))
             self.ready_at = now
-        if not (self.armed and self.token == self.clear_token and now - self.clear_at < 0.5):
+        if not (self.armed and self.token and self.token == self.clear_token and now - self.clear_at < 0.5):
             if self.forwarding:
                 self.publisher.publish(Twist())
                 self.clear_inputs()

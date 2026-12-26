@@ -107,6 +107,8 @@ def main(config):
     from nav_domain_manager import discover, middleware_for
     cfg = json.loads(config)
     sn, requested, nav = cfg['sn'], cfg['backend'], int(os.environ['ROS_DOMAIN_ID'])
+    if requested not in ('sdk', 'serial', 'external', 'none'):
+        raise ValueError('Invalid chassis backend')
     motion = cfg['motion'] and requested != 'none'
     timeout, rate = cfg['timeout'], cfg['rate']
     if not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(rate) or rate < 0:
@@ -122,8 +124,9 @@ def main(config):
     log = node.get_logger()
     frames = Frames()
     from rclpy.qos import qos_profile_sensor_data
-    node.create_subscription(JointState, f'/{sn}/joint_states_fdb_V3', frames.observe,
-                             qos_profile_sensor_data)
+    if requested == 'sdk':
+        node.create_subscription(JointState, f'/{sn}/joint_states_fdb_V3', frames.observe,
+                                 qos_profile_sensor_data)
     feedback = control = serial = relay = None
     remote = None
     selected = None
@@ -146,7 +149,7 @@ def main(config):
             now = time.monotonic()
             if requested in ('sdk', 'none') and now >= next_check:
                 next_check = now + 1
-                candidate = discover(sn,cfg['teleop'],nav)
+                candidate = discover(sn, cfg['teleop'])
                 if candidate != remote or (feedback and feedback.poll() is not None):
                     stop(feedback)
                     feedback = None

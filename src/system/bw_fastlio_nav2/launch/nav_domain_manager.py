@@ -1,4 +1,5 @@
 """Navigation domain leases; no ROS graph or hardware operations on import."""
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
@@ -57,7 +58,7 @@ def middleware_for(sn):
     return rmw
 
 
-def discover(sn, value, nav=None):
+def discover(sn, value):
     if value != 'auto':
         return domain(value)
     owners = local_domains(sn)[1]
@@ -96,27 +97,23 @@ def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp', excluded=()
     for n in choices:
         if n == remote or n in excluded or (wanted == 'auto' and n in used):
             continue
-        lock = (root/f'domain-{n}.lock').open('a')
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-            continue
-        session = lock_session(root)
-        env = root/'nav_env.sh'
-        tmp = root/f'.env-{os.getpid()}'
-        tmp.write_text(f'# {sn} launch pid={os.getpid()}\n'
-                       f'[ -d /proc/{os.getpid()} ] || return 0\n'
-                       f'export ROS_DOMAIN_ID={n}\n'
-                       f'export RMW_IMPLEMENTATION={rmw}\n')
-        tmp.replace(env)
-        def release(*_):
-            if lock.closed:
-                return
+        with ExitStack() as resources:
+            resources.enter_context(lock_session(root))
+            lock = resources.enter_context((root/f'domain-{n}.lock').open('a'))
             try:
-                env.unlink(missing_ok=True)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            env = root/'nav_env.sh'
+            tmp = root/f'.env-{os.getpid()}'
+            try:
+                tmp.write_text(f'# {sn} launch pid={os.getpid()}\n'
+                               f'[ -d /proc/{os.getpid()} ] || return 0\n'
+                               f'export ROS_DOMAIN_ID={n}\n'
+                               f'export RMW_IMPLEMENTATION={rmw}\n')
+                tmp.replace(env)
             finally:
-                lock.close()
-                session.close()
-        return n, release
+                tmp.unlink(missing_ok=True)
+            resources.callback(env.unlink, missing_ok=True)
+            return n, resources.pop_all().close
     raise RuntimeError('Navigation domain unavailable or collides with robot domain')
