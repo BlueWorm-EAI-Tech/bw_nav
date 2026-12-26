@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# 单终端完成 MID-360 扫描、全局 PGO、三维重建和 Nav2 双栅格生成。
+set -eo pipefail
+
+fail() {
+    echo "建图失败：$*" >&2
+    exit 1
+}
+
+rviz=true
+z_max=15.0
+while (( $# )); do
+    case "$1" in
+        --no-rviz) rviz=false ;;
+        --z-max)
+            [[ ${2:-} =~ ^[0-9]+([.][0-9]+)?$ && $2 =~ [1-9] ]] ||
+                fail "--z-max 需要正数，单位为米"
+            z_max=$2
+            shift
+            ;;
+        -h|--help)
+            echo "用法：bash mapping.sh [--no-rviz] [--z-max 米]"
+            echo "默认启动 RViz，保留高度上限 15.0 米。扫描结束并停车后按回车，Ctrl+C 取消。"
+            exit 0
+            ;;
+        *) fail "未知参数 $1，请查看 bash mapping.sh --help" ;;
+    esac
+    shift
+done
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+[[ -r install/setup.bash ]] || fail "未找到 install/setup.bash，请先在工作空间运行 ./install.sh"
+# colcon 的环境脚本可能引用未设置的变量。
+source install/setup.bash
+set -u
+command -v ros2 >/dev/null || fail "未找到 ros2，请检查 ROS 2 Humble 环境"
+mkdir -p maps/runs maps/nav2
+exec 9>maps/.mapping.lock
+flock -n 9 || fail "当前工作空间已有建图脚本在运行"
+
+# PGO 启动会清空 Scans，只有整套地图生成成功后才替换导航使用的目录。
+run=$(mktemp -d "$PWD/maps/runs/$(date +%Y%m%d-%H%M%S)-XXXXXX")
+session=$run/pgo_session
+grids=$run/pgm_v2
+poses=$session/optimized_poses_batch.txt
+cloud=$session/map_consistent.pcd
+mapper_pid=
+
+stop_mapper() {
+    [[ -n $mapper_pid ]] || return 0
+    # 模拟终端 Ctrl+C，只通知本次 launch 的进程组，等待节点关闭文件。
+    local pid=$mapper_pid signal tick
+    for signal in INT TERM KILL; do
+        kill -s "$signal" -- "-$pid" 2>/dev/null || break
+        for ((tick=0; tick<20; tick++)); do
+            kill -0 -- "-$pid" 2>/dev/null || break 2
+            sleep 1
+        done
+    done
+    wait "$pid" 2>/dev/null || true
+    mapper_pid=
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        fail "进程组 $pid 未完全停止"
+    fi
+}
+
+cleanup() {
+    local status=$?
+    trap '' INT TERM HUP
+    stop_mapper
+    if (( status != 0 )); then
+        echo "本次数据和日志保留在 $run" >&2
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+check_mapper() {
+    kill -0 "$mapper_pid" 2>/dev/null || fail "建图进程提前退出，请检查 $run/mapping.log"
+}
+
+wait_for_enter() {
+    while true; do
+        check_mapper
+        if IFS= read -r -t 2; then
+            check_mapper
+            return
+        else
+            (( $? > 128 )) || fail "终端输入已关闭"
+        fi
+    done
+}
+
+echo "[1/4] 保持机器人静止，等待第一帧。ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
+echo "建图日志：$run/mapping.log"
+# 仅启动后台任务时启用作业控制，使它有独立的进程组并接收 SIGINT。
+set -m
+ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
+    save_directory:="$session" rviz:="$rviz" </dev/null >"$run/mapping.log" 2>&1 9>&- &
+mapper_pid=$!
+set +m
+deadline=$((SECONDS + 90))
+until [[ -s $session/Scans/000000.pcd ]]; do
+    check_mapper
+    (( SECONDS < deadline )) || fail "90 秒未收到关键帧，请检查雷达、网络和建图日志"
+    sleep 1
+done
+
+echo "已开始记录。请遥控机器人缓慢扫描，覆盖目标区域，尽量走闭环。"
+echo "扫描完成并停车后按回车，Ctrl+C 取消。"
+while true; do
+    wait_for_enter
+    scans=("$session"/Scans/*.pcd)
+    (( ${#scans[@]} >= 2 )) && break
+    echo "重建至少需要两个关键帧，请继续扫描，停车后再按回车。"
+done
+
+echo "[2/4] 正在执行全局 PGO，请保持静止。"
+while true; do
+    # Humble 的 CLI 即使收到 success=False 也可能返回退出码 0。
+    if ! timeout --foreground 600 ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}' \
+        2>&1 | tee "$run/pgo.log"; then
+        echo "PGO 服务调用失败或超时。" >&2
+    elif ! grep -Eq '(^[[:space:]]*success:[[:space:]]*(true|True)[[:space:]]*$|Trigger_Response\(success=True,)' "$run/pgo.log"; then
+        echo "PGO 未返回成功，请检查 $run/pgo.log" >&2
+    elif [[ ! -s $poses || ! -s $session/map_batch.pcd ]]; then
+        echo "本次 PGO 缺少位姿或点云，请检查磁盘空间和 ROS_DOMAIN_ID。" >&2
+    else
+        break
+    fi
+    # 位姿图仍在 PGO 节点内存中，允许重试而无需重新扫描。
+    echo "请保持停车，按回车重试 PGO，或按 Ctrl+C 取消。"
+    wait_for_enter
+done
+stop_mapper
+
+echo "[3/4] 正在重建三维地图，高度上限 $z_max 米。"
+ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
+    --scans-directory "$session/Scans" --poses "$poses" --output "$cloud" \
+    --voxel-size 0.05 --min-observations 2 --max-range 60 \
+    --z-min -0.60 --z-max "$z_max"
+[[ -s $cloud ]] || fail "未生成 $cloud"
+
+echo "[4/4] 正在生成 Nav2 导航栅格和 BBS 重定位栅格。"
+ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py \
+    pcd_map:="$cloud" poses:="$poses" output_dir:="$grids"
+for file in "$grids"/mid360_pgo_{csf,bbs}.{pgm,yaml}; do
+    [[ -s $file ]] || fail "栅格文件缺失或为空：$file"
+done
+
+# 同一文件系统内移动目录。切换期间避免 Ctrl+C 留下新旧混用的地图。
+trap '' INT TERM HUP
+mkdir "$run/previous"
+final_session=$PWD/maps/pgo_session
+final_grids=$PWD/maps/nav2/pgm_v2
+publish_maps() {
+    local path
+    for path in "$final_session" "$final_grids"; do
+        if [[ -e $path || -L $path ]]; then
+            mv -T "$path" "$run/previous/${path##*/}" || return 1
+        fi
+    done
+    mv -T "$session" "$final_session" || return 1
+    mv -T "$grids" "$final_grids"
+}
+if ! publish_maps; then
+    if [[ ! -e $session ]]; then
+        mv -T "$final_session" "$session"
+    fi
+    for path in "$final_session" "$final_grids"; do
+        backup=$run/previous/${path##*/}
+        if [[ -e $backup || -L $backup ]]; then
+            mv -T "$backup" "$path"
+        fi
+    done
+    fail "切换地图失败，请检查 $run/previous"
+fi
+echo
+echo "建图完成"
+echo "  三维定位点云    $final_session/map_consistent.pcd"
+echo "  Nav2 导航地图   $final_grids/mid360_pgo_csf.yaml"
+echo "                  $final_grids/mid360_pgo_csf.pgm"
+echo "  BBS 重定位地图  $final_grids/mid360_pgo_bbs.yaml"
+echo "                  $final_grids/mid360_pgo_bbs.pgm"
+echo
+echo "  扫描关键帧      $final_session/Scans/"
+echo "  PGO 优化位姿    $final_session/optimized_poses_batch.txt"
+echo "  PGO 优化点云    $final_session/map_batch.pcd"
+echo "  建图日志        $run/mapping.log"
+echo "  PGO 日志        $run/pgo.log"
+if [[ -e $run/previous/pgo_session || -e $run/previous/pgm_v2 ]]; then
+    echo "  旧地图备份      $run/previous/"
+fi
+echo "启动导航前请核对新地图中的点位和禁行区。"
