@@ -7,11 +7,53 @@ fail() {
     exit 1
 }
 
+# 从同一套栅格生成对比图。Agg 不依赖桌面，SSH 和 --no-rviz 下也能使用。
+generate_preview() {
+    python3 - "$1" <<'PY'
+from pathlib import Path
+import sys
+import tempfile
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from PIL import Image
+import yaml
+
+directory = Path(sys.argv[1])
+panels = [
+    ("mid360_pgo_csf", "Nav2 Navigation Map (CSF)"),
+    ("mid360_pgo_bbs", "Relocalization Map (BBS)"),
+]
+fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+for ax, (name, title) in zip(axes, panels):
+    metadata = yaml.safe_load((directory / f"{name}.yaml").read_text(encoding="utf-8"))
+    resolution = float(metadata["resolution"])
+    with Image.open(directory / f"{name}.pgm") as image:
+        width, height = image.size
+        ax.imshow(image, cmap="gray", vmin=0, vmax=255, interpolation="nearest")
+    ax.set_title(f"{title}\n{width} x {height} | {resolution:g} m/cell")
+    ax.axis("off")
+
+fig.tight_layout()
+# 单独刷新预览时，写完再替换，避免导出过程中读到不完整的 PNG。
+with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+    temporary = Path(stream.name)
+try:
+    fig.savefig(temporary, format="png", dpi=160, bbox_inches="tight")
+    temporary.replace(directory / "map_preview.png")
+finally:
+    temporary.unlink(missing_ok=True)
+PY
+}
+
 rviz=true
 z_max=15.0
+preview_only=false
 while (( $# )); do
     case "$1" in
         --no-rviz) rviz=false ;;
+        --preview-only) preview_only=true ;;
         --z-max)
             [[ ${2:-} =~ ^[0-9]+([.][0-9]+)?$ && $2 =~ [1-9] ]] ||
                 fail "--z-max 需要正数，单位为米"
@@ -20,6 +62,7 @@ while (( $# )); do
             ;;
         -h|--help)
             echo "用法：bash mapping.sh [--no-rviz] [--z-max 米]"
+            echo "      bash mapping.sh --preview-only  从现有地图重新生成 PNG，不启动雷达"
             echo "默认启动 RViz，保留高度上限 15.0 米。扫描结束并停车后按回车，Ctrl+C 取消。"
             exit 0
             ;;
@@ -29,14 +72,26 @@ while (( $# )); do
 done
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-[[ -r install/setup.bash ]] || fail "未找到 install/setup.bash，请先在工作空间运行 ./install.sh"
-# colcon 的环境脚本可能引用未设置的变量。
-source install/setup.bash
+final_session=$PWD/maps/pgo_session
+final_grids=$PWD/maps/nav2/pgm_v2
+if [[ $preview_only == true ]]; then
+    [[ -d $final_grids ]] || fail "未找到已有栅格目录 $final_grids"
+else
+    [[ -r install/setup.bash ]] || fail "未找到 install/setup.bash，请先在工作空间运行 ./install.sh"
+    # colcon 的环境脚本可能引用未设置的变量。
+    source install/setup.bash
+    command -v ros2 >/dev/null || fail "未找到 ros2，请检查 ROS 2 Humble 环境"
+    mkdir -p maps/runs maps/nav2
+fi
 set -u
-command -v ros2 >/dev/null || fail "未找到 ros2，请检查 ROS 2 Humble 环境"
-mkdir -p maps/runs maps/nav2
 exec 9>maps/.mapping.lock
 flock -n 9 || fail "当前工作空间已有建图脚本在运行"
+
+if [[ $preview_only == true ]]; then
+    generate_preview "$final_grids" || fail "生成 PNG 失败，请检查栅格文件和 Python 依赖"
+    echo "PNG 预览图      $final_grids/map_preview.png"
+    exit 0
+fi
 
 # PGO 启动会清空 Scans，只有整套地图生成成功后才替换导航使用的目录。
 run=$(mktemp -d "$PWD/maps/runs/$(date +%Y%m%d-%H%M%S)-XXXXXX")
@@ -149,12 +204,14 @@ ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py \
 for file in "$grids"/mid360_pgo_{csf,bbs}.{pgm,yaml}; do
     [[ -s $file ]] || fail "栅格文件缺失或为空：$file"
 done
+echo "正在生成 PNG 对比预览图。"
+if ! generate_preview "$grids"; then
+    echo "警告：PNG 生成失败，继续保存地图。可用 bash mapping.sh --preview-only 重试。" >&2
+fi
 
 # 同一文件系统内移动目录。切换期间避免 Ctrl+C 留下新旧混用的地图。
 trap '' INT TERM HUP
 mkdir "$run/previous"
-final_session=$PWD/maps/pgo_session
-final_grids=$PWD/maps/nav2/pgm_v2
 publish_maps() {
     local path
     for path in "$final_session" "$final_grids"; do
@@ -179,6 +236,9 @@ if ! publish_maps; then
 fi
 echo
 echo "建图完成"
+if [[ -s $final_grids/map_preview.png ]]; then
+    echo "  PNG 预览图      $final_grids/map_preview.png"
+fi
 echo "  三维定位点云    $final_session/map_consistent.pcd"
 echo "  Nav2 导航地图   $final_grids/mid360_pgo_csf.yaml"
 echo "                  $final_grids/mid360_pgo_csf.pgm"

@@ -67,6 +67,21 @@ bash mapping.sh
 - 建图完成后，终端会列出地图、扫描关键帧和日志的绝对路径。日志保存在 `maps/runs/<本次目录>/`，如有旧地图，脚本会将其备份到该目录下的 `previous/`。失败时保留本次数据，定期检查磁盘空间。
 - 重新建图可能改变坐标原点。脚本不会转换已保存的点位或禁行区，使用前请核对。
 
+#### 导出建图预览图
+
+建图完成后，脚本会自动生成 `maps/nav2/pgm_v2/map_preview.png` 并打印绝对路径。左图是 Nav2 导航栅格（CSF），右图是 BBS 重定位栅格。标题标明各自的像素尺寸和每格米数。通过 SSH 或使用 `--no-rviz` 时也会生成图片。
+
+已有地图可在机器人工作空间运行 `bash mapping.sh --preview-only` 单独刷新 PNG，无需启动雷达或重新建图。若预览生成失败，脚本仍会保存已生成的导航地图。
+
+在本地 PowerShell 中下载并打开图片（将示例中的账号、地址和路径替换为实际值）：
+
+```powershell
+scp user@robot:/home/user/nav/maps/nav2/pgm_v2/map_preview.png .
+if ($LASTEXITCODE -eq 0) { Start-Process .\map_preview.png }
+```
+
+#### 导航地图文件
+
 导航默认读取下列文件。复制地图时请保留同一次建图的全部五个文件，每个 `.yaml` 和对应的 `.pgm` 放在同一目录。
 
 | 用途 | 相对于工作空间根目录的路径 |
