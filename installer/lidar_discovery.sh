@@ -372,18 +372,31 @@ import time
 import zlib
 
 
-def choose_subnet(addresses, routes):
+def choose_subnet(addresses, routes, preferred, iface):
+    standard = ipaddress.ip_network(preferred + ".0/24")
     occupied = []
     for interface in addresses:
         for addr in interface.get("addr_info", []):
             if addr.get("family") == "inet":
-                occupied.append(ipaddress.ip_network(
-                    "%s/%s" % (addr["local"], addr["prefixlen"]), strict=False))
+                net = ipaddress.ip_network(
+                    "%s/%s" % (addr["local"], addr["prefixlen"]), strict=False)
+                # 雷达专用接口已有的 /24 及其内核直连路由可以复用。
+                if interface.get("ifname") == iface and net == standard:
+                    continue
+                occupied.append(net)
     for route in routes:
         dst = route.get("dst", "default")
-        if dst not in ("default", "0.0.0.0/0"):
-            occupied.append(ipaddress.ip_network(dst, strict=False))
+        if dst in ("default", "0.0.0.0/0"):
+            if route.get("dev") == iface:
+                raise ValueError("雷达网卡承担默认路由，请先配置专用有线网口")
+            continue
+        net = ipaddress.ip_network(dst, strict=False)
+        if (route.get("dev") == iface and route.get("protocol") == "kernel"
+                and net.subnet_of(standard) and not route.get("gateway")):
+            continue
+        occupied.append(net)
     candidates = itertools.chain(
+        (str(standard),),
         ("192.168.%d.0/24" % n for n in itertools.chain(range(10, 255), range(2, 10), [0, 255])),
         ("172.%d.%d.0/24" % (a, b) for a in range(16, 32) for b in range(256)),
         ("10.%d.%d.0/24" % (a, b) for a in range(256) for b in range(256)))
@@ -494,7 +507,8 @@ def discover_all(ifaces, timeout, port):
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "plan":
-            print(choose_subnet(json.loads(sys.argv[2]), json.loads(sys.argv[3])))
+            print(choose_subnet(json.loads(sys.argv[2]), json.loads(sys.argv[3]),
+                                sys.argv[4], sys.argv[5]))
         elif sys.argv[1] == "discover":
             for row in discover_all(sys.argv[4:], float(sys.argv[2]), int(sys.argv[3])):
                 print("|".join(map(str, row)))

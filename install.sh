@@ -5,11 +5,10 @@
 #  流程：
 #    1. 检查依赖            列出缺失的 apt / Python / 第三方库
 #    2. 安装缺失依赖        先确认，再安装
-#    3. 获取雷达和主机 IP   并行发现雷达；询问是否经 SDK 修改雷达 IP；
-#                           主机地址可自动分配或手动输入；Wi-Fi 冲突时可迁移
+#    3. 获取雷达和主机 IP   并行发现雷达，交互确认标准地址或手动配置
 #    4. 写入雷达配置        先确认，再改 Livox 配置（.bak 备份）；按型号选择驱动 launch
 #    5. 获取底盘串口        自动发现 /dev/ttyACM*、/dev/ttyUSB*
-#    6. 编写串口 udev 规则  先确认，再写规则并立即生效
+#    6. 配置底盘串口        自动加入 dialout 组，确认后写入 udev 规则
 #    7. 编译工作空间        colcon build（递归发现生产包）
 #    8. 配置 DDS（可选）    选择 fastdds / cyclonedds 并持久化
 #    9. 输出结果            汇总，并应用 DDS（source 模式）或打印切换命令
@@ -61,7 +60,7 @@ set -Eeuo pipefail
 SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname -- "$SCRIPT_PATH")"
 SCRIPT_NAME="$(basename -- "$SCRIPT_PATH")"
-SCRIPT_VERSION="2026-11-12.1"
+SCRIPT_VERSION="2026-12-28.1"
 WS="$SCRIPT_DIR"
 MIGRATION_STATE="$WS/.lidar-network-migration.json"
 # MID-360、MID-360S、MID-360L 各有独立的驱动 launch 和配置块。
@@ -122,6 +121,8 @@ SUBNET=""                              # 当前雷达 /24 前缀，迁移后同�
 LIDAR_UDP_PORT="${LIDAR_UDP_PORT:-56000}"  # Livox-SDK2 雷达发现端口
 LINK_NAME="bw_chassis"
 UDEV_RULE="/etc/udev/rules.d/99-bw-nav-serial.rules"
+LIDAR_DEFAULT_IP="192.168.110.145"
+LIDAR_DEFAULT_HOST="192.168.110.1"
 
 # ----------------------------------------------------------------------------
 # 运行参数 / 状态
@@ -155,7 +156,6 @@ LIDAR_MODEL=""
 LIDAR_DEV_TYPE=""
 LIDAR_SN=""
 LIDAR_IFACE=""
-LIDAR_IP_CHANGED=false   # 用户在本轮显式改过雷达 IP：不再自动迁移网段
 SERIAL_DEV=""
 SERIAL_VID=""
 SERIAL_PID=""
@@ -175,6 +175,7 @@ APT_INSTALLED=0
 PIP_INSTALLED=0
 CONFIG_CHANGED=()
 UDEV_WRITTEN=false
+DIALOUT_RESULT="未执行"
 BUILD_RESULT="未执行"
 BUILD_FAILED_PKGS=""
 ERRORS=()
@@ -221,7 +222,7 @@ ${SCRIPT_NAME} — nav_1 一键部署
 直接运行时，若修改了 DDS，请在原终端执行脚本输出的 export 命令。
 
 选项：
-  -y, --yes             所有确认都取默认值（雷达 IP 修改、DDS 配置取“不修改”）
+  -y, --yes             自动确认常规步骤，保留雷达 IP 和 DDS 实现
       --dds-only        仅配置 DDS，不扫描硬件、不重新编译
       --prepare-home    单独使用。首次复制源码和地图到 ~/bw_nav，保留原目录
       --build-only      使用已有依赖重新编译，不配置硬件、网络或 DDS
@@ -236,12 +237,11 @@ ${SCRIPT_NAME} — nav_1 一键部署
   -h, --help            显示本帮助
 
 网络：各有线接口并行广播发现，不限制雷达 IPv4 网段（不跨路由器）。
-      侦测到雷达 IP 后会询问是否修改：选择“是”需输入目标 IP；同网段直接
-      经 SDK 改写并验证，跨网段会一并迁移有线主机地址并持久化。
-      雷达网段与任一无线网卡网段相同时，询问是否把雷达和有线主机一起迁移到
-      未占用的私有 /24 网段（优先 192.168.10.x）；有线连接通过 NetworkManager
-      持久化，无线保持不变。
+      交互安装默认建议雷达 ${LIDAR_DEFAULT_IP}、有线主机 ${LIDAR_DEFAULT_HOST}/24。
+      地址匹配时跳过迁移。目标网段冲突时提示备选地址，确认后才执行。
+      指定 --lidar-ip 或 --host-ip 时走手动流程。无线连接保持不变。
       请先停止 Livox 驱动；--dry-run 只预览，不向雷达写入命令。
+串口：完整安装会自动将非 root 安装用户加入 dialout 组，重新登录后生效。
 
 示例：
   ./${SCRIPT_NAME}                                   # 正常部署，逐步确认
@@ -613,6 +613,7 @@ install_missing() {
 source "$SCRIPT_DIR/installer/lidar_discovery.sh"
 source "$SCRIPT_DIR/installer/lidar_migration.sh"
 source "$SCRIPT_DIR/installer/lidar_config.sh"
+source "$SCRIPT_DIR/installer/serial_permissions.sh"
 
 # ----------------------------------------------------------------------------
 # 步骤 5：获取底盘串口
@@ -709,7 +710,8 @@ build_udev_rule() {
 }
 
 setup_udev() {
-  step 6 9 "编写串口 udev 规则"
+  step 6 9 "配置串口权限和 udev 规则"
+  setup_dialout
   if [[ -z $SERIAL_DEV ]]; then
     skip "没有串口，跳过 udev 规则"
     return 0
@@ -1032,6 +1034,7 @@ print_result() {
   printf '  底盘串口      : %s\n' "${SERIAL_DEV:-未发现}"
   printf '  固定串口名    : %s\n' "$( [[ -e "/dev/$LINK_NAME" ]] && echo "/dev/${LINK_NAME} → $(readlink -f "/dev/$LINK_NAME")" || echo "/dev/${LINK_NAME}（未生效）" )"
   printf '  udev 规则     : %s\n' "$( [[ -f $UDEV_RULE ]] && echo "$UDEV_RULE" || echo '未写入' )"
+  printf '  串口用户组    : %s\n' "$DIALOUT_RESULT"
   printf '  编译          : %s\n' "$BUILD_RESULT"
   [[ -n $BUILD_FAILED_PKGS ]] && printf '  失败包        : %s\n' "$BUILD_FAILED_PKGS"
   printf '  DDS 实现      : %s\n' "$DDS_RESULT"
@@ -1049,11 +1052,6 @@ print_result() {
     info "已跳过："
     local s
     for s in "${SKIPPED[@]}"; do printf '    - %s\n' "$s"; done
-  fi
-
-  if ! id -nG "$(id -un)" | tr ' ' '\n' | grep -qx dialout; then
-    printf '\n'
-    warn "当前用户不在 dialout 组：sudo usermod -aG dialout $(id -un)，之后重新登录（或 newgrp dialout）"
   fi
 }
 

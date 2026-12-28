@@ -5,3 +5,5 @@ src/perception/robot_self_filter/** -whitespace
 /mapping.sh text eol=lf
 /install.sh text eol=lf
 /installer/*.sh text eol=lf
+/scripts/check_lidar_migration.sh text eol=lf
+/scripts/check_install_defaults.sh text eol=lf

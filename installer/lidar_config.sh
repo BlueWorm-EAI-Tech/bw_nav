@@ -94,6 +94,39 @@ ask_host_address() { # 问本机在 SUBNET 的地址；结果放 IP_ANSWER；返
   return 1
 }
 
+offer_standard_network() {
+  local subnet host target
+  # 命令行显式指定、未确认设备身份及无人值守模式都不触发默认写入。
+  [[ -z $HOST_IP_ARG && -z $LIDAR_IP_ARG && -n $LIDAR_SN && -n $LIDAR_IFACE ]] || return 0
+  if $ASSUME_YES; then return 0; fi
+  if ! subnet="$(select_migration_subnet)"; then
+    warn "无法确认标准网段可用，跳过默认迁移"
+    return 0
+  fi
+  target="$subnet.${LIDAR_DEFAULT_IP##*.}"
+  host="$subnet.${LIDAR_DEFAULT_HOST##*.}"
+  if [[ $target != "$LIDAR_DEFAULT_IP" ]]; then
+    warn "标准网段 ${LIDAR_DEFAULT_IP%.*}.0/24 与现有地址或路由冲突，备选网段 $subnet.0/24"
+  fi
+  if [[ $LIDAR_IP == "$target" ]] &&
+     ip -4 -o addr show dev "$LIDAR_IFACE" | awk '{print $4}' | grep -Fxq "$host/24"; then
+    HOST_IFACE="$LIDAR_IFACE"
+    HOST_IP="$host"
+    HOST_CIDR="$host/24"
+    ok "雷达 $target 和主机 $HOST_CIDR 已符合配置，跳过迁移"
+    return 0
+  fi
+  if [[ $host == "$LIDAR_IP" ]] || local_ips | grep -Fxq "$target"; then
+    warn "目标地址与雷达或本机现有地址冲突，请手动选择地址"
+    return 0
+  fi
+  info "专用网口 $LIDAR_IFACE：雷达 $LIDAR_IP → $target，有线主机 → $host/24"
+  if confirm "是否应用以上雷达和主机地址？" Y; then
+    migrate_lidar_network "$target" "$host" || return 1
+  fi
+  return 0
+}
+
 get_ips() {
   step 3 9 "获取雷达和主机 IP"
 
@@ -154,12 +187,18 @@ get_ips() {
     fi
   fi
 
-  # ---- 侦测到雷达 IP 后：询问是否经 SDK 修改（需先停止驱动） ----
+  # 只有实际交互才默认建议迁移。无终端时 ask 会直接取默认值。
+  if [[ -t 0 ]] || $DRY_RUN; then
+    offer_standard_network || return 1
+    [[ -z $HOST_IP ]] || return 0
+  fi
+
+  # 用户拒绝默认方案时仍可手动指定目标。
   if ! maybe_change_lidar_ip; then
     return 1
   fi
 
-  # ---- 雷达网段与 Wi-Fi 网段相同：先询问，再决定是否迁移雷达和有线主机 IP ----
+  # 未采用标准地址时只提示冲突，不再次自动迁移。
   local wifi_hits=""
   if [[ -n $SUBNET ]]; then
     wifi_hits="$(wifi_on_subnet "$SUBNET" || true)"
@@ -172,16 +211,7 @@ get_ips() {
       [[ -n $wifi_ifc ]] && printf '    - %s  %s\n' "$wifi_ifc" "$wifi_cidr"
     done <<<"$wifi_hits"
     info "同一网段同时出现在有线和无线网卡上会造成路由冲突，雷达数据可能走错接口。"
-    if $LIDAR_IP_CHANGED; then
-      warn "你已手动指定雷达 IP；保留该网段，不再自动迁移。"
-      SKIPPED+=("雷达/有线 IP 迁移（用户已手动修改雷达 IP）")
-    elif confirm "是否把雷达和有线主机 IP 一起迁移到其它未占用网段？" Y; then
-      migrate_lidar_network
-      return $?
-    else
-      warn "保留当前网段；若雷达数据异常，请重新运行并选择迁移。"
-      SKIPPED+=("雷达/有线 IP 迁移（用户跳过，与 Wi-Fi 网段冲突）")
-    fi
+    SKIPPED+=("保留当前雷达网段，与 Wi-Fi 网段冲突")
   fi
 
   # ---- 主机 IP：已有就用；没有就问 ----
