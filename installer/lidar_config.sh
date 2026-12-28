@@ -249,127 +249,44 @@ get_ips() {
 }
 
 # ----------------------------------------------------------------------------
-# 步骤 4：写入 IP 到 Livox 配置
+# 步骤 4：同步当前型号的雷达配置和导航、建图驱动引用
 # ----------------------------------------------------------------------------
-patch_livox_json() { # <file> <host_ip 可空> <lidar_ip>
-  python3 - "$1" "$2" "$3" <<'PY'
-import json, sys
-
-path, host_ip, lidar_ip = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    with open(path) as fh:
-        data = json.load(fh)
-except Exception as exc:                                  # noqa: BLE001
-    print(f"ERR 读取失败：{exc}")
-    sys.exit(3)
-
-changes = []
-
-def note(where, old, new):
-    if old != new:
-        changes.append(f"{where}: {old} → {new}")
-
-for block_name, block in data.items():
-    if not host_ip or not isinstance(block, dict):
-        continue
-    hni = block.get("host_net_info")
-    if isinstance(hni, list):
-        for item in hni:
-            if isinstance(item, dict) and item.get("host_ip") is not None:
-                note(f"{block_name}.host_net_info.host_ip", item["host_ip"], host_ip)
-                item["host_ip"] = host_ip
-    elif isinstance(hni, dict):
-        for key in ("cmd_data_ip", "push_msg_ip", "point_data_ip", "imu_data_ip"):
-            if key in hni:
-                note(f"{block_name}.host_net_info.{key}", hni[key], host_ip)
-                hni[key] = host_ip
-
-for idx, cfg in enumerate(data.get("lidar_configs", []) or []):
-    if isinstance(cfg, dict) and cfg.get("ip"):
-        note(f"lidar_configs[{idx}].ip", cfg["ip"], lidar_ip)
-        cfg["ip"] = lidar_ip
-
-if changes:
-    with open(path, "w") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    for c in changes:
-        print(f"CHG {c}")
-else:
-    print("CHG none")
-PY
-}
-
-apply_config_file() { # <file>
-  local f="$1" out rc=0
-  if $DRY_RUN; then
-    act "[dry-run] 修改 $f（host=${HOST_IP:-不变} lidar=${LIDAR_IP}）"
-    return 0
-  fi
-  if [[ ! -f "${f}.bak" ]]; then
-    if [[ -w $f ]]; then cp -a "$f" "${f}.bak"; else run_root cp -a "$f" "${f}.bak"; fi
-    info "已备份：${f}.bak"
-  fi
-  if [[ -w $f ]]; then
-    out="$(patch_livox_json "$f" "${HOST_IP:-}" "$LIDAR_IP")" || rc=$?
-  else
-    local tmp
-    tmp="$(mktemp)"
-    cp "$f" "$tmp" 2>/dev/null || run_root cp "$f" "$tmp"
-    out="$(patch_livox_json "$tmp" "${HOST_IP:-}" "$LIDAR_IP")" || rc=$?
-    if (( rc == 0 )); then
-      run_root_shell "cat '$tmp' > '$f'"
+sync_lidar_files() {
+  step 4 9 "自动同步雷达配置（IP + 驱动 launch）"
+  local model output kind value choice="${LIDAR_MODEL_ARG:-$LIDAR_MODEL}"
+  local -a args=()
+  if ! model="$(normalize_lidar_model "$choice")"; then
+    if [[ -n $LIDAR_IP && -t 0 ]] && ! $ASSUME_YES && ! $DRY_RUN; then
+      choice="$(ask "未识别雷达型号，请输入 MID360 / MID360S / MID360L（回车跳过）: " "")"
     fi
-    rm -f "$tmp"
+    if ! model="$(normalize_lidar_model "$choice")"; then
+      warn "未确定雷达型号，保留 IP 配置和驱动引用，可用 --lidar-model 指定"
+      SKIPPED+=("雷达配置（型号未知）")
+      return 0
+    fi
   fi
-  if (( rc != 0 )); then
-    err "写入失败：$f"
-    ERRORS+=("Livox 配置写入失败：$f")
-    return 0
+  LIDAR_MODEL="$model"
+  info "型号 $model，主机 ${HOST_IP:-保持不变}，雷达 ${LIDAR_IP:-保持不变}"
+  if [[ -z $LIDAR_IP ]]; then
+    skip "未获得雷达 IP，仅检查驱动引用"
+    SKIPPED+=("Livox 配置（没有雷达 IP）")
   fi
-  local changed=false
-  while IFS= read -r line; do
-    [[ -n $line ]] || continue
-    case "$line" in
-      "CHG none") skip "已经是目标值：$(basename "$f")" ;;
-      "CHG "*) ok "${line#CHG }"; changed=true ;;
-      "ERR "*) warn "${line#ERR }" ;;
+  $DRY_RUN && args+=(--dry-run)
+  if ! output="$(python3 -X utf8 "$SCRIPT_DIR/installer/lidar_files.py" "${args[@]}" \
+      "$WS" "$model" "$HOST_IP" "$LIDAR_IP" "${LIDAR_DRIVER_LAUNCH_FILES[@]}")"; then
+    [[ -z $output ]] || printf '%s\n' "$output"
+    ERRORS+=("雷达配置同步失败，已停止部署")
+    return 1
+  fi
+  while IFS=$'\t' read -r kind value; do
+    case "$kind" in
+      SAME) skip "$value" ;;
+      PLAN) act "[dry-run] 需要更新：$value" ;;
+      BACKUP) info "已备份：$value" ;;
+      JSON)
+        CONFIG_CHANGED+=("$value")
+        ok "已写入并校验 IP：$value" ;;
+      LAUNCH) ok "已写入并校验驱动引用：$value" ;;
     esac
-  done <<<"$out"
-  $changed && CONFIG_CHANGED+=("$f")
-  return 0
-}
-
-write_ip_config() {
-  step 4 9 "写入雷达配置（IP + 驱动 launch）"
-  local -a files=()
-  mapfile -t files < <(livox_config_files)
-  if (( ${#files[@]} == 0 )); then
-    warn "工作空间里没有找到 Livox 配置（src/communication/livox_ros_driver2/config/）"
-    SKIPPED+=("Livox 配置（没有配置文件）")
-    return 0
-  fi
-  if [[ -z ${LIDAR_IP:-} ]]; then
-    warn "没有雷达 IP（第 3 步未确定），跳过配置写入"
-    SKIPPED+=("Livox 配置写入（没有雷达 IP）")
-    return 0
-  fi
-
-  act "预览要改动的字段"
-  local f
-  for f in "${files[@]}"; do
-    printf '  %s\n' "$f"
-    printf '      host_ip : %s → %s\n' "$(json_field "$f" host)" "${HOST_IP:-（保持不变）}"
-    printf '      lidar ip: %s → %s\n' "$(json_field "$f" lidar)" "$LIDAR_IP"
-  done
-
-  if ! confirm "是否把以上 IP 写入配置文件？" Y; then
-    warn "已跳过配置写入（雷达与主机 IP 不一致时驱动连不上）"
-    SKIPPED+=("Livox 配置写入（用户跳过）")
-    return 0
-  fi
-
-  for f in "${files[@]}"; do
-    apply_config_file "$f"
-  done
+  done <<<"$output"
 }

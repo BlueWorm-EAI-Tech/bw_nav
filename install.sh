@@ -6,7 +6,7 @@
 #    1. 检查依赖            列出缺失的 apt / Python / 第三方库
 #    2. 安装缺失依赖        先确认，再安装
 #    3. 获取雷达和主机 IP   并行发现雷达，交互确认标准地址或手动配置
-#    4. 写入雷达配置        先确认，再改 Livox 配置（.bak 备份）；按型号选择驱动 launch
+#    4. 写入雷达配置        按型号同步 Livox 配置和驱动 launch，仅备份并校验有变化的文件
 #    5. 获取底盘串口        自动发现 /dev/ttyACM*、/dev/ttyUSB*
 #    6. 配置底盘串口        自动加入 dialout 组，确认后写入 udev 规则
 #    7. 编译工作空间        colcon build（递归发现生产包）
@@ -60,7 +60,7 @@ set -Eeuo pipefail
 SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname -- "$SCRIPT_PATH")"
 SCRIPT_NAME="$(basename -- "$SCRIPT_PATH")"
-SCRIPT_VERSION="2026-12-28.1"
+SCRIPT_VERSION="2026-12-28.2"
 WS="$SCRIPT_DIR"
 MIGRATION_STATE="$WS/.lidar-network-migration.json"
 # MID-360、MID-360S、MID-360L 各有独立的驱动 launch 和配置块。
@@ -1030,7 +1030,7 @@ print_result() {
   printf '  雷达 IP       : %s\n' "${LIDAR_IP:-未探测}"
   printf '  雷达型号      : %s\n' "$( [[ -n $LIDAR_MODEL ]] && printf '%s%s' "$LIDAR_MODEL" "${LIDAR_SN:+（SN $LIDAR_SN）}" || echo '未知（未扫描到 / 手动填写）' )"
   printf '  驱动 launch   : %s\n' "$(driver_launch_summary)"
-  printf '  Livox 配置    : %s\n' "$( (( ${#CONFIG_CHANGED[@]} > 0 )) && echo "${#CONFIG_CHANGED[@]} 个文件（已备份 .bak）" || echo '未改动' )"
+  printf '  Livox 配置    : %s\n' "$( (( ${#CONFIG_CHANGED[@]} > 0 )) && echo "${#CONFIG_CHANGED[@]} 个文件（已备份并校验）" || echo '未改动' )"
   printf '  底盘串口      : %s\n' "${SERIAL_DEV:-未发现}"
   printf '  固定串口名    : %s\n' "$( [[ -e "/dev/$LINK_NAME" ]] && echo "/dev/${LINK_NAME} → $(readlink -f "/dev/$LINK_NAME")" || echo "/dev/${LINK_NAME}（未生效）" )"
   printf '  udev 规则     : %s\n' "$( [[ -f $UDEV_RULE ]] && echo "$UDEV_RULE" || echo '未写入' )"
@@ -1123,8 +1123,7 @@ main() {
 
   install_missing
   get_ips
-  write_ip_config
-  select_driver_launch
+  sync_lidar_files
   get_serial
   setup_udev
   run_build

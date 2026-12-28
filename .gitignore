@@ -30,6 +30,7 @@ __pycache__/
 /scripts/*
 !/scripts/check_lidar_migration.sh
 !/scripts/check_install_defaults.sh
+!/scripts/check_lidar_files.py
 /tools/
 /tests/
 /src/rqt_bw_map_tuner/
