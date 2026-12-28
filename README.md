@@ -134,6 +134,8 @@ if ($LASTEXITCODE -eq 0) { Start-Process .\map_preview.png }
 | Nav2 导航 | `maps/nav2/pgm_v2/mid360_pgo_csf.yaml` 和 `mid360_pgo_csf.pgm` |
 | BBS 重定位 | `maps/nav2/pgm_v2/mid360_pgo_bbs.yaml` 和 `mid360_pgo_bbs.pgm` |
 
+建图完成后，按[绘制禁行区、记录点位与验证导航路线](NAVIGATION_GUIDE.md)先离线画区，再启动定位、记录点位并分段试跑。
+
 <details>
 <summary>调试用：手动分步建图（使用脚本时跳过）</summary>
 
