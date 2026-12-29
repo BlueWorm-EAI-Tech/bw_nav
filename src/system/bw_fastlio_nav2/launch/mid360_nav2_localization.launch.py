@@ -1350,9 +1350,10 @@ def generate_launch_description():
             "urdf_model",
             default_value="std",
             description=(
-                "Short URDF model name: pro, std, or any <name>.urdf stem in "
-                "bw_pro_description/bw_std_description. Used only when "
-                "robot_urdf is empty; empty keeps the current default."
+                "Short URDF model name: pro (Pro 2.0 whole body), std (STD "
+                "whole body), std_chassis (STD chassis), or any <name>.urdf "
+                "stem in bw_pro_description/bw_std_description. Used only "
+                "when robot_urdf is empty; empty keeps the current default."
             ),
         ),
         # The costmaps now run on a fixed 0.10 m planning radius from the YAML

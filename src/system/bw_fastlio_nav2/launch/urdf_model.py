@@ -5,7 +5,8 @@ from pathlib import Path
 
 _DEFAULT_NAMES = {
     "pro": ("pro_2_0_fast.urdf",),
-    "std": ("std_v6_nav.urdf", "std_v6.urdf"),
+    "std": ("std_v1.urdf", "std_auto.urdf"),
+    "std_chassis": ("std_v6_nav.urdf", "std_v6.urdf"),
 }
 
 

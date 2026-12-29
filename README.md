@@ -107,7 +107,7 @@ source install/setup.zsh
 ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
 ```
 
-默认参数已调好，一般直接 launch 即可。
+默认参数已调好，一般直接 launch 即可。STD 整机建图时加 `urdf_model:=std`，与导航使用的整机 URDF 保持一致。
 
 ### 5. 启动导航
 
@@ -128,7 +128,7 @@ export ROS_DOMAIN_ID=42
 ```bash
 ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
   enable_motion:=true \
-  urdf_model:=std \
+  urdf_model:=std_chassis \
   mantis_protocol_version:=v3_chassis \
   start_serial:=true rviz:=true foxglove:=true
 ```
@@ -142,7 +142,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
   start_serial:=true \
   rviz:=true foxglove:=false
 ```
-> `foxglove`设置为true时，启动导航会同时打开foxbridge，并会关闭rviz。
+> `foxglove`设置为true时，启动导航会同时打开foxbridge，并会关闭rviz。Pro 2.0 整机使用 `urdf_model:=pro`。
 
 主要参数：
 
@@ -154,7 +154,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `start_serial` | `true` | 是否启动 `mantis_comm_node`；串口节点已另行启动时设为 `false` |
 | `rviz` | `true` | 未启用 Foxglove 时，是否启动 RViz |
 | `foxglove` | `false` | 设为 `true` 启动 Foxglove Bridge；此时该 launch 不启动 RViz |
-| `urdf_model` | `std` | 按型号选择 URDF：`pro`、`std`，或 description 包中任意 `<名称>.urdf` 的 stem；仅当 `robot_urdf` 为空时生效，默认使用 STD 模型 |
+| `urdf_model` | `std` | 按型号选择 URDF：`pro`（Pro 2.0 整机）、`std`（STD 整机）、`std_chassis`（STD 底盘），或 description 包中任意 `<名称>.urdf` 的 stem；仅当 `robot_urdf` 为空时生效 |
 
 底盘协议 `protocol_version`、机器人版本 `robot_version`、串口 `port_name`、波特率 `baud_rate` 和串口频率 `serial_frequency` 分别默认使用 `v3`、`2.0`、`/dev/bw_chassis`、`4000000` 和 `1000`，按上述配置启动时无需传入。
 
