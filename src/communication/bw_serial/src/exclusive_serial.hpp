@@ -40,9 +40,10 @@ inline int find_owner(dev_t device, bool opened)
         if (pid.find_first_not_of("0123456789") != std::string::npos) continue;
         std::error_code ec;
         fs::directory_iterator it(proc.path() / "fd", ec), end;
-        // Other users' fd tables can be hidden. The launcher also probes
-        // holders; TIOCEXCL below prevents later unprivileged opens.
+        // Other users' fd tables can be hidden. TIOCEXCL below prevents
+        // later unprivileged opens. Processes can exit during this scan.
         if (ec && pid != self && (ec == std::errc::permission_denied ||
+                                   ec == std::errc::no_such_process ||
                                    ec == std::errc::no_such_file_or_directory)) continue;
         if (ec) throw std::system_error(ec, "cannot inspect tty owners");
         for (; it != end; ++it) {
@@ -71,7 +72,10 @@ inline void claim(dev_t device)
     }
     try {
         int exclusive = 0;
-        if (::ioctl(fd, TIOCGEXCL, &exclusive) < 0 || !exclusive || find_owner(device, true) != fd) {
+        if (::ioctl(fd, TIOCGEXCL, &exclusive) < 0) {
+            throw std::system_error(errno, std::generic_category(), "cannot query tty exclusivity");
+        }
+        if (!exclusive || find_owner(device, true) != fd) {
             throw std::runtime_error("serial device exclusivity not confirmed");
         }
         // Some tty drivers expose the total number of opens, even for

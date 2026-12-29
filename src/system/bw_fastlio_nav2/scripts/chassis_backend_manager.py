@@ -107,6 +107,8 @@ def main(config):
     from nav_domain_manager import discover, middleware_for
     cfg = json.loads(config)
     sn, requested, nav = cfg['sn'], cfg['backend'], int(os.environ['ROS_DOMAIN_ID'])
+    if requested not in ('sdk', 'serial', 'external', 'none'):
+        raise ValueError('Invalid chassis backend')
     motion = cfg['motion'] and requested != 'none'
     timeout, rate = cfg['timeout'], cfg['rate']
     if not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(rate) or rate < 0:
@@ -121,7 +123,10 @@ def main(config):
     node = rclpy.create_node('chassis_backend_manager')
     log = node.get_logger()
     frames = Frames()
-    node.create_subscription(JointState, f'/{sn}/joint_states_fdb_V3', frames.observe, 1)
+    from rclpy.qos import qos_profile_sensor_data
+    if requested == 'sdk':
+        node.create_subscription(JointState, f'/{sn}/joint_states_fdb_V3', frames.observe,
+                                 qos_profile_sensor_data)
     feedback = control = serial = relay = None
     remote = None
     selected = None
@@ -142,9 +147,9 @@ def main(config):
         next_check = 0.
         while not quitting and selected is None:
             now = time.monotonic()
-            if requested != 'serial' and now >= next_check:
+            if requested in ('sdk', 'none') and now >= next_check:
                 next_check = now + 1
-                candidate = discover(sn,cfg['teleop'],nav)
+                candidate = discover(sn, cfg['teleop'])
                 if candidate != remote or (feedback and feedback.poll() is not None):
                     stop(feedback)
                     feedback = None
@@ -157,8 +162,8 @@ def main(config):
                             raise RuntimeError('External RMW changed; restart navigation before taking control')
                         log.info(f'{sn}: feedback bridge {remote} -> {nav}')
                         feedback = bridge('--feedback-only')
-            if requested == 'serial':
-                selected = 'serial'
+            if requested in ('serial', 'external'):
+                selected = requested
             elif not motion:
                 # Observe only, including none; never fall back to an active transmitter.
                 pass
@@ -166,11 +171,11 @@ def main(config):
                 selected = 'sdk'
             elif now >= deadline:
                 port = cfg['serial']['port_name']
-                if serial_idle(port):
+                if cfg['fallback'] and serial_idle(port):
                     log.warning(f'No valid V3 feedback for {timeout}s; exclusive fallback: {port}')
                     selected = 'serial'
                 else:
-                    log.error('SDK 反馈超时，串口占用或无法确认空闲；禁止运动，继续等待反馈，不再回退。')
+                    log.error('SDK 反馈超时，未启用或无法安全回退串口；禁止运动，继续等待反馈。')
                     deadline = math.inf
             if selected is None:
                 rclpy.spin_once(node, timeout_sec=.1)
@@ -184,9 +189,11 @@ def main(config):
                 log.warning('Observation only: serial TX disabled; no serial device opened')
                 return
             serial = spawn(node_cmd('bw_serial','mantis_comm_node',sn,cfg['serial']))
-        else:
+        elif selected == 'sdk':
             control = bridge('--control-only')
-        if not quitting:
+        elif not motion:
+            return
+        if motion and not quitting:
             relay = start_relay(selected)
         while not quitting:
             for label, child in [('feedback',feedback),('control',control),('serial',serial),('relay',relay)]:

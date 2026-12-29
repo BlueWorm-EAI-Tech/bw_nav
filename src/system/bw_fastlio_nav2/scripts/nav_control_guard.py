@@ -14,7 +14,8 @@ from std_msgs.msg import UInt64
 
 
 CORE = ('navigate_to_pose', 'navigate_through_poses', 'follow_path')
-ACTIONS = CORE + ('follow_waypoints', 'spin', 'backup', 'drive_on_heading')
+ACTIONS = CORE + ('follow_waypoints', 'spin', 'backup', 'drive_on_heading',
+                  'wait', 'esdf_forward_recovery')
 TERMINAL = (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED)
 ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING)
 

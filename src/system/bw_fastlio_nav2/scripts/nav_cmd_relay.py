@@ -234,6 +234,18 @@ class NavCmdRelay(Node):
         self.declare_parameter("lateral_scale", 3.0)
         self.declare_parameter("publish_rate_hz", 20.0)
         self.declare_parameter("enable_motion", False)
+        self.patrol_guard = self.declare_parameter("patrol_guard", False).value
+        self.snapshot_id = self.declare_parameter("patrol_snapshot", "").value
+        self.limit = self.limit_seen = self.cloud_seen = 0.
+        self.mask = None
+        if self.patrol_guard:
+            from sensor_msgs.msg import PointCloud2
+            from rclpy.qos import qos_profile_sensor_data
+            self.guard_pub = self.create_publisher(String, "/patrol/guard", 1)
+            self.create_subscription(String, "/patrol/limit", self.on_limit, 1)
+            self.create_subscription(PointCloud2, "/cloud_self_filtered", self.on_cloud, qos_profile_sensor_data)
+            self.create_subscription(OccupancyGrid, "/planning_zones/mask", self.on_mask,
+                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.declare_parameter("esdf_recovery_enabled", False)
         self.declare_parameter("esdf_recovery_lease_topic", "/nav/esdf_recovery_lease")
         self.declare_parameter(
@@ -282,10 +294,10 @@ class NavCmdRelay(Node):
             self.get_parameter("command_timeout_sec").value
         )
         self.linear_scale = float(self.get_parameter("linear_scale").value)
-        if self.linear_scale <= 0.0:
+        if not math.isfinite(self.linear_scale) or self.linear_scale <= 0.0:
             raise ValueError("linear_scale must be positive")
         self.lateral_scale = float(self.get_parameter("lateral_scale").value)
-        if self.lateral_scale <= 0.0:
+        if not math.isfinite(self.lateral_scale) or self.lateral_scale <= 0.0:
             raise ValueError("lateral_scale must be positive")
         self.enable_motion = bool(self.get_parameter("enable_motion").value)
         self.esdf_recovery_enabled = bool(
@@ -387,9 +399,6 @@ class NavCmdRelay(Node):
                 raise ValueError("esdf_recovery_command_timeout_sec must be positive and finite")
             if not math.isfinite(self.command_timeout) or self.command_timeout <= 0.0:
                 raise ValueError("command_timeout_sec must be positive and finite")
-            if not all(math.isfinite(scale) for scale in
-                       (self.linear_scale, self.lateral_scale)):
-                raise ValueError("ESDF command scales must be finite")
             self.recovery = RecoveryLease(self.bumper_base_frame, recovery_timeout)
             self.recovery_subscription = self.create_subscription(
                 TwistStamped,
@@ -669,6 +678,8 @@ class NavCmdRelay(Node):
             )
         except Exception:  # tf2 raises several unrelated types here
             return None
+        if self.patrol_guard and not self.recent(transform.header.stamp):
+            return None
         translation = transform.transform.translation
         rotation = transform.transform.rotation
         yaw = math.atan2(
@@ -676,6 +687,80 @@ class NavCmdRelay(Node):
             1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z),
         )
         return translation.x, translation.y, yaw
+
+    def recent(self, stamp):
+        return -.05 <= (self.get_clock().now().nanoseconds - stamp_ns(stamp)) / 1e9 <= .6
+
+    def on_cloud(self, msg):
+        self.cloud_seen = time.monotonic() if msg.width * msg.height and self.recent(msg.header.stamp) else 0.
+
+    def on_mask(self, msg):
+        self.mask = msg if msg.header.frame_id == 'map' and .005 <= msg.info.resolution <= 1 else None
+
+    def on_limit(self, msg):
+        import json
+        self.limit = 0.
+        try:
+            value = json.loads(msg.data)
+            if (type(value['speed']) in (float, int) and value['snapshot_id'] == self.snapshot_id and 0 <= value['speed'] <= .6
+                    and -.05 <= time.time() - value['sent_at'] < .25):
+                self.limit, self.limit_seen = value['speed'], time.monotonic()
+        except (KeyError, ValueError, TypeError):
+            pass
+
+    def permitted(self, now):
+        if not self.patrol_guard:
+            return True
+        from std_msgs.msg import String
+        if (not self.snapshot_id or not self.mask or not self.cloud_seen or now - self.cloud_seen > .45 or not self.bumper_costmap
+                or now - self.bumper_costmap_stamp > self.bumper_costmap_timeout
+                or not self.recent(self.bumper_costmap.header.stamp)
+                or self.robot_pose_in(self.bumper_costmap.header.frame_id) is None):
+            return False
+        pose = self.robot_pose_in("map")
+        if pose is None or not all(math.isfinite(x) for x in pose):
+            return False
+        # Circumscribed footprint + 250 ms watchdog travel + braking margin.
+        info = self.mask.info
+        radius = math.ceil(.85 / info.resolution)
+        x = math.floor((pose[0] - info.origin.position.x) / info.resolution)
+        y = math.floor((pose[1] - info.origin.position.y) / info.resolution)
+        if (x < radius or y < radius or x+radius >= info.width or y+radius >= info.height
+                or len(self.mask.data) != info.width*info.height):
+            return False
+        for row in range(y-radius, y+radius+1):
+            lo = row*info.width+x-radius
+            if any(self.mask.data[lo:lo+2*radius+1]):
+                return False
+        self.guard_pub.publish(String(data=self.snapshot_id))
+        return self.limit > 0 and now - self.limit_seen < .25
+
+    def rotation_clear(self, command, grid, pose):
+        if abs(command.angular.z) < .01:
+            return True
+        # Include swept corners for spin-in-place and combined turns.
+        info = grid.info
+        r = info.resolution
+        radius = math.hypot(self.bumper_self_min_x, self.bumper_self_half_y) + r
+        cells = math.ceil(radius / r)
+        col = math.floor((pose[0] - info.origin.position.x) / r)
+        row = math.floor((pose[1] - info.origin.position.y) / r)
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        for y in range(row-cells,row+cells+1):
+            for x in range(col-cells,col+cells+1):
+                if not 0 <= x < info.width or not 0 <= y < info.height:
+                    return False
+                cost = grid.data[y*info.width+x]
+                if 0 <= cost < self.bumper_blocked:
+                    continue
+                dx = info.origin.position.x+(x+.5)*r-pose[0]
+                dy = info.origin.position.y+(y+.5)*r-pose[1]
+                if math.hypot(dx,dy) > radius:
+                    continue
+                if not (self.bumper_self_min_x <= c*dx+s*dy <= self.bumper_self_max_x
+                        and abs(c*dy-s*dx) <= self.bumper_self_half_y):
+                    return False
+        return True
 
     def apply_bumper(self, command: Twist) -> Twist:
         """Scale the command down so the base stops before it touches something.
@@ -687,18 +772,38 @@ class NavCmdRelay(Node):
         zero until the path or the obstacle changes - which is the behaviour
         wanted in front of a person in a corridor too narrow to pass.
         """
-        if not self.bumper_enabled or self.bumper_costmap is None:
-            return command
-        if time.monotonic() - self.bumper_costmap_stamp > self.bumper_costmap_timeout:
-            return command
-        speed = math.hypot(command.linear.x, command.linear.y)
-        if speed < 0.02:
-            return command
-        grid = self.bumper_costmap
-        pose = self.robot_pose_in(grid.header.frame_id)
-        if pose is None:
-            return command
-        info = grid.info
+        if self.patrol_guard:
+            if (not self.bumper_enabled or self.bumper_costmap is None
+                    or time.monotonic() - self.bumper_costmap_stamp > self.bumper_costmap_timeout
+                    or not all(math.isfinite(v) for v in twist_values(command))):
+                return Twist()
+            grid = self.bumper_costmap
+            pose = self.robot_pose_in(grid.header.frame_id)
+            info = grid.info
+            if pose is None or not all(math.isfinite(v) for v in pose) or not .005 <= info.resolution <= 1 or len(grid.data) != info.width * info.height:
+                return Twist()
+            speed = math.hypot(command.linear.x, command.linear.y)
+            if not self.rotation_clear(command, grid, pose):
+                return Twist()
+            limited = Twist()
+            factor = min(1., self.limit / max(speed, .0001))
+            limited.linear.x = command.linear.x * factor
+            limited.linear.y = command.linear.y * factor
+            limited.angular.z = max(-.6, min(.6, command.angular.z))
+            command = limited
+        else:
+            if not self.bumper_enabled or self.bumper_costmap is None:
+                return command
+            if time.monotonic() - self.bumper_costmap_stamp > self.bumper_costmap_timeout:
+                return command
+            speed = math.hypot(command.linear.x, command.linear.y)
+            if speed < 0.02:
+                return command
+            grid = self.bumper_costmap
+            pose = self.robot_pose_in(grid.header.frame_id)
+            if pose is None:
+                return command
+            info = grid.info
         direction = math.atan2(command.linear.y, command.linear.x)
         distance = corridor_clearance(
             grid.data, info.width, info.height, info.resolution,
@@ -776,10 +881,14 @@ class NavCmdRelay(Node):
         if now - self.ready_at >= 0.09:
             self.ready_pub.publish(UInt64(data=self.token))
             self.ready_at = now
-        if not (self.armed and self.token == self.clear_token and now - self.clear_at < 0.5):
+        if not (self.armed and self.token and self.token == self.clear_token and now - self.clear_at < 0.5):
             if self.forwarding:
                 self.publisher.publish(Twist())
                 self.clear_inputs()
+            return
+        if self.patrol_guard and not self.permitted(now):
+            self.publisher.publish(Twist())
+            self.clear_inputs()
             return
         if not self.forwarding:
             self.clear_inputs()
@@ -803,7 +912,8 @@ class NavCmdRelay(Node):
             self.recovery is None and self.last_escape is not None
             and now - self.last_escape_monotonic <= self.escape_timeout
         ):
-            self.publisher.publish(self.output_command(self.last_escape))
+            escape = self.apply_bumper(self.last_escape) if self.patrol_guard else self.last_escape
+            self.publisher.publish(self.output_command(escape))
             return
 
         fresh = (

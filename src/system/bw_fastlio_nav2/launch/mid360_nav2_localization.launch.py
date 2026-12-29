@@ -1,8 +1,8 @@
 """MID360 3D localization, automatic relocalization, Nav2 and chassis bridge."""
 
-import os
-import json
 import atexit
+import json
+import os
 import sys
 import math
 import tempfile
@@ -43,58 +43,13 @@ _LAUNCH_DIR = Path(__file__).resolve().parent
 if str(_LAUNCH_DIR) not in sys.path:
     sys.path.insert(0, str(_LAUNCH_DIR))
 
-from nav_domain_manager import discover, reserve, middleware_for
+from nav_domain_manager import discover, domain, middleware_for, reserve
+from patrol_config import build_patrol_config
 from urdf_model import resolve_urdf_model
 
 
 def _as_bool(context, name):
     return LaunchConfiguration(name).perform(context).lower() in ("true", "1", "yes")
-
-
-def _load_bw_bt_points(points_file, names):
-    # Resolve bw_bt point names from the JSON written by ./points.
-    resolved = {key: None for key in names}
-    path = Path(points_file).expanduser()
-    data = None
-    message = None
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        message = f"点位文件不存在：{path}；bw_bt 巡逻点保持未配置"
-    except (OSError, json.JSONDecodeError) as exc:
-        message = f"点位文件无法读取：{path}：{exc}；bw_bt 巡逻点保持未配置"
-    if message is None and not isinstance(data, dict):
-        message = f"点位文件格式错误（顶层必须是 JSON 对象）：{path}；bw_bt 巡逻点保持未配置"
-    if message:
-        get_logger('bw_bt').error(message)
-        data = None
-    for key, raw_name in names.items():
-        name = str(raw_name).strip()
-        if not name:
-            continue
-        point = data.get(name) if isinstance(data, dict) else None
-        try:
-            if not isinstance(point, dict):
-                raise ValueError('未找到该名称')
-            if point.get('frame_id') != 'map' or point.get('child_frame_id') != 'base_footprint':
-                raise ValueError(
-                    f"frame_id/child_frame_id={point.get('frame_id')!r}/{point.get('child_frame_id')!r}")
-            x, y = float(point['x']), float(point['y'])
-            if 'yaw_rad' in point:
-                yaw = float(point['yaw_rad'])
-            else:
-                qx, qy, qz, qw = (float(point[k]) for k in ('qx', 'qy', 'qz', 'qw'))
-                yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
-            if not all(math.isfinite(value) for value in (x, y, yaw)):
-                raise ValueError('坐标不是有限数值')
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            get_logger('bw_bt').error(
-                f"巡逻点 {key}='{name}' 读取失败（{path}）：{exc}；该项保持未配置")
-            continue
-        resolved[key] = [x, y, yaw]
-        get_logger('bw_bt').info(
-            f"巡逻点 {key} <- {name}: x={x:.3f} y={y:.3f} yaw={yaw:.3f}")
-    return resolved
 
 
 def _visualization_actions(context, integration_share, use_sim_time):
@@ -105,9 +60,10 @@ def _visualization_actions(context, integration_share, use_sim_time):
             raise RuntimeError(
                 "foxglove:=true requires foxglove_bridge; install ros-humble-foxglove-bridge."
             ) from exc
-        layout = 'mid360_nav2.foxglove.json'
+        light = _as_bool(context, 'foxglove_light')
+        layout = 'mid360_nav2.foxglove.json' if light else 'mid360_nav2.full.foxglove.json'
         preview = [Node(package='bw_fastlio_nav2', executable='foxglove_preview.py',
-                        output='screen')]
+                        output='screen')] if light else []
         # Keep raw cloud/grid channels out of the WebSocket even with a cached layout.
         # Client publishers and service names are independent of this display list.
         channels = [
@@ -118,7 +74,7 @@ def _visualization_actions(context, integration_share, use_sim_time):
             '^/(localization/pose_with_covariance|odom_bridge_pose|nav/control_ready|nav/control_clear)$',
             '^/.*/_action/status$',
         ]
-        bridge_limits = {'topic_whitelist': repr(channels), 'message_backlog_size': '48'}
+        bridge_limits = {'topic_whitelist': repr(channels), 'message_backlog_size': '48'} if light else {}
         # Scope the included XML's launch arguments to avoid overriding Nav2's.
         return [*preview, Node(package="bw_fastlio_nav2", executable="nav_collision_markers.py",
                      name="nav_collision_markers", output="screen",
@@ -249,6 +205,7 @@ def _esdf_minco_params(params_path, footprint, fov_margin):
         'footprint': [float(v) for xy in polygon for v in xy],
     }
     with tempfile.NamedTemporaryFile(mode='w', prefix='bw_esdf_minco_', suffix='.yaml', delete=False) as tmp:
+        atexit.register(Path(tmp.name).unlink, missing_ok=True)
         yaml.safe_dump(data, tmp, sort_keys=False)
         return tmp.name
 
@@ -425,8 +382,8 @@ def _footprint_exclude_links(context):
 def _costmap_footprint(context):
     """Derive the Nav2 footprint from the URDF, or "" to keep the YAML value.
 
-    Nav2 accepts only a flat vertex list, so the convex hull of every collision
-    mesh is computed here at launch time and injected through RewrittenYaml.
+    Nav2 accepts only a flat vertex list, so the convex hull of the selected collision
+    meshes is computed here at launch time and injected through RewrittenYaml.
     Any failure is reported and leaves the footprint from the parameter file in
     place, so a broken model never blocks navigation.
     """
@@ -523,7 +480,6 @@ def _launch_setup(context):
         ),
     }
     use_minco = LaunchConfiguration("controller_mode").perform(context) == "minco"
-    use_esdf = use_minco and _as_bool(context, "minco_esdf")
     if use_minco:
         rewrites.update(_minco_goal_overrides(context, nav2_params))
     footprint = _costmap_footprint(context)
@@ -532,6 +488,10 @@ def _launch_setup(context):
     use_sim_time = LaunchConfiguration("use_sim_time")
     esdf_actions = []
     nav_source = str(nav2_params)
+    use_esdf = use_minco and _as_bool(context, "minco_esdf")
+    if use_minco and not use_esdf:
+        # Also disable ESDF when a custom parameter file explicitly enabled it.
+        rewrites["controller_server.ros__parameters.FollowPath.esdf_enabled"] = "false"
     if use_esdf:
         esdf_actions, margin = _esdf_sensor_actions(context, fast_lio_share, use_sim_time)
         nav_source = _esdf_minco_params(nav2_params, footprint, margin)
@@ -1055,50 +1015,64 @@ def _launch_setup(context):
     chassis_backend = arg('chassis_backend')
     if chassis_backend == 'auto':
         chassis_backend = 'serial' if _as_bool(context, 'start_serial') else 'sdk'
+    if chassis_backend == 'sdk' and (protocol != 'v3' or mantis_protocol != 'v3'):
+        raise ValueError('SDK requires full-body V3 feedback')
     motion = _as_bool(context, 'enable_motion') and chassis_backend != 'none'
     serial_params = {
-            "port_name": arg("port_name"),
-            "baud_rate": int(arg("baud_rate")),
-            "publish_frequency": int(arg("serial_frequency")),
-            "serial_command_diagnostics": True,
-            "chassis_cmd_vel_timeout_sec": 0.25,
-            "protocol_version": mantis_protocol,
-            "v3_arm_preset": arm_preset,
-            "robot_version": robot_profile.robot_version,
-            "pelvis_startup_init_enabled": False,
-            **pelvis_params,
+        "port_name": arg("port_name"),
+        "baud_rate": int(arg("baud_rate")),
+        "publish_frequency": int(arg("serial_frequency")),
+        "serial_command_diagnostics": True,
+        "chassis_cmd_vel_timeout_sec": 0.25,
+        "protocol_version": mantis_protocol,
+        "v3_arm_preset": arm_preset,
+        "robot_version": robot_profile.robot_version,
+        "pelvis_startup_init_enabled": False,
+        **pelvis_params,
     }
+    guarded = _as_bool(context, "patrol_guard")
+    if guarded:
+        if _as_bool(context, "start_bw_bt"):
+            raise ValueError("多点守护导航不能联启双点宿主")
+        if (pcd_map != map_yaml.parent / "localization.pcd"
+                or relocalization_yaml != map_yaml.parent / "relocalization.yaml"
+                or map_yaml.name != "navigation.yaml" or arg("planning_zones_file")
+                or len(map_yaml.parent.name) != 64):
+            raise ValueError("巡检防护要求同一快照内的地图、定位和禁区")
     relay_params = {
-            "enable_motion": motion,
-            "shutdown_mode": int(arg('shutdown_mode')),
-            "input_topic": "/cmd_vel",
-            "use_sim_time": _as_bool(context, "use_sim_time"),
-            "esdf_recovery_enabled": use_esdf,
-            "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
-            "power_service": "set_ctrl_src",
-            "command_timeout_sec": 0.25,
-            "escape_topic": "/escape_cmd_vel",
-            "linear_scale": float(
-                LaunchConfiguration("linear_scale").perform(context)
-            ),
-            # Sideways speed gets the same m/s -> normalised conversion.
-            "lateral_scale": 3.0,
-            # Look-ahead bumper: sweep the direction the command points at and
-            # brake before contact. Everything else in the stack is either blind
-            # (RPP's use_collision_detection cannot be enabled, the body already
-            # sits inside the lethal+inscribed band of a 1 m corridor) or
-            # last-moment (RadarStopZone is hull + 5 cm, so the first reaction
-            # is the impact). Only lethal cells count, so the 253 band along a
-            # corridor does not pin the base in place.
-            "bumper_enabled": True,
-            "bumper_costmap_topic": "/local_costmap/costmap",
-            "bumper_stop_m": 0.28,
-            "bumper_slow_m": 0.90,
-            "bumper_half_width_m": 0.32,
-            "bumper_blocked_cost": 100,
+        "patrol_guard": guarded,
+        "patrol_snapshot": map_yaml.parent.name if guarded else "",
+        "enable_motion": motion,
+        "shutdown_mode": int(arg('shutdown_mode')),
+        "input_topic": "/cmd_vel",
+        "use_sim_time": _as_bool(context, "use_sim_time"),
+        "esdf_recovery_enabled": use_esdf,
+        "esdf_recovery_lease_topic": "/nav/esdf_recovery_lease",
+        "power_service": "set_ctrl_src",
+        "command_timeout_sec": 0.25,
+        "escape_topic": "/escape_cmd_vel",
+        "linear_scale": float(
+            LaunchConfiguration("linear_scale").perform(context)
+        ),
+        # Sideways speed gets the same m/s -> normalised conversion.
+        "lateral_scale": 3.0,
+        # Look-ahead bumper: sweep the direction the command points at and
+        # brake before contact. Everything else in the stack is either blind
+        # (RPP's use_collision_detection cannot be enabled, the body already
+        # sits inside the lethal+inscribed band of a 1 m corridor) or
+        # last-moment (RadarStopZone is hull + 5 cm, so the first reaction
+        # is the impact). Only lethal cells count, so the 253 band along a
+        # corridor does not pin the base in place.
+        "bumper_enabled": True,
+        "bumper_costmap_topic": "/local_costmap/costmap",
+        "bumper_stop_m": 0.28,
+        "bumper_slow_m": 0.90,
+        "bumper_half_width_m": 0.32,
+        "bumper_blocked_cost": 100,
     }
-    # Native Nav2 action names stay unchanged; guard observes status only.
+    # Keep native Nav2 action names. The guard cancels unauthorized goals by UUID.
     backend_config = dict(sn=robot_sn, backend=chassis_backend, motion=motion,
+                          fallback=_as_bool(context, 'sdk_serial_fallback'),
                           timeout=float(arg('sdk_startup_timeout')),
                           rate=float(arg('feedback_bridge_rate')), teleop=arg('teleop_domain_id'),
                           serial=serial_params, relay=relay_params)
@@ -1273,62 +1247,45 @@ def _launch_setup(context):
             "use_sim_time": use_sim_time,
         }.items(),
     )
-    external = discover(robot_sn, arg('teleop_domain_id'))
-    rmw = middleware_for(robot_sn)
-    nav_id, release = reserve(robot_sn, arg('nav_domain_id'), external, rmw=rmw)
+    bridged = chassis_backend in ('sdk', 'none')
+    external = discover(robot_sn, arg('teleop_domain_id')) if bridged else None
+    rmw = os.environ.get('RMW_IMPLEMENTATION') or 'rmw_fastrtps_cpp'
+    if bridged and arg('teleop_domain_id') == 'auto':
+        rmw = middleware_for(robot_sn)
+    start_patrol = _as_bool(context, 'start_bw_bt')
+    server = external if external is not None else 0
+    if start_patrol and arg('bw_bt_server_domain_id') != 'auto':
+        server = domain(arg('bw_bt_server_domain_id'))
+    wanted = arg('nav_domain_id')
+    if wanted == 'default':
+        wanted = 'auto' if bridged else (os.environ.get('ROS_DOMAIN_ID') or '0')
+        if start_patrol and not bridged and int(wanted) == server:
+            wanted = 'auto'
+    nav_id, release = reserve(robot_sn, wanted, external, rmw=rmw,
+                              excluded={server} if start_patrol else set())
     atexit.register(release)
-    # bw_bt patrol supervisor: same navigation domain as this launch. Its
-    # command/status server domain defaults to the external domain the bridge
-    # uses (teleop/task side), unless explicitly overridden.
-    bw_bt_launch = []
-    try:
-        bw_bt_share = get_package_share_directory('bw_bt')
-        bw_bt_source = Path(bw_bt_share) / 'config' / 'bw_bt.yaml'
-        bw_bt_cfg = yaml.safe_load(bw_bt_source.read_text(encoding='utf-8'))
-        if not isinstance(bw_bt_cfg, dict):
-            raise ValueError(f'{bw_bt_source} 顶层必须是 YAML 映射')
-        server_arg = arg('bw_bt_server_domain_id').strip()
-        if server_arg.lower() == 'auto':
-            bw_bt_server = int(external) if external is not None else 0
-        else:
-            bw_bt_server = int(server_arg)
-        names = {'patrol_a': arg('bw_bt_patrol_a'),
-                 'patrol_b': arg('bw_bt_patrol_b'),
-                 'standby': arg('bw_bt_standby')}
-        points = _load_bw_bt_points(arg('bw_bt_points_file'), names)
-        bw_bt_cfg['nav_domain_id'] = int(nav_id)
-        bw_bt_cfg['server_domain_id'] = bw_bt_server
-        bw_bt_cfg['execution_actions'] = (
-            ['/compute_path_to_pose', '/compute_path_through_poses', '/smooth_path', '/follow_path', '/wait', '/esdf_forward_recovery']
-            if use_esdf else
-            ['/compute_path_to_pose', '/compute_path_through_poses', '/smooth_path', '/follow_path', '/backup', '/spin', '/wait', '/drive_on_heading']
-        )
-        for key in ('patrol_a', 'patrol_b', 'standby'):
-            bw_bt_cfg[key] = points.get(key)
-        if not str(bw_bt_cfg.get('robot_sn', '')).strip():
-            bw_bt_cfg['robot_sn'] = robot_sn
-        if bw_bt_server == int(nav_id):
-            raise ValueError(f'bw_bt 服务域 {bw_bt_server} 与导航域 {nav_id} 相同')
+    patrol_actions = []
+    if start_patrol:
+        share = Path(get_package_share_directory('bw_bt'))
+        names = {key: arg('bw_bt_' + key) for key in ('patrol_a', 'patrol_b', 'standby')}
+        config = build_patrol_config(
+            share / 'config/bw_bt.yaml', nav_source, robot_sn, nav_id, server,
+            arg('bw_bt_points_file'), names, get_logger('bw_bt'))
+        config['use_sim_time'] = _as_bool(context, 'use_sim_time')
         with tempfile.NamedTemporaryFile(mode='w', prefix='bw_bt_', suffix='.yaml',
                                          delete=False, encoding='utf-8') as stream:
-            yaml.safe_dump(bw_bt_cfg, stream, sort_keys=False, allow_unicode=True)
-            bw_bt_config_path = Path(stream.name)
-        atexit.register(bw_bt_config_path.unlink, missing_ok=True)
-        get_logger('bw_bt').info(
-            f'bw_bt: nav_domain={nav_id}, server_domain={bw_bt_server}, '
-            f'patrol_a={names["patrol_a"]}->{bw_bt_cfg["patrol_a"]}, '
-            f'patrol_b={names["patrol_b"]}->{bw_bt_cfg["patrol_b"]}, '
-            f'standby={names["standby"]}->{bw_bt_cfg["standby"]}')
-        bw_bt_launch = [IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(os.path.join(bw_bt_share, 'launch', 'bw_bt.launch.py')),
-            launch_arguments={'config': str(bw_bt_config_path)}.items(),
-        )]
-    except Exception as exc:
-        get_logger('bw_bt').error(f'bw_bt 未启动：{exc}')
+            atexit.register(Path(stream.name).unlink, missing_ok=True)
+            yaml.safe_dump(config, stream, sort_keys=False, allow_unicode=True)
+        patrol_actions = [GroupAction(actions=[IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(share / 'launch/bw_bt.launch.py')),
+            launch_arguments={'config': stream.name}.items(),
+        )])]
+        get_logger('bw_bt').info(f'Patrol nav={nav_id}, server={server}, actions={config["execution_actions"]}')
     return [
-        SetEnvironmentVariable('ROS_DOMAIN_ID', str(nav_id)),
-        SetEnvironmentVariable('RMW_IMPLEMENTATION', rmw),
-        LogInfo(msg=f'{robot_sn} navigation domain={nav_id}, external={external}, RMW={rmw}, backend={chassis_backend}, motion={motion}'),
+        SetEnvironmentVariable("ROS_DOMAIN_ID", str(nav_id)),
+        SetEnvironmentVariable("RMW_IMPLEMENTATION", rmw),
+        LogInfo(msg=f'{robot_sn} navigation domain={nav_id}, external={external}, RMW={rmw}, '
+                    f'backend={chassis_backend}, motion={motion}'),
         planning_zones,
         livox_driver,
         body_to_base,
@@ -1339,7 +1296,7 @@ def _launch_setup(context):
         planar_odom,
         *([guard] if chassis_backend != 'none' else []),
         backend_manager,
-        *bw_bt_launch,
+        *patrol_actions,
         # Do not let independent escape commands bypass MINCO's limits/checks.
         *([] if use_minco else [escape_node]),
         navigation_startup_handler,
@@ -1448,6 +1405,7 @@ def generate_launch_description():
             "start_pose_points_file",
             default_value=str(workspace / "maps/points.json"),
         ),
+        DeclareLaunchArgument("start_bw_bt", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument(
             "bw_bt_points_file",
             default_value=str(workspace / "maps/points.json"),
@@ -1472,18 +1430,16 @@ def generate_launch_description():
                 "still waits for the startup gate either way."
             ),
         ),
-        DeclareLaunchArgument('start_serial', default_value='false', description='Legacy: only used by chassis_backend:=auto'),
-        DeclareLaunchArgument('chassis_backend', default_value='sdk', choices=['sdk','serial','none','auto'],
+        DeclareLaunchArgument('chassis_backend', default_value='sdk', choices=['sdk','serial','none','auto','external'],
                               description='SDK with initial feedback fallback, standalone serial, or external management (none)'),
         DeclareLaunchArgument('nav_domain_id', default_value='auto'),
-        DeclareLaunchArgument('teleop_domain_id', default_value='auto'),
-        DeclareLaunchArgument('shutdown_mode', default_value='0', choices=['0','1'],
-                              description='0: power off and release; 1: stop without requesting power off or release'),
-        DeclareLaunchArgument('sdk_startup_timeout', default_value='30.0'),
-        DeclareLaunchArgument('feedback_bridge_rate', default_value='0.0'),
-        DeclareLaunchArgument('foxglove_address', default_value='0.0.0.0',
-                              description='Navigation Foxglove bind address; use 127.0.0.1 for local access only.'),
-        DeclareLaunchArgument('foxglove_port', default_value='8766'),
+        DeclareLaunchArgument("teleop_domain_id", default_value="auto"),
+        DeclareLaunchArgument("shutdown_mode", default_value="0", choices=["0", "1"]),
+        DeclareLaunchArgument("sdk_startup_timeout", default_value="30.0"),
+        DeclareLaunchArgument("sdk_serial_fallback", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("feedback_bridge_rate", default_value="0.0"),
+        DeclareLaunchArgument('start_serial', default_value='false', description='Legacy: only used by chassis_backend:=auto'),
+        DeclareLaunchArgument("patrol_guard", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("enable_motion", default_value="false"),
         # The chassis turns linear.x into roughly a third of that in metres per
         # second: 0.30 in -> 0.097 m/s out, 0.50 in -> 0.171 m/s out, the same
@@ -1494,8 +1450,12 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],
-            description="Start Foxglove Bridge on foxglove_address:foxglove_port instead of RViz.",
+            description="Start Foxglove Bridge instead of RViz.",
         ),
+        DeclareLaunchArgument("foxglove_light", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument('foxglove_address', default_value='0.0.0.0',
+                              description='Navigation Foxglove bind address; use 127.0.0.1 for local access only.'),
+        DeclareLaunchArgument('foxglove_port', default_value='8766'),
         DeclareLaunchArgument("use_robot_model", default_value="true"),
         DeclareLaunchArgument("robot_urdf", default_value=""),
         DeclareLaunchArgument(

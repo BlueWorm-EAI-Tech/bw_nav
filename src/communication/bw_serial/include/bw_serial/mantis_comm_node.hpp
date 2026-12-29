@@ -124,8 +124,9 @@ private:
 
     // ros configuration
     rclcpp::Service<bw_serial::srv::SetCtrlSrc>::SharedPtr teleop_flag_server_;
-    std::shared_ptr<drivers::serial_driver::SerialDriver> serial_driver_;
+    // Members are destroyed in reverse order. The port needs its IO context during close.
     std::shared_ptr<drivers::common::IoContext> io_context_;
+    std::shared_ptr<drivers::serial_driver::SerialDriver> serial_driver_;
     rclcpp::TimerBase::SharedPtr transmit_timer_;
     // 发送定时器单独的回调组：配合 MultiThreadedExecutor，让 500Hz 串口发送
     // 不被其它订阅回调(smooth 500Hz、反馈解析等)在单线程里饿死，消除发送抖动

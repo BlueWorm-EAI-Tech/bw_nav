@@ -102,7 +102,7 @@ class Editor:
         toolbar = ttk.Frame(root, padding=(10, 8))
         toolbar.pack(fill='x')
         actions = [('打开地图', self.open), ('＋ 区域', self.new), ('↶', self.undo),
-                   ('闭合', self.finish), ('适应窗口', self.fit)]
+                   ('生成虚拟墙', self.wall), ('闭合', self.finish), ('适应窗口', self.fit)]
         for label, command in actions:
             ttk.Button(toolbar, text=label, command=command, width=10).pack(side='left', padx=(0, 4))
         self.submit = ttk.Button(toolbar, text='提交修改', command=self.save_online)
@@ -346,6 +346,26 @@ class Editor:
         self.sync_online()
         self.controls()
         self.draw()
+
+    def wall(self):
+        """Buffer an open polyline into the same persisted mask used by polygons."""
+        if self.points is None or len(self.points) < 2:
+            return self.error(ValueError('请先新增区域并点选至少两个墙端点'))
+        from shapely.geometry import LineString
+        width = simpledialog.askfloat('虚拟墙', '墙宽（米）', initialvalue=.10,
+                                      minvalue=.05, maxvalue=2., parent=self.root)
+        if width is None:
+            return
+        shape = LineString(self.points).buffer(width / 2, cap_style=3, join_style=2)
+        try:
+            if shape.is_empty or shape.geom_type != 'Polygon' or shape.interiors:
+                raise ValueError('虚拟墙不能形成封闭环或自交，请分段绘制')
+            zone = Zone(uuid.uuid4().hex, f'虚拟墙 {len(self.zones)+1}', True,
+                        tuple(shape.exterior.coords[:-1])).normalized(self.store.spec)
+        except ValueError as error:
+            return self.error(error)
+        self.selected, self.points = zone.id, None
+        self.edit([*self.zones, zone])
 
     def finish(self):
         if self.points is None:

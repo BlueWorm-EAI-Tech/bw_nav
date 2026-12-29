@@ -348,7 +348,9 @@ public:
     dock_speed_ = parameter(node, prefix + "terminal_speed", 0.10);
     dock_timeout_ = parameter(node, prefix + "terminal_timeout", 15.0);
     dock_radius_ = parameter(node, prefix + "terminal_radius", TerminalControl::radius_m);
-    dock_enter_radius_ = parameter(node, prefix + "terminal_enter_radius", 0.20);
+    // Legacy configurations can specify a single radius smaller than 0.20 m.
+    dock_enter_radius_ = parameter(
+      node, prefix + "terminal_enter_radius", std::min(0.20, dock_radius_));
     if (dock_radius_ > TerminalControl::radius_m) {
       throw PlannerException("MINCO terminal_radius cannot exceed 0.40 m");
     }
@@ -610,8 +612,9 @@ public:
           prefix_end = true;
           braking = true;
         } else {
-          if (progress_ >= trajectory_->duration() && distance > dock_radius_) {
-            reject("trajectory ended outside terminal radius; replan required");
+          // Until dock entry, an exhausted trajectory must still trigger a replan.
+          if (progress_ >= trajectory_->duration() && distance > dock_enter_radius_) {
+            reject("trajectory ended outside terminal entry radius; replan required");
           }
           const Control2 u = mpc_->solve(state, reference, Control2(previous_.x(), previous_.z()));
           candidate.x() = u.x();
@@ -1352,7 +1355,8 @@ private:
   static constexpr int horizon_ = 12;
   double pending_timeout_{}, rearm_timeout_{}, pose_timeout_{}, transform_timeout_{};
   double vmax_{}, wmax_{}, amax_{}, awmax_{}, tracking_limit_{}, collision_horizon_{};
-  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, dock_enter_radius_{}, frequency_{}, dt_{}, fit_ms_{};
+  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, dock_enter_radius_{};
+  double frequency_{}, dt_{}, fit_ms_{};
   double progress_{}, dock_elapsed_{}, speed_limit_{nav2_costmap_2d::NO_SPEED_LIMIT};
 };
 }  // namespace bw_minco_navigation

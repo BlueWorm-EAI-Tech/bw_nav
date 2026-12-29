@@ -1,0 +1,18 @@
+# 多点巡检使用守护导航服务和经确认的地图快照。
+map_root: ~/.local/state/bw-task-agent/maps
+# Nav2 action 和 TF 所在域；主导航工作区示例为 42。
+nav_domain_id: 42
+# 容器中未设置 ROS_DOMAIN_ID 时使用默认域 0；控制订阅和状态发布都在此域。
+server_domain_id: 0
+# 默认由 launch 调用 bw_utils.sn_utils.get_robot_sn()；测试可显式覆盖。
+robot_sn: ''
+navigate_action: /navigate_to_pose
+
+robot_base_frame: base_footprint
+map_topic: /map
+diagnostics_topic: /alignment_status
+# 实际地图上的 [x (m), y (m), yaw (rad)]；未配置的目标不会发送。
+standby: null
+# 与 Nav2 goal checker 的到达阈值一致，用于确认各目标点已到达。
+standby_xy_tolerance: 0.10
+standby_yaw_tolerance: 0.20

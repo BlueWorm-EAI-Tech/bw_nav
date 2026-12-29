@@ -91,6 +91,8 @@ class Store:
 
     def mutate(self, operation, map_id, revision, *, zone=None, zone_id='', zones=(),
                enabled=False, before_commit=lambda _: None):
+        if operation != 'reload' and (self.spec.path.parent/'source-manifest.json').is_file():
+            raise ZoneError('INVALID_ARGUMENT', '已发布快照只读，请编辑原始地图并发布新版本')
         if map_id != self.spec.id:
             raise ZoneError('MAP_MISMATCH', 'Selected map does not match server map')
         if revision != self.snapshot.revision:

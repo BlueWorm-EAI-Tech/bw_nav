@@ -74,6 +74,7 @@ LIDAR_DRIVER_LAUNCH_FILES=(
 # 依赖清单（适配 src/ 五分类生产包及其运行依赖）
 # ----------------------------------------------------------------------------
 BASE_APT=(
+  psmisc
   build-essential cmake git curl wget unzip pkg-config ca-certificates lsb-release util-linux
   iproute2 iputils-arping
   python3-pip python3-dev python3-setuptools python3-wheel python3-colcon-common-extensions
@@ -107,6 +108,7 @@ declare -A PY_PIP_NAME=(
 )
 
 BUILD_PACKAGES=(
+  bw_nav_domain_bridge
   bw_interface bw_utils bw_bringup bw_serial fast_lio fastlio_lc_pgo ndt_omp_ros2
   lidar_localization_ros2 livox_ros_driver2 bw_planning_zones bw_fastlio_nav2 bw_std_description
   bw_pro_description bw_minco_navigation esdf_rogmap robot_self_filter bw_bt
@@ -476,7 +478,7 @@ apt_install() {
   local -a pkgs=("$@")
   (( ${#pkgs[@]} )) || return 0
   if $DRY_RUN; then
-    act "[dry-run] sudo apt-get install -y ${pkgs[*]}"
+    act "[dry-run] sudo apt-get -o DPkg::Lock::Timeout=600 install -y ${pkgs[*]}"
     return 0
   fi
   ensure_sudo
@@ -791,11 +793,6 @@ run_build() {
     BUILD_RESULT="未执行（包发现失败）"
     ERRORS+=("colcon list 失败")
     return 0
-  fi
-  # 离线设备的域桥依赖随工作空间迁移，不能遗漏该设备已有的桥接功能。
-  if [[ -d "$WS/.nav-deps/root/opt/ros/humble/share/domain_bridge" ]] ||
-      ros2 pkg prefix domain_bridge >/dev/null 2>&1; then
-    BUILD_PACKAGES+=(bw_nav_domain_bridge)
   fi
   for p in "${BUILD_PACKAGES[@]}"; do
     if [[ $'\n'"$discovered"$'\n' == *$'\n'"$p"$'\n'* ]]; then

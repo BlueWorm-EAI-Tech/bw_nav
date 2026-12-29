@@ -30,6 +30,12 @@ def atomic_json(path, value):
             os.chmod(temporary, 0o644)
             json.dump(value, stream, ensure_ascii=False); stream.flush(); os.fsync(stream.fileno())
         os.replace(temporary, path)
+        if os.name == 'posix':
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
     finally:
         if os.path.exists(temporary): os.unlink(temporary)
 

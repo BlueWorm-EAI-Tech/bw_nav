@@ -1,4 +1,5 @@
 """Navigation domain leases; no ROS graph or hardware operations on import."""
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
@@ -57,7 +58,7 @@ def middleware_for(sn):
     return rmw
 
 
-def discover(sn, value, nav=None):
+def discover(sn, value):
     if value != 'auto':
         return domain(value)
     owners = local_domains(sn)[1]
@@ -66,34 +67,53 @@ def discover(sn, value, nav=None):
     return next(iter(owners), None)
 
 
-def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp'):
+def lock_session(root=None):
     root = root or Path.home()/'.ros/bw_nav'
     root.mkdir(parents=True, exist_ok=True)
-    used, owners = local_domains(sn)
-    used.update(occupied_ports())
-    used.update(owners)
-    used.update((0, remote))
+    lock = (root/'navigation.lock').open('a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock.close()
+        raise RuntimeError('Another navigation or mapping session is active') from exc
+    return lock
+
+
+def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp', excluded=()):
+    root = root or Path.home()/'.ros/bw_nav'
+    root.mkdir(parents=True, exist_ok=True)
+    if not sn or not sn.replace('_', 'a').isalnum() or sn[0].isdigit():
+        raise ValueError('Invalid robot namespace')
+    if not rmw or not rmw.replace('_', 'a').isalnum():
+        raise ValueError('Invalid RMW name')
+    # Protect the single per-user nav_env.sh and exclude mapping across DDS domains.
+    used = {0, remote}
+    if wanted == 'auto':
+        active, owners = local_domains(sn)
+        used.update(occupied_ports())
+        used.update(active | owners)
     choices = list(range(1, 102)) if wanted == 'auto' else [domain(wanted)]
     secrets.SystemRandom().shuffle(choices)
     for n in choices:
-        if n == remote or n in owners or (wanted == 'auto' and n in used):
+        if n == remote or n in excluded or (wanted == 'auto' and n in used):
             continue
-        lock = (root/f'domain-{n}.lock').open('a')
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-            continue
-        env = root/'nav_env.sh'
-        tmp = root/f'.env-{os.getpid()}'
-        tmp.write_text(f'# {sn} launch pid={os.getpid()}\nexport ROS_DOMAIN_ID={n}\n'
-                       f'export RMW_IMPLEMENTATION={rmw}\n')
-        tmp.replace(env)
-        def release(*_):
-            if lock.closed:
-                return
-            if env.exists() and f'pid={os.getpid()}\n' in env.read_text():
-                env.unlink(missing_ok=True)
-            lock.close()
-        return n, release
+        with ExitStack() as resources:
+            resources.enter_context(lock_session(root))
+            lock = resources.enter_context((root/f'domain-{n}.lock').open('a'))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            env = root/'nav_env.sh'
+            tmp = root/f'.env-{os.getpid()}'
+            try:
+                tmp.write_text(f'# {sn} launch pid={os.getpid()}\n'
+                               f'[ -d /proc/{os.getpid()} ] || return 0\n'
+                               f'export ROS_DOMAIN_ID={n}\n'
+                               f'export RMW_IMPLEMENTATION={rmw}\n')
+                tmp.replace(env)
+            finally:
+                tmp.unlink(missing_ok=True)
+            resources.callback(env.unlink, missing_ok=True)
+            return n, resources.pop_all().close
     raise RuntimeError('Navigation domain unavailable or collides with robot domain')

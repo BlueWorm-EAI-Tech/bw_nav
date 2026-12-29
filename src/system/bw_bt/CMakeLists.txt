@@ -29,6 +29,8 @@ target_link_libraries(bw_bt_node nlohmann_json::nlohmann_json)
 install(TARGETS bw_bt_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY config behavior_trees DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/publish_map_snapshot.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/patrol_host.py scripts/publish_map_snapshot.py DESTINATION lib/${PROJECT_NAME})
+
+install(FILES scripts/patrol_maps.py scripts/route_engine.py DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

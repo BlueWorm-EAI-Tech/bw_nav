@@ -1810,6 +1810,13 @@ namespace bw_serial
         const std::shared_ptr<bw_serial::srv::SetCtrlSrc::Response> response)
     {
         std::lock_guard<std::mutex> cmd_lock(this->command_mutex_);
+        response->request_id = request->request_id;
+        // Standalone serial has no SDK arbiter. Never apply a routed request
+        // (including an epoch negotiation) on the legacy value-only path.
+        if (!request->source.empty() || request->control_epoch != 0) {
+            response->message = "SDK authority requires the teleoperation router";
+            return;
+        }
         const bool was_lower_body_powered = this->is_lower_body_powered();
         // 直接透传上电信号值，由调用方根据协议版本决定传入正确的值
         this->mantis_command_.ctrl_src_flag = request->value;
