@@ -7,6 +7,8 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -105,6 +107,73 @@ MODEL = """<robot name="base">
 <link name="arm"><collision><geometry><box size="1 1 1"/></geometry></collision></link>
 <joint name="join" type="fixed"><parent link="base"/><child link="arm"/>
 <origin xyz="2 0 0"/></joint></robot>"""
+
+
+class MappingPreflight(unittest.TestCase):
+    def run_check(self, nodes, *, sn='BW_H5CH88T2', blocked=True):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(ROOT / 'mapping.sh', root / 'mapping.sh')
+            (root / 'install').mkdir()
+            # Never launch ROS, even if a regression allows the preflight to pass.
+            (root / 'install/setup.bash').write_bytes(b'''
+flock() { return 0; }
+timeout() { shift; "$@"; }
+python3() { [[ -n "$TEST_SN" ]] && echo "$TEST_SN"; }
+mktemp() { return 87; }  # Stop immediately after a successful preflight.
+ros2() {
+    [[ "$*" == "node list --no-daemon --spin-time 2" ]] || exit 99
+    echo "$TEST_NODES"
+}
+''')
+            env = dict(os.environ, HOME=root.as_posix(), ROS_DOMAIN_ID='42', TEST_NODES=nodes, TEST_SN=sn)
+            bash = shutil.which('bash') or 'C:/Program Files/Git/bin/bash.exe'
+            result = subprocess.run([bash, 'mapping.sh', '--web'], cwd=root, env=env,
+                                    capture_output=True, encoding='utf-8', timeout=10)
+            self.assertEqual(result.returncode, 1 if blocked else 87, result.stderr)
+            self.assertFalse(any((root / 'maps/runs').iterdir()))
+            if not blocked:
+                self.assertNotIn('建图失败：', result.stderr)
+                return
+            error, = [line for line in result.stderr.splitlines() if line.startswith('建图失败：')]
+            self.assertLessEqual(len(error), 300)
+            return error, result.stderr
+
+    def test_foreign_robot_nodes_do_not_block_mapping(self):
+        self.run_check('/BW_XXXXXXXX/map_server\n/BW_A1234567/nav/controller_server\n'
+                       '/BW_A1234567/bt_navigator', blocked=False)
+
+    def test_mixed_nodes_keep_local_and_unattributed_conflicts(self):
+        protected = ['/map_server', '/BW_H5CH88T2/controller_server', '/BW_H5CH88T2/nav/bt_navigator',
+                     '/nav/laser_mapping', '/BW_SHORT/laserPGO', '/BW_A12345678/pgo_node',
+                     '/nav/BW_A1234567/global_localization_node']
+        error, log = self.run_check('\n'.join(['/BW_A1234567/map_server', *protected]))
+        self.assertIn('本机 SN=BW_H5CH88T2', error)
+        self.assertNotIn('/BW_A1234567/map_server', log)
+        for node in protected:
+            self.assertIn(node, log)
+
+    def test_unavailable_or_invalid_local_sn_keeps_all_conflicts(self):
+        for sn in ('', 'invalid'):
+            with self.subTest(sn=sn):
+                error, _ = self.run_check('/BW_A1234567/map_server', sn=sn)
+                self.assertIn('本机 SN=未知', error)
+                self.assertIn('/BW_A1234567/map_server', error)
+
+    def test_reports_only_matching_full_names(self):
+        error, _ = self.run_check('/other/map_server\n/laserPGO\n/map_server_helper\n/arm_controller')
+        for value in ('扫描前', 'ROS_DOMAIN_ID=42', '/other/map_server', '/laserPGO'):
+            self.assertIn(value, error)
+        self.assertNotIn('map_server_helper', error)
+        self.assertNotIn('arm_controller', error)
+
+    def test_long_conflict_list_is_preserved_in_service_log(self):
+        nodes = [f'/robot_{i}/controller_server' for i in range(20)]
+        error, log = self.run_check('\n'.join(nodes))
+        self.assertIn(nodes[0], error)
+        self.assertIn('日志', error)
+        for node in nodes:
+            self.assertIn(node, log)
 
 
 class Integration(unittest.TestCase):

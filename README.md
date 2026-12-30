@@ -109,6 +109,10 @@ test -S ~/bw_nav/maps/.mapping.sock
 
 该服务只负责本机建图。任务代理需要看到同一份 `~/bw_nav/maps` 父目录，容器可只读挂载，使用相同 UID 连接 `.mapping.sock`。只挂载 `pgm_v2` 不可用。服务默认环境不读取交互式终端配置，需要的 ROS 网络参数请写入用户服务。更新服务文件后重新复制、执行 daemon-reload 并重启该服务。
 
+扫描前和确认保存前，服务通过 `bw_utils.get_robot_sn()` 读取本机 SN，检查同一 ROS 域内的导航与建图节点。只有顶层命名空间符合 `BW_` 加 8 位大写字母或数字、且与本机 SN 不同的节点才会被排除。例如本机为 `BW_H5CH88T2` 时，`/BW_A1234567/map_server` 不会阻止建图，`/BW_H5CH88T2/map_server`、`/map_server` 和 `/nav/map_server` 仍会触发保护。无法确认本机 SN 时，检查同域全部节点。
+
+若发现冲突，网页会显示检查阶段、`ROS_DOMAIN_ID`、本机 SN 和命中的节点全名。列表较长时，用 `journalctl --user -u bw-map-build.service -n 50 --no-pager` 查看完整列表和时间。
+
 在 Skynet 的「巡检地图」选择设备，点「构建地图」。确认停稳并停止巡检与导航后启动扫描，收到首帧后人工遥控。停车后点击「已停车，结束扫描」。对比 PNG 并选择放弃或确认保存。确认前新图仅在 `maps/runs/` 内，预览超时、未确认即断开代理或建图失败均不会主动发布。确认后替换本地目录，点「获取地图」才发布到 Skynet。点位及旧禁行区需按新图复核，不自动重启导航。检查日志用 `journalctl --user -u bw-map-build.service`。定期清理不需要的扫描和备份目录。
 
 #### 导出建图预览图

@@ -97,14 +97,35 @@ flock -n 9 || fail "当前工作空间已有建图脚本在运行"
 
 # 只在宿主服务模式检查同域冲突，不自动停止导航或接管底盘。
 check_idle() {
-    local nodes
-    nodes=$(timeout 12 ros2 node list --no-daemon --spin-time 2) || fail "无法确认 ROS 节点状态"
-    if grep -Eq '/(laser_mapping|global_localization_node|map_server|controller_server|bt_navigator|laserPGO|pgo_node)$' <<<"$nodes"; then
-        fail "检测到导航或建图节点，请先停止导航和其他建图任务"
+    local stage=$1 domain=${ROS_DOMAIN_ID:-0} nodes node sn conflicts=''
+    nodes=$(timeout 12 ros2 node list --no-daemon --spin-time 2) ||
+        fail "${stage}无法确认 ROS 节点状态（ROS_DOMAIN_ID=$domain）"
+    if ! sn=$(python3 -c 'from bw_utils import get_robot_sn; print(get_robot_sn())') ||
+        [[ ! $sn =~ ^BW_[A-Z0-9]{8}$ ]]; then
+        sn=''
+        echo "警告：无法确认本机 SN，按同域全部节点检查冲突。" >&2
+    fi
+    while IFS= read -r node; do
+        [[ $node =~ /(laser_mapping|global_localization_node|map_server|controller_server|bt_navigator|laserPGO|pgo_node)$ ]] || continue
+        # 只跳过顶层命名空间明确属于其他机器人的节点。无前缀和未知前缀仍需保护。
+        if [[ -n $sn && $node =~ ^/BW_[A-Z0-9]{8}/ && $node != "/$sn/"* ]]; then
+            continue
+        fi
+        conflicts+="${conflicts:+, }$node"
+    done <<<"$nodes"
+    if [[ -n $conflicts ]]; then
+        local context="ROS_DOMAIN_ID=$domain，本机 SN=${sn:-未知}"
+        # 宿主服务只回传一行、最多 300 个字符，长列表完整保留在服务日志。
+        if (( ${#conflicts} > 200 )); then
+            printf '%s冲突节点（%s）：%s\n' "$stage" "$context" "$conflicts" >&2
+            local summary=${conflicts:0:200}
+            conflicts="${summary%, *}…（完整列表见建图服务日志）"
+        fi
+        fail "${stage}检测到导航或建图节点（$context）：$conflicts。请先停止导航和其他建图任务"
     fi
 }
 if [[ $web == true ]]; then
-    check_idle
+    check_idle "扫描前"
 fi
 
 if [[ $preview_only == true ]]; then
@@ -239,7 +260,7 @@ if [[ $web == true ]]; then
     [[ -s $grids/map_preview.png ]] || fail "缺少预览图"
     echo "BW_MAP preview $grids/map_preview.png"
     IFS= read -r -t 900 answer && [[ $answer == confirm ]] || fail "未确认地图，保留原图"
-    check_idle
+    check_idle "保存前"
 fi
 
 # 同一文件系统内移动目录。切换期间避免 Ctrl+C 留下新旧混用的地图。
