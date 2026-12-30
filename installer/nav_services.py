@@ -12,12 +12,12 @@ HOST = 'bw-patrol-host.service'
 NAV = 'bw-patrol-navigation.service'
 UNITS = (HOST, NAV)
 MENU = {
-    '1': ('nav-check', '检查导航安装和用户服务'),
-    '2': ('autostart-status', '查看运行和开机自启状态'),
-    '3': ('nav-nodes', '查看控制域和导航域节点'),
-    '4': ('nav-logs', '查看本次开机的服务日志'),
-    '10': ('autostart-enable', '添加导航管理服务开机自启'),
-    '11': ('autostart-disable', '移除导航管理服务开机自启'),
+    '1': ('nav-check', '检查安装'),
+    '2': ('autostart-status', '服务状态'),
+    '3': ('nav-nodes', '双域节点'),
+    '4': ('nav-logs', '服务日志'),
+    '10': ('autostart-enable', '添加自启'),
+    '11': ('autostart-disable', '移除自启'),
 }
 
 
