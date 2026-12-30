@@ -26,6 +26,17 @@ def restart():
                    check=True, timeout=45)
 
 
+def stop_navigation():
+    subprocess.run(['/usr/bin/systemctl', '--user', 'stop', 'bw-patrol-navigation.service'],
+                   check=True, timeout=45)
+
+
+def navigation_off():
+    result = subprocess.run(['/usr/bin/systemctl', '--user', 'show', 'bw-patrol-navigation.service',
+                             '-p', 'ActiveState', '--value'], capture_output=True, text=True, timeout=4)
+    return result.returncode == 0 and result.stdout.strip() in ('inactive', 'failed')
+
+
 def verify(root, request):
     folder = root / 'downloads' / 'releases' / str(UUID(request['version_uid']))
     if folder.resolve() != folder or (folder/'native').is_symlink():
@@ -49,10 +60,11 @@ def verify(root, request):
 
 
 class MapSwitch:
-    def __init__(self, root, start=restart):
+    def __init__(self, root, start=restart, stop=stop_navigation):
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.start = start
+        self.stop = stop
         self.journal = self.root/'switch.json'
         self.active = self.root/'navigation.json'
 
@@ -71,7 +83,7 @@ class MapSwitch:
                 raise ValueError('快照文件损坏')
         return data
 
-    def select(self, record):
+    def select(self, record, *, launch=True):
         self.manifest(record)
         target = self.root/'snapshots'/'releases'/record['snapshot_id']
         tmp = self.root/'.navigation-next'
@@ -84,7 +96,8 @@ class MapSwitch:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-        self.start()
+        if launch:
+            self.start()
 
     def commit(self, record):
         pointer = dict(protocol=1, snapshot_id=record['snapshot_id'])
@@ -95,18 +108,52 @@ class MapSwitch:
 
     def recover(self, ready):
         previous = read(self.journal)
+        if previous.get('was_stopped'):
+            self.stop()
+            record = previous['record']
+            self.select(record, launch=False)
+            self.commit(record)
+            return record
+        if previous.get('first_install'):
+            # No known-good selector exists yet. Never promote an interrupted candidate.
+            self.stop()
+            link = self.root/'navigation'
+            if link.is_symlink():
+                link.unlink()
+            for name, pointer in previous['pointers'].items():
+                if name not in ('current.json', 'active.json'):
+                    raise ValueError('首次启用恢复记录无效')
+                path = self.root/'snapshots'/name
+                if pointer is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_json(path, pointer)
+            self.active.unlink(missing_ok=True)
+            self.journal.unlink()
+            return None
         self.select(previous)
         if not ready(previous):
             raise RuntimeError('旧地图恢复未确认，保持闭锁')
         self.commit(previous)
         return previous
 
-    def install(self, request, ready, permitted):
+    def install(self, request, ready, permitted, *, was_stopped=False):
         if self.journal.exists() or not permitted():
             raise ValueError('切换条件不满足')
-        previous = read(self.active)
-        self.manifest(previous)
-        atomic_json(self.journal, previous)
+        if self.active.exists():
+            previous = read(self.active)
+            self.manifest(previous)
+        else:
+            link = self.root/'navigation'
+            if link.exists() or link.is_symlink():
+                raise ValueError('导航入口存在但缺少对应版本记录，请先核查旧配置')
+            pointers = {}
+            for name in ('current.json', 'active.json'):
+                path = self.root/'snapshots'/name
+                pointers[name] = read(path) if path.exists() else None
+            previous = dict(first_install=True, pointers=pointers)
+        recovery = dict(was_stopped=True, record=previous) if was_stopped and self.active.exists() else previous
+        atomic_json(self.journal, recovery)
         switched = False
         try:
             candidate = verify(self.root, request)
@@ -119,7 +166,7 @@ class MapSwitch:
             self.commit(candidate)
             return candidate
         except Exception:
-            if switched:
+            if switched or previous.get('first_install'):
                 self.recover(lambda record: ready(record, rollback=True))
             else:
                 self.commit(previous)

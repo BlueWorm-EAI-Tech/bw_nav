@@ -31,6 +31,6 @@ install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY config behavior_trees DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/patrol_host.py scripts/publish_map_snapshot.py DESTINATION lib/${PROJECT_NAME})
 
-install(FILES scripts/patrol_maps.py scripts/route_engine.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/patrol_maps.py scripts/route_engine.py scripts/navigation_health.py DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

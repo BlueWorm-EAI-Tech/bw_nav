@@ -46,6 +46,7 @@ def test_alignment_requires_complete_current_diagnostics():
 def test_goals_fenced_until_planned_and_stopped(tmp_path):
     mod=load_host()
     h=object.__new__(mod.Host)
+    h.paused=False
     h.record=tmp_path/'last.json'
     h.config={}
     h.active=dict(version_uid=str(uuid4()),snapshot_id='a'*64)
@@ -130,3 +131,108 @@ def test_external_cancel_does_not_retry_motion():
     host.planning = False
     host.done(result(NS(status=5)))
     host.route.stop.assert_called_once_with('failed', '导航目标被外部取消，请重新下发任务')
+
+
+def test_observation_can_locate_but_never_releases_motion(tmp_path):
+    mod=load_host()
+    h=object.__new__(mod.Host)
+    h.paused=False
+    now=time.monotonic()
+    h.active=dict(version_uid=str(uuid4()),snapshot_id='a'*64)
+    h.manifest=dict(h.active,geometry=dict(width=2,height=3,resolution=.05,origin=[0,0,0]),
+                    occupancy_digest='grid',mask_digest='mask')
+    h.grid=h.mask=NS(header=NS(frame_id='map'),info=NS(width=2,height=3,resolution=.05,
+        origin=NS(orientation=NS(w=1.),position=NS(x=0.,y=0.))))
+    h.digest,h.mask_digest='grid','mask'
+    h.loaded,h.loaded_time='a'*64,now
+    h.costmap,h.cost_time=h.grid,now
+    h.guard,h.guard_time=None,0.
+    h.odom=h.align=now
+    h.still_since=now-2
+    h.planner,h.action,h.limit,h.status,h.position=(Mock() for _ in range(5))
+    h.sample=lambda:(.05,.06,0.)
+    h.maps=NS(journal=tmp_path/'switch')
+    h.route=h.map_job=h.goal=None
+    h.pending=h.interrupted=False
+    h.seq=h.last_status=0
+    h.boot=str(uuid4())
+    h.tick()
+    assert json.loads(h.position.publish.call_args.args[0].data)['x']==.05
+    assert json.loads(h.status.publish.call_args.args[0].data)['stale']
+    assert json.loads(h.limit.publish.call_args.args[0].data)['speed']==0
+    assert not h.healthy(h.manifest)
+    h.guard,h.guard_time=h.loaded,now
+    assert h.healthy(h.manifest)
+    h.cost_time=now-3
+    assert not h.healthy(h.manifest)
+    h.cost_time=now
+    h.mask_digest='old'
+    assert not h.healthy(h.manifest)
+    h.last_status=0
+    h.tick()
+    assert json.loads(h.position.publish.call_args.args[0].data)['x'] is None
+    h.mask_digest='mask'
+    h.loaded_time=h.guard_time=now-3
+    assert mod.localization_issue(h,h.manifest,now)
+    h.loaded_time=now
+    h.align=now-2
+    assert mod.localization_issue(h,h.manifest,now)
+
+
+def test_cold_host_requires_standby_and_no_existing_navigation():
+    mod=load_host()
+    h=object.__new__(mod.Host)
+    h.paused=False
+    h.nav=Mock()
+    h.nav.count_publishers.return_value=0
+    h.route=h.goal=None
+    h.pending=False
+    with patch.object(mod,'navigation_off',return_value=True):
+        assert not h.can_start_cold({})
+        assert h.can_start_cold(dict(standby=True))
+        h.nav.count_publishers.return_value=1
+        assert not h.can_start_cold(dict(standby=True))
+
+
+def test_costmap_proves_each_forbidden_cell_is_blocked():
+    mod=load_host()
+    mask=bytes([0,100,100,0,100])
+    assert mod.zones_applied(mask, bytes([1,100,255,0,100]))
+    assert not mod.zones_applied(mask, bytes([1,100,0,0,100]))
+    assert not mod.zones_applied(mask, bytes([100]*4))
+
+
+def test_install_command_dedup_and_stop_bound_to_current_version(tmp_path):
+    mod=load_host()
+    h=object.__new__(mod.Host)
+    h.route=h.interrupted=h.active=h.map_job=h.last_reply=None
+    h.maps=NS(journal=tmp_path/'switch')
+    h.map_result,h.pool=Mock(),Mock()
+    h.stopped=lambda:False
+    h.can_start_cold=lambda req:True
+    h.paused=False
+    request=dict(command_uid=str(uuid4()),queue_id='q',identity_uid=str(uuid4()),version_uid=str(uuid4()),
+                 map_uid=str(uuid4()),version=3,sha256='b'*64,action='map.activate',protocol=1,expires_unix=time.time()+60)
+    def receive(**fields):
+        h.activate(NS(data=json.dumps(dict(request,**fields))))
+        return json.loads(h.map_result.publish.call_args.args[0].data)
+    assert receive()['state']=='working'
+    assert receive()['state']=='working'
+    h.pool.submit.assert_called_once()
+    h.map_job.result.return_value=dict(request,snapshot_id='a'*64)
+    h.expected=lambda record:record
+    h.poll_install()
+    assert receive()['state']=='active'
+    h.pool.submit.assert_called_once()
+    assert receive(command_uid=str(uuid4()),action='map.stop',version=2)['state']=='failed'
+    assert receive(command_uid=str(uuid4()),action='map.restart')['state']=='working'
+    assert h.paused  # 重启后仅有活动记录，冷启动失败不能拉起原服务。
+    h.map_job.result.side_effect=ValueError('新地图校验失败')
+    h.nav=Mock()
+    h.poll_install()
+    assert h.paused and h.last_reply['state']=='failed'
+    h.pool.submit.return_value=Mock()
+    assert receive(command_uid=str(uuid4()),action='map.stop')['state']=='working'
+    h.map_job.result.return_value=h.active
+    h.poll_install()
+    assert h.paused and h.last_reply['state']=='stopped'

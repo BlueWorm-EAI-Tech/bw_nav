@@ -1,0 +1,18 @@
+[Unit]
+Description=Skynet map activation and patrol host
+After=network.target
+
+[Service]
+Type=simple
+Environment=BW_NAV_SETUP=%h/bw_nav/install/setup.bash
+Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+EnvironmentFile=-%h/.config/bw-patrol-navigation.env
+ExecStart=/bin/bash -ec 'source "$BW_NAV_SETUP" && exec ros2 launch bw_bt patrol_v2.launch.py'
+KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=25
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

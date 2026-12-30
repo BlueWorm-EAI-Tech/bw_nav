@@ -12,6 +12,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from visualization_msgs.msg import Marker, MarkerArray
+from std_msgs.msg import String
 import yaml
 
 from .geometry import MapSpec, Zone
@@ -56,6 +57,11 @@ class PlanningZoneServer(Node):
         self.create_timer(1.0, self.publish_pending,
                           clock=rclpy.clock.Clock(clock_type=rclpy.clock.ClockType.STEADY_TIME))
         self.publish_pending()
+        # Read-only snapshot identity for positioning. Never grants chassis authority.
+        folder = spec.path.parent
+        if spec.path.name == 'navigation.yaml' and (folder/'source-manifest.json').is_file():
+            self.loaded_map = self.create_publisher(String, '/planning_zones/snapshot', 1)
+            self.create_timer(.25, lambda: self.loaded_map.publish(String(data=folder.name)))
 
     def messages(self, snapshot):
         spec = self.store.spec

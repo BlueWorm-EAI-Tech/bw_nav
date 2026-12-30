@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,7 +24,8 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 import yaml
 
-from patrol_maps import MapSwitch, read
+from patrol_maps import MapSwitch, navigation_off, read
+from navigation_health import activation_issue, localization_issue, patrol_ready, zones_applied
 from publish_map_snapshot import atomic_json
 from route_engine import RouteEngine, TERMINAL, check_request
 
@@ -54,8 +56,19 @@ class Host:
         import fcntl
         self.owner = (self.maps.root/'navigation.lock').open('a')
         fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.active = read(self.maps.journal if self.maps.journal.exists() else self.maps.active)
-        self.manifest = self.expected(self.active)
+        previous = self.maps.journal if self.maps.journal.exists() else self.maps.active
+        self.active = read(previous) if previous.exists() else None
+        self.paused = bool(self.active and self.active.get('was_stopped'))
+        if self.paused:
+            self.active = self.active['record']
+        if self.active and self.active.get('first_install'):
+            self.active = None
+        self.manifest = self.expected(self.active) if self.active else None
+        self.loaded, self.loaded_time = None, 0.
+        self.installing, self.last_reply = None, None
+        self.progress = ''
+        self.waiting_command = None
+        self.costmap, self.cost_time = None, 0.
         self.record = self.maps.root/'last-route.json'
         self.last = read(self.record) if self.record.exists() else {}
         self.interrupted = self.last.get('action') == 'start'
@@ -75,10 +88,12 @@ class Host:
         self.map_result = server.create_publisher(String, 'maps/navigation/result', 10)
         server.create_subscription(String, 'patrol/v2/command', self.command, 10)
         server.create_subscription(String, 'maps/navigation/command', self.activate, 10)
+        nav.create_subscription(String, '/planning_zones/snapshot', self.on_loaded, 1)
         nav.create_subscription(String, '/patrol/guard', self.on_guard, 1)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         nav.create_subscription(OccupancyGrid, config['map_topic'], self.on_grid, latched)
         nav.create_subscription(OccupancyGrid, '/planning_zones/mask', self.on_mask, latched)
+        nav.create_subscription(OccupancyGrid, '/global_costmap/costmap', self.on_costmap, latched)
         nav.create_subscription(DiagnosticArray, config['diagnostics_topic'], self.on_diag, 1)
         nav.create_subscription(Odometry, '/nav2_odom', self.on_odom, qos_profile_sensor_data)
         nav.create_subscription(NavPath, '/plan', self.on_path, 1)
@@ -94,6 +109,9 @@ class Host:
     def fresh(self, msg, limit=.6):
         stamp = msg.header.stamp
         return -.1 <= time.time() - stamp.sec - stamp.nanosec * 1e-9 < limit
+
+    def on_loaded(self, msg):
+        self.loaded, self.loaded_time = msg.data, time.monotonic()
 
     def on_guard(self, msg):
         self.guard, self.guard_time = msg.data, time.monotonic()
@@ -116,6 +134,13 @@ class Host:
     def on_mask(self, msg):
         self.mask_digest = sha256(bytes(msg.data)).hexdigest()
         self.mask = msg
+        self.costmap = None
+
+    def on_costmap(self, msg):
+        self.costmap = None
+        if self.mask and self.fresh(msg, 2.) and zones_applied(bytes(self.mask.data), bytes(msg.data)):
+            self.cost_time = time.monotonic()
+            self.costmap = msg
 
     def on_diag(self, msg):
         for item in msg.status:
@@ -157,20 +182,7 @@ class Host:
                     and not self.goal and not self.pending)
 
     def healthy(self, manifest):
-        now = time.monotonic()
-        if (self.guard != manifest['snapshot_id'] or now-self.guard_time > .4 or not self.pose
-                or now-self.align > 1 or now-self.odom > .5 or not self.grid or not self.mask
-                or self.mask_digest != manifest['mask_digest']
-                or self.digest != manifest['occupancy_digest'] or not self.planner.server_is_ready() or not self.action.server_is_ready()):
-            return False
-        g = manifest['geometry']
-        for grid in (self.grid, self.mask):
-            info = grid.info
-            if (grid.header.frame_id != 'map' or (info.width, info.height) != (g['width'], g['height'])
-                    or abs(info.resolution - g['resolution']) > 1e-6 or abs(info.origin.orientation.w) < .999999
-                    or math.dist([info.origin.position.x, info.origin.position.y], g['origin'][:2]) > 1e-4):
-                return False
-        return True
+        return patrol_ready(self, manifest)
 
     def clear(self, point):
         return cell(self.grid, point) and cell(self.mask, point)
@@ -179,39 +191,91 @@ class Host:
         return not self.canceled and time.monotonic() - self.map_seen < 4 and self.speed < .02 and self.turn < .03
 
     def ready(self, record, rollback=False):
+        # 重新定位时地图内容可能没变。必须收到新进程的定位和实时规划反馈。
+        self.loaded_time = self.guard_time = self.align = self.odom = self.still_since = 0.
+        self.loaded = self.guard = self.costmap = None
         manifest = self.expected(record)
         deadline = time.monotonic() + 75
         while time.monotonic() < deadline:
             if not rollback and self.installing and not self.permitted():
                 return False
-            if self.healthy(manifest) and self.stopped():
+            issue = activation_issue(self, manifest, time.monotonic())
+            if not issue and self.stopped():
                 return True
+            self.progress = '正在恢复旧地图' if rollback else issue or '等待导航规划服务和停稳确认'
             time.sleep(.2)
-        return False
+        raise RuntimeError(self.progress + '超时')
+
+    def operate_map(self, req):
+        if req['action'] == 'map.stop':
+            if not self.permitted():
+                raise ValueError('导航停止请求已取消')
+            self.maps.stop()
+            if not navigation_off():
+                raise RuntimeError('未确认导航服务已停止')
+            return self.active
+        return self.maps.install(req, self.ready, self.permitted, was_stopped=self.paused)
+
+    def reply_progress(self):
+        send(self.map_result, **dict(self.installing, state='working', message=self.progress))
+
+    def can_start_cold(self, req):
+        # 冷启动没有导航里程计，要求代理持续观测整机静止，并排除已有导航。
+        if req.get('standby') is not True or not navigation_off():
+            return False
+        if any(self.nav.count_publishers(topic) for topic in ('/nav2_odom', '/map', '/livox/lidar')):
+            return False
+        return not self.route and not self.goal and not self.pending
 
     def activate(self, msg):
         try:
             req = json.loads(msg.data)
             UUID(req['command_uid'])
             UUID(req['identity_uid'])
-            if req['protocol'] != 1 or req['action'] != 'map.activate' or not 0 < req['expires_unix'] - time.time() <= 241:
+            if req['protocol'] != 1 or req['action'] not in ('map.activate', 'map.stop', 'map.restart') or not 0 < req['expires_unix'] - time.time() <= 241:
+                return
+            keys = ('command_uid','identity_uid','queue_id','map_uid','version_uid','version','sha256','action')
+            if self.last_reply and all(self.last_reply[k] == req[k] for k in keys):
+                send(self.map_result, **self.last_reply)
                 return
             if self.map_job:
-                if self.installing and all(self.installing[k] == req[k] for k in (
-                        'command_uid', 'identity_uid', 'queue_id', 'map_uid', 'version_uid', 'version', 'sha256')):
+                if self.installing and all(self.installing[k] == req[k] for k in keys):
                     self.map_seen = time.monotonic()
                     self.canceled |= bool(req.get('cancel'))
+                    self.reply_progress()
                 return
             if req.get('cancel'):
                 return
-            if not self.stopped() or self.route or self.interrupted or self.maps.journal.exists():
-                send(self.map_result, **dict(req, state='failed', error='未停稳、存在巡检或地图尚未恢复'))
+            if self.route or self.interrupted or self.maps.journal.exists():
+                send(self.map_result, **dict(req, state='failed', error='存在巡检或地图尚未恢复'))
                 return
-            if self.active['version_uid'] == req['version_uid'] and self.active['sha256'] == req['sha256'] and self.healthy(self.manifest):
+            warm = bool(self.active and self.stopped())
+            if not warm and not self.can_start_cold(req):
+                # 首次订阅时可能尚未积累半秒里程计。只短暂等候，不能等到用户结束其他操作。
+                if not self.waiting_command or self.waiting_command[0] != req['command_uid']:
+                    self.waiting_command = (req['command_uid'], time.monotonic())
+                if time.monotonic() - self.waiting_command[1] < 4:
+                    send(self.map_result, **dict(req, state='working', message='等待连续停稳确认'))
+                else:
+                    send(self.map_result, **dict(req, state='failed', error='未确认停稳，请检查底盘、里程计和导航服务'))
+                return
+            same = self.active and all(self.active[k] == req[k] for k in ('version_uid','sha256','map_uid','version'))
+            if req['action'] == 'map.stop' and not same:
+                send(self.map_result, **dict(req, state='failed', error='请选择机器人实际启用的地图版本后再停止导航'))
+                return
+            if (req['action'] == 'map.activate' and same and not self.paused and self.stopped()
+                    and not activation_issue(self, self.manifest, time.monotonic())):
                 send(self.map_result, **dict(req, state='active', snapshot_id=self.active['snapshot_id']))
                 return
+            # 主机重启后可能有已选地图，但用户服务尚未启动。回滚应恢复此前的停止状态。
+            if not warm and self.active:
+                self.paused = True
             self.installing, self.map_seen, self.canceled = req, time.monotonic(), False
-            self.map_job = self.pool.submit(self.maps.install, req, self.ready, self.permitted)
+            self.progress = '正在停止导航' if req['action'] == 'map.stop' else '正在校验地图包并启动导航'
+            self.reply_progress()
+            self.map_job = self.pool.submit(self.operate_map, req)
+        except (OSError, subprocess.SubprocessError):
+            send(self.map_result, **dict(req, state='failed', error='无法读取导航服务状态，请检查用户服务'))
         except (TypeError, KeyError, AttributeError, ValueError):
             return
 
@@ -220,14 +284,18 @@ class Host:
             return
         try:
             self.active = self.map_job.result()
-            self.manifest = self.expected(self.active)
-            result = dict(state='active', snapshot_id=self.active['snapshot_id'])
+            self.manifest = self.expected(self.active) if self.active else None
+            stopped = self.installing and self.installing['action'] == 'map.stop'
+            if self.installing:
+                self.paused = bool(stopped)
+            result = dict(state='stopped' if stopped else 'active', snapshot_id=self.active['snapshot_id'] if self.active else '')
         except Exception as exc:
             self.nav.get_logger().error(str(exc))
             result = dict(state='failed', error=str(exc)[:300])
         if self.installing:
-            send(self.map_result, **dict(self.installing, **result))
-        self.map_job = None
+            self.last_reply = dict(self.installing, **result)
+            send(self.map_result, **self.last_reply)
+        self.map_job = self.installing = None
 
     def command(self, msg):
         try:
@@ -246,6 +314,8 @@ class Host:
             reply = {k:req[k] for k in ('command_uid','queue_id','identity_uid','generation','run_uid','action')}
             reply['patrol_control'] = 2
             try:
+                if not self.active:
+                    raise ValueError('尚未启用导航地图')
                 check_request(req, self.active['version_uid'], self.clear)
                 if self.last and self.last['queue_id'] != req['queue_id']:
                     raise ValueError('队列已更换，请本机确认后重新绑定')
@@ -270,7 +340,7 @@ class Host:
                         state = 'pending'
                 elif same:
                     state = 'running' if self.route and not self.route.finish else 'superseded'
-                elif self.interrupted or self.route or self.map_job or self.maps.journal.exists() or not self.stopped() or not self.healthy(self.manifest):
+                elif self.interrupted or self.route or self.map_job or self.paused or self.maps.journal.exists() or not self.stopped() or not self.healthy(self.manifest):
                     raise ValueError('未停稳、地图或导航防护未就绪')
                 else:
                     standby = self.config.get('standby')
@@ -351,7 +421,14 @@ class Host:
         now = time.monotonic()
         self.pose = self.sample()
         self.poll_install()
-        healthy = not self.map_job and not self.maps.journal.exists() and self.healthy(self.manifest)
+        if not self.active:
+            return
+        usable = not self.paused and not self.map_job and not self.maps.journal.exists()
+        located = usable and not localization_issue(self, self.manifest, now)
+        healthy = usable and self.healthy(self.manifest)
+        reason = '导航已停止' if self.paused else '正在切换导航地图'
+        if usable:
+            reason = '' if healthy else activation_issue(self, self.manifest, now)
         r = self.route
         limit = 0.
         if r:
@@ -389,9 +466,9 @@ class Host:
         if now - self.last_status < .2:
             return
         self.last_status = now
-        x,y,yaw = self.pose if healthy else (None,None,None)
-        send(self.position, x=x, y=y, orientation=[0.,0.,math.sin(yaw/2),math.cos(yaw/2)] if healthy else None,
-             status='error' if not healthy else 'navigating' if r and r.moving else 'standby')
+        x,y,yaw = self.pose if located else (None,None,None)
+        send(self.position, x=x, y=y, orientation=[0.,0.,math.sin(yaw/2),math.cos(yaw/2)] if located else None,
+             status='error' if not located else 'navigating' if r and r.moving else 'standby')
         self.seq += 1
         if not r:
             if self.interrupted and self.stopped():
@@ -402,6 +479,7 @@ class Host:
                 return
             send(self.status, protocol=2, phase='stopped', boot_id=self.boot, sequence=self.seq,
                  observed_at=datetime.now(timezone.utc).isoformat(), stale=not healthy or not self.stopped(),
+                 error=reason or ('定位正常，运动防护未就绪' if located and not healthy else ''),
                  version_uid=self.active['version_uid'])
             return
         send(self.status, protocol=2, phase='stopped' if r.stage in TERMINAL else 'stopping' if r.finish else 'running',

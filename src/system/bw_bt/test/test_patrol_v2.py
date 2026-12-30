@@ -191,3 +191,59 @@ def test_invalid_download_cannot_replace_active_snapshot(tmp_path):
     (root/'downloads'/'releases'/req['version_uid']/'native'/NATIVE['cloud']).write_bytes(b'tampered')
     with pytest.raises(ValueError):
         verify(root,req)
+
+
+def test_first_install_never_marks_unverified_map_active_and_recovers(tmp_path):
+    root=tmp_path.resolve()
+    req=release(root,1)
+    stopped=[]
+    switch=MapSwitch(root, start=lambda:None, stop=lambda:stopped.append(True))
+    original={'snapshot_id':'e'*64,'protocol':1}
+    (root/'snapshots').mkdir()
+    atomic_json(root/'snapshots/active.json',original)
+    def check(candidate):
+        assert not switch.active.exists()
+        assert read(root/'snapshots/active.json') == original
+        assert candidate['version_uid']==req['version_uid']
+        return False
+    with patch.object(switch,'select'):
+        with pytest.raises(ValueError,match='未确认'):
+            switch.install(req,check,lambda:True)
+        assert stopped==[True] and not switch.journal.exists()
+        assert not switch.active.exists() and read(root/'snapshots/active.json')==original
+        assert not (root/'snapshots/current.json').exists()
+        current=switch.install(req,lambda _:True,lambda:True)
+        assert read(switch.active)==current
+        assert read(root/'snapshots/active.json')['snapshot_id']==current['snapshot_id']
+
+
+def test_cold_start_does_not_bypass_cancellation_or_failed_rollback(tmp_path):
+    root=tmp_path.resolve()
+    req=release(root,1)
+    def broken():
+        raise RuntimeError('stop failed')
+    switch=MapSwitch(root, stop=broken)
+    with patch.object(switch,'select') as select:
+        with pytest.raises(ValueError,match='条件'):
+            switch.install(req,lambda _:True,lambda:False)
+        select.assert_not_called()
+        with pytest.raises(RuntimeError,match='stop failed'):
+            switch.install(req,lambda _:False,lambda:True)
+        assert switch.journal.exists() and not switch.active.exists()
+        switch.stop=lambda:None
+        assert switch.recover(lambda _:False) is None
+        assert not switch.journal.exists()
+
+
+def test_failed_restart_restores_stopped_state_without_starting_previous_navigation(tmp_path):
+    root=tmp_path.resolve()
+    first, second=release(root,1),release(root,2)
+    stopped=[]
+    switch=MapSwitch(root,stop=lambda:stopped.append(True))
+    previous=verify(root,first)
+    switch.commit(previous)
+    with patch.object(switch,'select') as select:
+        with pytest.raises(ValueError,match='未确认'):
+            switch.install(second,lambda _:False,lambda:True,was_stopped=True)
+        select.assert_called_with(previous,launch=False)
+    assert read(switch.active)==previous and stopped==[True]
