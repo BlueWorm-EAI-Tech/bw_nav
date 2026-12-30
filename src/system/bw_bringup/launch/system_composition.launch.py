@@ -619,7 +619,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'publish_frequency',
             default_value='500',
-            description='串口通信频率'
+            description='串口通信频率，最高 500 Hz，超过时钳位'
         ),
         DeclareLaunchArgument(
             'robot_version',

@@ -156,7 +156,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 | `foxglove` | `false` | 设为 `true` 启动 Foxglove Bridge；此时该 launch 不启动 RViz |
 | `urdf_model` | `std` | 按型号选择 URDF：`pro`（Pro 2.0 整机）、`std`（STD 整机）、`std_chassis`（STD 底盘），或 description 包中任意 `<名称>.urdf` 的 stem；仅当 `robot_urdf` 为空时生效 |
 
-底盘协议 `protocol_version`、机器人版本 `robot_version`、串口 `port_name`、波特率 `baud_rate` 和串口频率 `serial_frequency` 分别默认使用 `v3`、`2.0`、`/dev/bw_chassis`、`4000000` 和 `1000`，按上述配置启动时无需传入。
+底盘协议 `protocol_version`、机器人版本 `robot_version`、串口 `port_name`、波特率 `baud_rate` 和串口频率 `serial_frequency` 分别默认使用 `v3`、`2.0`、`/dev/bw_chassis`、`4000000` 和 `500`，按上述配置启动时无需传入；`serial_frequency` 最高为 `500` Hz，超过时钳位到 `500` Hz。
 
 ### 6. 点位记录与导航
 

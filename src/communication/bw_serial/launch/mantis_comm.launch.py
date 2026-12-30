@@ -26,8 +26,8 @@ def generate_launch_description():
     )
     declare_publish_frequency_cmd = DeclareLaunchArgument(
         "publish_frequency",
-        default_value="1000",
-        description="communication frequency between PC and MCU",
+        default_value="500",
+        description="communication frequency between PC and MCU, max 500 Hz",
     )
     declare_protocol_version_cmd = DeclareLaunchArgument(
         "protocol_version",

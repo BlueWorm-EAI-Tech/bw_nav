@@ -276,7 +276,7 @@ namespace bw_serial
         mantis_command_v3_chassis_.control_flag = 0;
         this->declare_parameter("port_name", "/dev/ttyUSB0");
         this->declare_parameter("baud_rate", 12000000);
-        this->declare_parameter("publish_frequency", 1000);
+        this->declare_parameter("publish_frequency", 500);
         this->declare_parameter("v3_feedback_publish_frequency_hz", 250.0);
         this->declare_parameter("protocol_version", "v2");
         this->declare_parameter("robot_version", "2.0");
@@ -305,6 +305,15 @@ namespace bw_serial
         this->get_parameter("port_name", this->port_name_);
         this->get_parameter("baud_rate", this->baud_rate_);
         this->get_parameter("publish_frequency", this->publish_frequency_);
+        const int requested_publish_frequency = this->publish_frequency_;
+        this->publish_frequency_ = std::clamp(this->publish_frequency_, 1, 500);
+        if (this->publish_frequency_ != requested_publish_frequency)
+        {
+            RCLCPP_WARN(
+                this->get_logger(),
+                "publish_frequency %d Hz is outside [1, 500] Hz; clamped to %d Hz",
+                requested_publish_frequency, this->publish_frequency_);
+        }
         this->get_parameter(
             "v3_feedback_publish_frequency_hz", this->v3_feedback_publish_frequency_hz_);
         this->v3_feedback_publish_frequency_hz_ = std::clamp(

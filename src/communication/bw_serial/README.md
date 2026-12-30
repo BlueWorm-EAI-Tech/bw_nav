@@ -13,7 +13,7 @@
 ### 2.2 职责范围 (In-Scope)
 - **串口通信管理**: 使用 `serial_driver` 实现跨平台的异步串口读写。
 - **协议编解码 (Codecs)**: 实现 `MantisCommand_t`、`MantisFeedback_t` 等二进制协议帧的打包与校验 (CRC16)。
-- **实时控制流**: 以高频 (最高 1000Hz) 维持与下位机的心跳与指令更新。
+- **实时控制流**: 以高频 (最高 500Hz) 维持与下位机的心跳与指令更新。
 - **模式切换服务**: 提供 `set_ctrl_src` 服务，允许动态切换机器人的控制源（如 VR 遥操作或 RViz 测试）。
 - **力反馈透传**: 专门处理力反馈控制器的指令下发与反馈接收。
 
@@ -63,7 +63,7 @@ bw_serial/
 - **参数**:
     - `port_name` (string, default: "/dev/ttyUSB0"): 串口设备路径。
     - `baud_rate` (int, default: 9600): 波特率。
-    - `publish_frequency` (int, default: 1000): 指令下发频率 (Hz)。
+    - `publish_frequency` (int, default: 500): 指令下发频率 (Hz)，最高 500 Hz，配置超出范围时节点钳位到 `[1, 500]`。
     - `protocol_version` (string, default: `v2`): 通信协议版本，支持 `v1` / `v2` / `v3` / `v3_chassis`，可在 launch 启动前选择。
     - `robot_version` (string, default: `2.0`): 机器人机械型号，决定滑台默认位置与限位等机械 profile，和 `protocol_version` 独立。
     - `auto_detect_hardware_shape` (bool, default: `false`): Standard 真机 `protocol_version:=v3` 是否分阶段探测整机与独立底盘 payload，并在收到 `0x22/37` 反馈后切换到 chassis 模式。

@@ -1391,7 +1391,11 @@ def generate_launch_description():
         # USB CDC ignores the UART baud, but 4 Mbps is the highest standard
         # termios value that can carry a 254-byte V2 frame within a 1 ms cycle.
         DeclareLaunchArgument("baud_rate", default_value="4000000"),
-        DeclareLaunchArgument("serial_frequency", default_value="1000"),
+        DeclareLaunchArgument(
+            "serial_frequency",
+            default_value="500",
+            description="Chassis serial command frequency in Hz; clamped to 500 Hz",
+        ),
         DeclareLaunchArgument("body_to_base_x", default_value="-0.14"),
         DeclareLaunchArgument("body_to_base_y", default_value="0.0"),
         DeclareLaunchArgument("body_to_base_z", default_value="-0.18"),
