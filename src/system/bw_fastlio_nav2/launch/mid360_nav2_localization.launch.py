@@ -48,6 +48,19 @@ def _as_bool(context, name):
     return LaunchConfiguration(name).perform(context).lower() in ("true", "1", "yes")
 
 
+def _resolved_linear_scale(context):
+    raw = LaunchConfiguration("linear_scale").perform(context).strip()
+    if raw:
+        value = float(raw)
+        if not math.isfinite(value) or value <= 0.0:
+            raise RuntimeError(f"linear_scale must be positive finite, got {raw!r}")
+        return value
+    model = LaunchConfiguration("urdf_model").perform(context).strip().lower()
+    # STD chassis measured 0.69 m/s per normalized command on 1_47std;
+    # Pro 2.0 keeps the historical 0.33 m/s calibration (factor 3.0).
+    return 3.0 if model == "pro" or model.startswith("pro_") else 1.45
+
+
 def _visualization_actions(context, integration_share, use_sim_time):
     if _as_bool(context, "foxglove"):
         try:
@@ -1004,6 +1017,7 @@ def _launch_setup(context):
     # never asked for.
     # The relay takes the velocity_smoother output directly, so collision_monitor
     # is bypassed: /cmd_vel_safe is still published but nothing consumes it.
+    linear_scale = _resolved_linear_scale(context)
     cmd_relay = Node(
         package="bw_fastlio_nav2",
         executable="nav_cmd_relay.py",
@@ -1021,11 +1035,9 @@ def _launch_setup(context):
             "power_service": "set_ctrl_src",
             "command_timeout_sec": 0.25,
             "escape_topic": "/escape_cmd_vel",
-            "linear_scale": float(
-                LaunchConfiguration("linear_scale").perform(context)
-            ),
-            # Sideways speed gets the same m/s -> normalised conversion.
-            "lateral_scale": 3.0,
+            "linear_scale": linear_scale,
+            # Sideways speed uses the same m/s -> normalised conversion.
+            "lateral_scale": linear_scale,
             # Look-ahead bumper: sweep the direction the command points at and
             # brake before contact. Everything else in the stack is either blind
             # (RPP's use_collision_detection cannot be enabled, the body already
@@ -1063,7 +1075,7 @@ def _launch_setup(context):
             "trigger_sec": 1.5,
             # Escape may use the full envelope the base tracks, not the old
             # 0.12 m/s crawl that cleared 0.24 m per attempt. 0.30 m/s is the
-            # same command Nav2 sends, and nav_cmd_relay's linear_scale 3.0
+            # same command Nav2 sends, and nav_cmd_relay's linear_scale
             # applies to it identically.
             "drive_speed": 0.30,
             "turn_vel": 1.00,
@@ -1333,12 +1345,18 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("start_serial", default_value="true"),
         DeclareLaunchArgument("enable_motion", default_value="false"),
-        # The chassis turns linear.x into roughly a third of that in metres per
-        # second: 0.30 in -> 0.097 m/s out, 0.50 in -> 0.171 m/s out, the same
-        # slope in every bag recorded so far. MPPI plans in m/s, so a 0.30 m/s
-        # command has to leave here as ~0.88 or the arc it drew is three times
-        # wider than the one the base actually drives.
-        DeclareLaunchArgument("linear_scale", default_value="3.0"),
+        # Empty selects the measured chassis conversion: STD / std_chassis
+        # maps 0.69 m/s per normalized unit (scale 1.45), Pro keeps the
+        # historical 0.33 m/s calibration (scale 3.0). Overrides must be
+        # positive finite; m/s Nav2 commands leave as normalized chassis value.
+        DeclareLaunchArgument(
+            "linear_scale",
+            default_value="",
+            description=(
+                "Chassis m/s -> normalized scale; empty auto-selects 1.45 "
+                "for STD and 3.0 for Pro"
+            ),
+        ),
         DeclareLaunchArgument("rviz", default_value="true"),
         DeclareLaunchArgument(
             "foxglove", default_value="false", choices=["true", "false"],

@@ -307,10 +307,14 @@ public:
     if (dock_radius_ > TerminalControl::radius_m) {
       throw PlannerException("MINCO terminal_radius cannot exceed 0.20 m");
     }
+    dock_recovery_radius_ = parameter(node, prefix + "terminal_recovery_radius", 0.35);
+    if (dock_recovery_radius_ < dock_radius_ || dock_recovery_radius_ > 0.50) {
+      throw PlannerException("MINCO terminal_recovery_radius must be in [terminal_radius, 0.50] m");
+    }
     frequency_ = parameter(node, "controller_frequency", 10.0);
     for (const auto x : {pending_timeout_, rearm_timeout_, pose_timeout_, transform_timeout_,
       collision_horizon_, tracking_limit_, vmax_, wmax_, amax_, awmax_, dock_speed_,
-      dock_timeout_, dock_radius_, frequency_})
+      dock_timeout_, dock_radius_, dock_recovery_radius_, frequency_})
     {
       if (!positive(x)) {
         throw PlannerException("MINCO limits and timeouts must be positive finite numbers");
@@ -557,28 +561,16 @@ public:
           candidate.z() = u.y();
         }
       } else if (phase_ == Phase::dock) {
-        if (distance > dock_radius_) {
-          reject("robot outside terminal radius; differential replan required");
+        if (distance > dock_recovery_radius_) {
+          reject("robot outside terminal recovery radius; differential replan required");
         }
         if (dock_elapsed_ > dock_timeout_) {
           reject("terminal correction timed out");
         }
-        // Stop the approach before changing the steering objective. An invalid
-        // velocity estimate is not proof that the approach has stopped.
-        if (dock_entry_braking_) {
-          braking = !std::isfinite(velocity.linear.x) || !std::isfinite(velocity.linear.y) ||
-            std::hypot(velocity.linear.x, velocity.linear.y) > 0.04 ||
-            previous_.head<2>().norm() > 0.01;
-          dock_entry_braking_ = braking;
-        }
-        if (!braking) {
-          // In addition to the heading error gate, wait for the measured turn
-          // to settle before releasing translation at a mode transition.
-          const bool yaw_moving = !std::isfinite(velocity.angular.z) ||
-            std::abs(velocity.angular.z) > 0.08;
-          candidate = terminal_control_.step(raw_state, state, goal, xy_tol, yaw_tol, dt_,
-            linear_cap, angular_cap, !yaw_moving);
-        }
+        // Heading alignment and holonomic position correction run at the same
+        // time; never brake to a full stop or switch to heading-only mode.
+        candidate = terminal_control_.step(raw_state, state, goal, xy_tol, yaw_tol, dt_,
+          linear_cap, angular_cap, true, dock_recovery_radius_);
       }
     } catch (const PlannerException &) {
       throw;
@@ -592,9 +584,6 @@ public:
     candidate = candidate.cwiseMax(previous_ - delta).cwiseMin(previous_ + delta);
     if (braking) {
       candidate.setZero();
-    } else if (phase_ == Phase::dock && terminal_control_.aligning()) {
-      // Never carry a lateral or forward command into a heading-only phase.
-      candidate.head<2>().setZero();
     }
     if (reached) {
       candidate.setZero();
@@ -687,7 +676,6 @@ private:
     phase_ = Phase::dock;
     dock_elapsed_ = 0.0;
     terminal_control_.reset();
-    dock_entry_braking_ = true;
   }
 
   bool needsRearm(SteadyClock::time_point now) const
@@ -1007,8 +995,7 @@ private:
     auto number = [&](const char * key, double value) {add(key, std::to_string(value));};
     add("phase", phase_ == Phase::wait ? "planning" : phase_ == Phase::align ? "align" :
       phase_ == Phase::track ? "track" : phase_ == Phase::failed ? "failed" :
-      dock_entry_braking_ ? "terminal_braking" :
-       terminal_control_.aligning() ? "terminal_heading" : "terminal_position");
+      terminal_control_.aligning() ? "terminal_mixed" : "terminal_position");
     add("plan_generation", std::to_string(generation_));
     number("xy_error_m", distance);
     number("goal_error_body_x_m", error_body_.x());
@@ -1085,14 +1072,15 @@ private:
   SteadyClock::time_point armed_, pose_advanced_;
   std::uint64_t generation_{}, fit_generation_{};
   Phase phase_{Phase::wait};
-  bool active_{}, finished_{}, pose_ready_{}, dock_entry_braking_{}, percentage_{};
+  bool active_{}, finished_{}, pose_ready_{}, percentage_{};
   bool smooth_pose_{};
   PoseSmoother pose_smoother_;
   double pose_filter_xy_m_{}, pose_filter_yaw_rad_{};
   static constexpr int horizon_ = 12;
   double pending_timeout_{}, rearm_timeout_{}, pose_timeout_{}, transform_timeout_{};
   double vmax_{}, wmax_{}, amax_{}, awmax_{}, tracking_limit_{}, collision_horizon_{};
-  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, frequency_{}, dt_{}, fit_ms_{};
+  double dock_speed_{}, dock_timeout_{}, dock_radius_{}, dock_recovery_radius_;
+  double frequency_{}, dt_{}, fit_ms_{};
   double progress_{}, dock_elapsed_{}, speed_limit_{nav2_costmap_2d::NO_SPEED_LIMIT};
 };
 }  // namespace bw_minco_navigation

@@ -56,19 +56,22 @@ public:
   Eigen::Vector3d step(
     const Eigen::Vector3d & raw, const Eigen::Vector3d & feedback,
     const Eigen::Vector3d & goal, double xy_tol, double yaw_tol, double dt,
-    double linear_cap, double angular_cap, bool yaw_settled = true)
+    double linear_cap, double angular_cap, bool yaw_settled = true,
+    double allowed_radius = radius_m)
   {
+    (void)yaw_settled;
     if (!raw.allFinite() || !feedback.allFinite() || !goal.allFinite() ||
       !std::isfinite(xy_tol) || xy_tol < 0.0 || !std::isfinite(yaw_tol) || yaw_tol < 0.0 ||
       !std::isfinite(dt) || dt <= 0.0 || !std::isfinite(linear_cap) || linear_cap < 0.0 ||
-      !std::isfinite(angular_cap) || angular_cap < 0.0)
+      !std::isfinite(angular_cap) || angular_cap < 0.0 ||
+      !std::isfinite(allowed_radius) || allowed_radius < 0.0)
     {
       return Eigen::Vector3d::Zero();
     }
 
     const Eigen::Vector2d raw_error = goal.head<2>() - raw.head<2>();
     const double raw_distance = std::hypot(raw_error.x(), raw_error.y());
-    if (raw_distance > radius_m) {
+    if (raw_distance > allowed_radius) {
       return Eigen::Vector3d::Zero();
     }
 
@@ -78,25 +81,19 @@ public:
       return Eigen::Vector3d::Zero();
     }
     const double yaw_in = 0.60 * yaw_tol;
-    // Initially, and after violating yaw_tol, rotate in place until within
-    // the inner band. Translation never asks to face the line to the goal.
     const double abs_yaw = std::abs(raw_yaw);
-    if (aligning_ && abs_yaw <= yaw_in && !yaw_settled) {
-      // Stop the turn and stay in heading-only mode until angular feedback settles.
-      return Eigen::Vector3d::Zero();
-    }
-    aligning_ = abs_yaw > (aligning_ ? yaw_in : yaw_tol);
+    aligning_ = abs_yaw > yaw_tol;
 
-    // Filter lag must not reverse a correction, hide it, or overshoot the
-    // measured heading under the one-tick constant-twist model.
+    // Heading correction and holonomic translation run together; the base
+    // does not stop to rotate first. Heading correction stays active until
+    // the goal yaw tolerance is met while position converges in parallel.
     const double yaw_error = (raw_yaw > 0.0) == (feedback_yaw > 0.0) &&
       std::abs(feedback_yaw) >= 0.5 * std::abs(raw_yaw) ? feedback_yaw : raw_yaw;
-    const double yaw_cap = std::min(aligning_ ? angular_cap : std::min(angular_cap, 0.12),
-      std::abs(raw_yaw) / dt);
+    const double yaw_cap = std::min(angular_cap, std::abs(raw_yaw) / dt);
     Eigen::Vector3d command(0.0, 0.0,
-      std::clamp((aligning_ ? 2.5 : 1.5) * yaw_error, -yaw_cap, yaw_cap));
-    if (aligning_ || raw_distance <= xy_tol || linear_cap == 0.0) {
-      if (!aligning_ && raw_distance <= xy_tol && std::abs(raw_yaw) <= yaw_in) {
+      std::clamp(1.5 * yaw_error, -yaw_cap, yaw_cap));
+    if (raw_distance <= xy_tol || linear_cap == 0.0) {
+      if (raw_distance <= xy_tol && abs_yaw <= yaw_in) {
         command.z() = 0.0;
       }
       return command;
