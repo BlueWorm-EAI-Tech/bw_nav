@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Versioned patrol host. Run one owner per Nav2 stack."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
+import re
 import subprocess
 import sys
 import time
@@ -490,19 +492,28 @@ class Host:
              path=self.path if r.moving and now-self.path_time < 2 else [], control_revision=r.revision)
 
 
-def main():
-    cfg = yaml.safe_load(Path(sys.argv[1]).read_text())
+def create_nodes(cfg, sn):
+    from bw_utils.dds_scope import apply_control, local_context
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', sn):
+        raise ValueError('无效的机器人 SN，禁止使用空命名空间或多级路径')
     if cfg['nav_domain_id'] == cfg['server_domain_id']:
         raise ValueError('导航域和控制域必须分开')
+    apply_control()
     nodes = []
-    for key, name, namespace in [('nav_domain_id','bw_patrol_host','/'),
-                                 ('server_domain_id','bw_patrol_bridge','/'+sys.argv[2])]:
+    for key, name in [('nav_domain_id','bw_patrol_host'), ('server_domain_id','bw_patrol_bridge')]:
         context = Context()
-        rclpy.init(args=[], context=context, domain_id=cfg[key])
-        node = rclpy.create_node(name, namespace=namespace, context=context)
+        with local_context() if key == 'nav_domain_id' else nullcontext():
+            rclpy.init(args=[], context=context, domain_id=cfg[key])
+            node = rclpy.create_node(name, namespace='/'+sn, context=context)
         executor = SingleThreadedExecutor(context=context)
         executor.add_node(node)
         nodes.append((node, executor))
+    return nodes
+
+
+def main():
+    cfg = yaml.safe_load(Path(sys.argv[1]).read_text())
+    nodes = create_nodes(cfg, sys.argv[2])
     host = Host(nodes[0][0], nodes[1][0], cfg)
     last = 0.
     try:

@@ -2,7 +2,9 @@
 
 ## 先决条件
 
-原有 bw_bt.launch.py 保留双点协议。多点模式先停止旧宿主和导航，配置独立的 patrol_v2.launch.py 开机常驻，实际导航由宿主按需启动。宿主使用真实时钟，限制每台机器只有一个 bw_bt、一个 Nav2 和一个底盘指令转发器。不要在两台机器人之间共享导航域中的绝对话题。控制域可共用，命名空间必须是各自的 SN。机器人时钟需与服务器同步。控制域和导航域均须隔离非授权 DDS 写入。消息中的 UUID 用于关联，不提供 DDS 鉴权。
+原有 bw_bt.launch.py 保留双点协议。多点模式先停止旧宿主和导航，配置独立的 patrol_v2.launch.py 开机常驻，实际导航由宿主按需启动。宿主使用真实时钟，限制每台机器只有一个 bw_bt、一个 Nav2 和一个底盘指令转发器。机器人时钟需与服务器同步。
+
+控制域默认 0，`/<SN>/bw_patrol_bridge` 沿用控制侧网络配置。导航域默认 42，`/<SN>/bw_patrol_host`、Nav2 和建图只使用本机 DDS。外部启动的雷达、定位和导航组件也要在同一台机器上使用相同域号和回环配置。参见[多机器人通信隔离](../../../README.md#多机器人通信隔离)。控制域和导航域均须隔离非授权 DDS 写入。消息中的 UUID 用于关联，不提供 DDS 鉴权。
 
 1. 在机器人 Ubuntu 环境构建 bw_bt、bw_fastlio_nav2、bw_planning_zones 及依赖。核对 Python 的 rclpy、tf2_ros、Pillow、PyYAML、Shapely 和 Nav2 消息。核实控制域和导航域中实际的话题及 QoS，确保机器人使用 /nav2_odom、/cloud_self_filtered、/local_costmap/costmap、/map、/alignment_status、/planning_zones/mask、/plan 和 /navigate_to_pose。
 2. 建图保留人工遥控采集，按 FAST-LIO、回环、PGO、CSF/BBS 流程出图。原生编辑器中用“＋ 区域”选点，“闭合”保存多边形或“生成虚拟墙”把开放折线按墙宽转成禁行多边形。确认边界、禁区、地图和定位点云一致后导出。只读快照不可原地编辑，修改后需发布新地图。

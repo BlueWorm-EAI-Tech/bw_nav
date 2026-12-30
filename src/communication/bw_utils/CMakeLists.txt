@@ -55,6 +55,7 @@ configure_file(
 foreach(PY_MODULE IN ITEMS
     __init__.py
     common_utils.py
+    dds_scope.py
     robot_profile.py
     sn_publisher_node.py
     sn_utils.py

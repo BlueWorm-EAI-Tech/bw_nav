@@ -76,6 +76,11 @@ def check_install(root):
         if source.is_file() and source.read_bytes() != (root / BT / 'config' / name).read_bytes():
             raise ValueError(f'{name} 安装模板已过期，请执行 ./install.sh --build-only')
     domains(root)
+    try:
+        run('/bin/bash', '-ec', 'source "$1" && python3 -c "from bw_utils.dds_scope import check_rmw; check_rmw()"',
+            'bw-nav', str(root / 'install/setup.bash'))
+    except subprocess.CalledProcessError as error:
+        raise ValueError('请检查 DDS 配置及 bw_utils 安装，更新后执行 ./install.sh --build-only') from error
 
 
 def check_unit(root, unit):
@@ -199,11 +204,15 @@ def disable(root, units):
 
 
 def show_nodes(root):
-    for domain in domains(root):
-        print(f'--- ROS_DOMAIN_ID={domain} ---', flush=True)
+    control, navigation = domains(root)
+    for domain in (control, navigation):
+        local = domain == navigation
+        label = '导航域（仅本机）' if local else '控制域'
+        print(f'--- {label} ROS_DOMAIN_ID={domain} ---', flush=True)
         env = dict(os.environ, ROS_DOMAIN_ID=str(domain))
         env.setdefault('RMW_IMPLEMENTATION', 'rmw_cyclonedds_cpp')
-        run('/bin/bash', '-ec', 'source "$1" && exec ros2 node list --no-daemon --spin-time 2',
+        mode = '' if local else '--control '
+        run('/bin/bash', '-ec', f'source "$1" && exec python3 -m bw_utils.dds_scope {mode}ros2 node list --no-daemon --spin-time 2',
             'bw-nav', str(root / 'install/setup.bash'), env=env)
 
 

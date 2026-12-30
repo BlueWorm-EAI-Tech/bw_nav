@@ -46,7 +46,8 @@ from ament_index_python.packages import (
     get_package_share_directory,
 )
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from bw_utils.dds_scope import launch_scope
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration
@@ -295,5 +296,7 @@ def generate_launch_description():
             default_value="true",
             description="Also generate the relocalisation map.",
         ),
+        SetEnvironmentVariable('ROS_DOMAIN_ID', os.environ.get('ROS_DOMAIN_ID') or '42'),
+        *launch_scope(),
         OpaqueFunction(function=_launch),
     ])

@@ -1,4 +1,5 @@
 #include "host_telemetry.hpp"
+#include <bw_utils/dds_scope.hpp>
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <action_msgs/srv/cancel_goal.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
@@ -48,7 +49,7 @@ struct Config {
     const auto override_sn = y["robot_sn"];
     robot_sn = override_sn && !override_sn.IsNull() ? override_sn.as<std::string>() : "";
     if (robot_sn.empty()) robot_sn = detected_sn;
-    if (!std::regex_match(robot_sn,std::regex("[A-Za-z0-9_]+"))) throw std::invalid_argument("Configure robot_sn");
+    if (!std::regex_match(robot_sn,std::regex("[A-Za-z_][A-Za-z0-9_]*"))) throw std::invalid_argument("Configure robot_sn");
     auto prefix="/"+robot_sn;
     command_topic=prefix+"/patrol/navigation/command";
     status_topic=prefix+"/navigation/state";
@@ -452,6 +453,7 @@ int main(int argc, char ** argv)
       throw std::invalid_argument("Usage: bw_bt_node <config.yaml> [detected_sn] [--ros-args ...]");
     }
     Config cfg(args[1], args.size() == 3 ? args[2] : "");
+    const bw_utils::DdsScope scope(cfg.nav_domain_id);
     rclcpp::InitOptions nav_options;
     nav_options.set_domain_id(cfg.nav_domain_id);
     rclcpp::init(argc, argv, nav_options);
@@ -460,13 +462,15 @@ int main(int argc, char ** argv)
     server_options.set_domain_id(cfg.server_domain_id);
     server_options.auto_initialize_logging(false);
     const auto server_context = std::make_shared<rclcpp::Context>();
-    server_context->init(0, nullptr, server_options);
     {
-      auto nav = std::make_shared<rclcpp::Node>("bw_bt", rclcpp::NodeOptions()
+      auto nav = std::make_shared<rclcpp::Node>("bw_bt", "/" + cfg.robot_sn, rclcpp::NodeOptions()
           .parameter_overrides({rclcpp::Parameter("use_sim_time", cfg.use_sim_time)}));
-      auto server = std::make_shared<rclcpp::Node>("bw_bt_status", rclcpp::NodeOptions()
+      scope.select(cfg.server_domain_id);
+      server_context->init(0, nullptr, server_options);
+      auto server = std::make_shared<rclcpp::Node>("bw_bt_status", "/" + cfg.robot_sn, rclcpp::NodeOptions()
           .context(server_context).use_global_arguments(false)
           .start_parameter_services(false).start_parameter_event_publisher(false));
+      scope.select(cfg.nav_domain_id);
       rclcpp::ExecutorOptions server_executor_options;
       server_executor_options.context = server_context;
       rclcpp::executors::SingleThreadedExecutor server_executor(server_executor_options);

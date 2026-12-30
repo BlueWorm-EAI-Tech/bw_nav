@@ -4,7 +4,7 @@
 
 ```bash
 source install/setup.zsh
-ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py rviz:=true
+ROS_DOMAIN_ID=42 python3 -m bw_utils.dds_scope ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py rviz:=true
 ```
 
 The mapping launch keeps a live obstacle preview while FAST-LIO and the PGO
@@ -22,7 +22,8 @@ permanent obstacles.
 After completing a loop, stop the robot and run the full pose-graph solve:
 
 ```bash
-ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
+source install/setup.zsh
+ROS_DOMAIN_ID=42 python3 -m bw_utils.dds_scope ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
 ```
 
 Rebuild the optimized 3D map from the original keyframes. A voxel must be
@@ -273,6 +274,8 @@ reuse. Lost tracking raises a guarded global relocalization request.
 Check the stationary system before enabling chassis output:
 
 ```bash
+source install/setup.zsh
+source ~/.ros/bw_nav/nav_env.sh
 ros2 topic hz /cloud_registered_body
 ros2 topic hz /obstacle_points_live
 ros2 topic hz /cloud_self_filtered

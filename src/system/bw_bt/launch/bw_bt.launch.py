@@ -1,4 +1,5 @@
 from pathlib import Path
+from bw_utils.dds_scope import launch_scope
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -19,7 +20,7 @@ def resolve_robot_sn(config):
 
 def launch_setup(context):
     config = LaunchConfiguration('config').perform(context)
-    return [Node(
+    return [*launch_scope(bridge=True), Node(
         package='bw_bt',
         executable='bw_bt_node',
         arguments=[config, resolve_robot_sn(config)],

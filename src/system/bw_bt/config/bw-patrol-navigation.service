@@ -5,11 +5,12 @@ After=network.target
 [Service]
 Type=simple
 Environment=ROS_DOMAIN_ID=42
+Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 Environment=BW_NAV_SETUP=%h/bw_nav/install/setup.bash
 Environment=BW_MAP_ROOT=%h/.local/state/bw-task-agent/maps
 Environment=BW_ENABLE_MOTION=false
 EnvironmentFile=-%h/.config/bw-patrol-navigation.env
-ExecStart=/bin/bash -ec 'source "$BW_NAV_SETUP" && exec ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py rviz:=false nav_domain_id:="$ROS_DOMAIN_ID" start_bw_bt:=false publish_start_pose:=false patrol_guard:=true enable_motion:="$BW_ENABLE_MOTION" map_yaml:="$BW_MAP_ROOT/navigation/navigation.yaml" relocalization_yaml:="$BW_MAP_ROOT/navigation/relocalization.yaml" pcd_map:="$BW_MAP_ROOT/navigation/localization.pcd"'
+ExecStart=/bin/bash -ec 'source "$BW_NAV_SETUP" && exec python3 -m bw_utils.dds_scope ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py rviz:=false nav_domain_id:="$ROS_DOMAIN_ID" start_bw_bt:=false publish_start_pose:=false patrol_guard:=true enable_motion:="$BW_ENABLE_MOTION" map_yaml:="$BW_MAP_ROOT/navigation/navigation.yaml" relocalization_yaml:="$BW_MAP_ROOT/navigation/relocalization.yaml" pcd_map:="$BW_MAP_ROOT/navigation/localization.pcd"'
 KillSignal=SIGINT
 KillMode=control-group
 TimeoutStopSec=25

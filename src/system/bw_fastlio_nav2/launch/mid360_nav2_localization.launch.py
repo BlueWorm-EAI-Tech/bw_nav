@@ -13,6 +13,7 @@ import yaml
 
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from bw_utils import get_robot_sn
+from bw_utils.dds_scope import launch_scope
 from bw_utils.robot_profile import (
     load_robot_profile,
     normalize_robot_version,
@@ -1079,7 +1080,7 @@ def _launch_setup(context):
     backend_manager = Node(package='bw_fastlio_nav2', executable='chassis_backend_manager.py',
                            arguments=[json.dumps(backend_config)], output='screen',
                            sigterm_timeout='10', sigkill_timeout='5')
-    guard = Node(package='bw_fastlio_nav2', executable='nav_control_guard.py', output='screen',
+    guard = Node(package='bw_fastlio_nav2', executable='nav_control_guard.py', namespace=robot_sn, output='screen',
                  parameters=[{'use_sim_time': ParameterValue(use_sim_time, value_type=bool)}])
 
     # Drives the robot out of a corner when Nav2 asks for motion and the base
@@ -1284,7 +1285,8 @@ def _launch_setup(context):
     return [
         SetEnvironmentVariable("ROS_DOMAIN_ID", str(nav_id)),
         SetEnvironmentVariable("RMW_IMPLEMENTATION", rmw),
-        LogInfo(msg=f'{robot_sn} navigation domain={nav_id}, external={external}, RMW={rmw}, '
+        *launch_scope(bridge=True),
+        LogInfo(msg=f'{robot_sn} navigation domain={nav_id} (localhost), external={external}, RMW={rmw}, '
                     f'backend={chassis_backend}, motion={motion}'),
         planning_zones,
         livox_driver,
@@ -1310,10 +1312,6 @@ def generate_launch_description():
                       if (p / "src").is_dir() and (p / "install.sh").is_file()),
                      Path(package_share).resolve().parents[3])
     return LaunchDescription([
-        # Fast DDS shared-memory endpoints can survive an unclean shutdown and
-        # silently drop local lifecycle service replies. Keep this all-local
-        # navigation graph on UDP so Nav2 startup cannot hang in change_state().
-        SetEnvironmentVariable("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4"),
         DeclareLaunchArgument(
             "pcd_map",
             default_value=str(workspace / "maps/pgo_session/map_consistent.pcd"),

@@ -4,7 +4,8 @@ Description=BW local mapping service for Skynet
 [Service]
 Type=simple
 WorkingDirectory=%h/bw_nav
-Environment=ROS_DOMAIN_ID=0
+Environment=ROS_DOMAIN_ID=42
+Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ExecStart=/usr/bin/python3 -u %h/bw_nav/map_build_host.py
 Restart=on-failure
 RestartSec=5

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <domain_bridge/domain_bridge.hpp>
 #include <bw_serial/srv/set_ctrl_src.hpp>
+#include <bw_utils/dds_scope.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -50,7 +52,7 @@ struct Config {
       if (consumed != v.size()) throw std::invalid_argument("Bad value for " + key);
     }
     if (nav < 0 || teleop < 0 || nav > 232 || teleop > 232 || nav == teleop ||
-        prefix.size() < 2 || prefix.find('/', 1) != std::string::npos ||
+        !std::regex_match(prefix, std::regex("/[A-Za-z_][A-Za-z0-9_]*")) ||
         !std::isfinite(rate) || rate < 0 || (!control && !feedback)) {
       throw std::invalid_argument("Expected distinct --nav-domain/--teleop-domain, --sn, "
         "[--feedback-rate HZ] [--feedback-only | --control-only]");
@@ -59,7 +61,9 @@ struct Config {
 };
 
 // No signal-triggered shutdown until the final stop has been submitted.
-rclcpp::Node::SharedPtr endpoint(const std::string & name, int id) {
+rclcpp::Node::SharedPtr endpoint(
+  const std::string & name, const std::string & prefix, int id, const bw_utils::DdsScope & scope) {
+  scope.select(id);
   auto context = std::make_shared<rclcpp::Context>();
   rclcpp::InitOptions init;
   init.auto_initialize_logging(false).set_domain_id(id);
@@ -67,7 +71,7 @@ rclcpp::Node::SharedPtr endpoint(const std::string & name, int id) {
   rclcpp::NodeOptions options;
   options.context(context).use_global_arguments(false).start_parameter_services(false)
     .start_parameter_event_publisher(false);
-  return std::make_shared<rclcpp::Node>(name, options);
+  return std::make_shared<rclcpp::Node>(name, prefix, options);
 }
 
 // Both domains are on this host. Reject buffered/pre-ACK commands by their DDS
@@ -222,16 +226,18 @@ public:
   }
 };
 
-void run(const Config & c) {
+void run(const Config & c, const bw_utils::DdsScope & scope) {
   const auto role = c.control ? "bw_sdk_bridge" : "bw_feedback_bridge";
   domain_bridge::DomainBridgeOptions options;
-  options.name(role);
+  // domain_bridge 另建自己的两个 context，不能只隔离下方手动创建的端点。
+  options.name(c.prefix.substr(1) + "_" + role);
+  options.on_new_domain_callback([&scope](size_t domain) {scope.select(static_cast<int>(domain));});
   domain_bridge::DomainBridge bridge(options);
   rclcpp::executors::SingleThreadedExecutor executor;
   rclcpp::Node::SharedPtr nav, ext;
   if (c.control || c.rate > 0) {
-    nav = endpoint(std::string(role) + "_nav", c.nav);
-    ext = endpoint(std::string(role) + "_external", c.teleop);
+    nav = endpoint(std::string(role) + "_nav", c.prefix, c.nav, scope);
+    ext = endpoint(std::string(role) + "_external", c.prefix, c.teleop, scope);
     executor.add_node(nav);
     executor.add_node(ext);
   }
@@ -268,6 +274,7 @@ void run(const Config & c) {
         });
     }
   }
+  scope.select(c.nav);
   bridge.add_to_executor(executor);
   std::cout << role << " " << c.prefix << " nav=" << c.nav << " teleop=" << c.teleop
             << " control=" << c.control << " feedback=" << c.feedback << " rate=" << c.rate << std::endl;
@@ -285,8 +292,12 @@ int main(int argc, char ** argv) {
   std::signal(SIGINT, stop);
   std::signal(SIGTERM, stop);
   try {
-    rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
-    run(Config(rclcpp::remove_ros_arguments(argc, argv)));
+    const Config config(rclcpp::remove_ros_arguments(argc, argv));
+    const bw_utils::DdsScope scope(config.nav);
+    rclcpp::InitOptions init;
+    init.set_domain_id(config.nav);
+    rclcpp::init(argc, argv, init, rclcpp::SignalHandlerOptions::None);
+    run(config, scope);
     rclcpp::shutdown();
     return 0;
   } catch (const std::exception & e) {

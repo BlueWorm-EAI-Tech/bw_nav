@@ -9,6 +9,7 @@
   <depend>rclcpp</depend>
   <depend>domain_bridge</depend>
   <depend>bw_serial</depend>
+  <depend>bw_utils</depend>
   <depend>std_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>

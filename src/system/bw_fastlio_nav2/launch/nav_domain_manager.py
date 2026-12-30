@@ -80,6 +80,7 @@ def lock_session(root=None):
 
 
 def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp', excluded=()):
+    from bw_utils.dds_scope import shell_scope
     root = root or Path.home()/'.ros/bw_nav'
     root.mkdir(parents=True, exist_ok=True)
     if not sn or not sn.replace('_', 'a').isalnum() or sn[0].isdigit():
@@ -110,7 +111,7 @@ def reserve(sn, wanted, remote, root=None, rmw='rmw_cyclonedds_cpp', excluded=()
                 tmp.write_text(f'# {sn} launch pid={os.getpid()}\n'
                                f'[ -d /proc/{os.getpid()} ] || return 0\n'
                                f'export ROS_DOMAIN_ID={n}\n'
-                               f'export RMW_IMPLEMENTATION={rmw}\n')
+                               f'export RMW_IMPLEMENTATION={rmw}\n' + shell_scope())
                 tmp.replace(env)
             finally:
                 tmp.unlink(missing_ok=True)

@@ -68,7 +68,22 @@ make menu
 | 10 | `make autostart-enable` | 启用导航管理开机自启 |
 | 11 | `make autostart-disable` | 移除开机自启，保留用户服务、当前进程和 Linger，任务代理仍可按需启动 |
 
-**重启后验收**。第 2 项应显示 `Linger=yes` 和管理服务 `ActiveState=active`。第 3 项按 `install/bw_bt/share/bw_bt/config/bw_bt_v2.yaml` 检查两个域。以 `BW_H5CH88T2` 为例，默认控制域 0 应看到 `/BW_H5CH88T2/bw_patrol_bridge`，导航域 42 应看到 `/bw_patrol_host`。单独执行 `ros2 node list` 只能看到当前域。若节点缺失或重启次数持续增加，用第 4 项检查 Wi-Fi 网卡、设备 SN、ROS 环境和宿主重复启动情况，并核对任务代理所在控制域。
+**重启后验收**。第 2 项应显示 `Linger=yes` 和管理服务 `ActiveState=active`。第 3 项按 `install/bw_bt/share/bw_bt/config/bw_bt_v2.yaml` 检查两个域。若节点缺失或重启次数持续增加，用第 4 项检查 Wi-Fi 网卡、设备 SN、ROS 环境和宿主重复启动情况，并核对任务代理所在控制域。
+
+### 多机器人通信隔离
+
+在每台机器人上运行 `make nav-nodes`。以 `BW_H5CH88T2` 为例，管理服务常驻时应看到以下节点。
+
+| 默认域 | 节点 | 通信范围 |
+| --- | --- | --- |
+| 控制域 0 | `/BW_H5CH88T2/bw_patrol_bridge` | 继承控制侧 DDS 配置，多机共用时通过唯一 SN 区分设备 |
+| 导航域 42 | `/BW_H5CH88T2/bw_patrol_host` | 仅本机，其他机器人可使用相同域号 |
+
+导航和建图进程在 ROS 2 Humble 下使用 `ROS_LOCALHOST_ONLY=1`，支持 Cyclone DDS 和 Fast DDS。请勿将此开关写进全局终端配置。底盘管理、控制保护和巡检节点带 SN，跨域桥只转发指定设备的接口。Nav2、雷达、TF 仍使用原有接口。独立运行的驱动也必须在本机、相同域和相同回环配置下运行。此设置仅约束 ROS DDS，不限制雷达原生 UDP、Foxglove 或其他网络服务，也不提供身份认证。
+
+**升级旧服务**。停车并确认没有巡检、建图或待恢复的切图事务后，停止旧服务，执行 `./install.sh --build-only` 和 `make nav-check`。用 `systemctl --user cat bw-patrol-navigation.service bw-map-build.service` 核对实际加载的模板。若使用旧副本，先备份并合并现场参数，更新导航启动命令及建图域号，再运行 `systemctl --user daemon-reload`。已启用自启的服务可在下次开机生效。不要为验收开启底盘运动。
+
+**双机验收**。在同一网络的两台机器上分别检查双域节点。控制域按现场网络配置发现设备，导航域应只有本机的管理节点。分别在导航和建图阶段核对 `/map`、`/tf`、`/navigate_to_pose` 和 `/livox/lidar` 的发布者或服务端。在另一台机器人启动或停止相应服务时，本机不应出现或失去对应端点。同一台机器的建图与导航仍然互斥。
 
 标准目录为 `~/bw_nav`。已由代理注册的模板链接可直接复用。遇到同名自定义服务、旧版副本或已单独自启的实际导航时，工具会拒绝覆盖。用 `systemctl --user cat bw-patrol-host.service bw-patrol-navigation.service` 核对，备份旧文件后将现场参数迁移到 `~/.config/bw-patrol-navigation.env`，确认使用当前模板后再启用。自定义路径和驱动参数见[多点巡检宿主接入和恢复](src/system/bw_bt/PATROL_V2.md)。
 
@@ -114,7 +129,7 @@ bash mapping.sh
 2. 遥控机器人缓慢覆盖目标区域，尽量走闭环，避免急转。
 3. **停车后按一次回车**，保持静止，等终端提示「建图完成」。扫描时按 `Ctrl+C` 会取消本次建图。
 
-脚本自动加载 ROS 环境，默认打开 RViz，沿用当前 `ROS_DOMAIN_ID`。停车确认后，脚本执行全局 PGO，检查成功后关闭采集进程，再重建三维点云并生成 Nav2 导航和 BBS 重定位两套栅格。完成后可按下一节启动导航。
+脚本自动加载 ROS 环境，默认打开 RViz。建图仅使用本机 DDS，未指定 `ROS_DOMAIN_ID` 时使用 42。停车确认后，脚本执行全局 PGO，检查成功后关闭采集进程，再重建三维点云并生成 Nav2 导航和 BBS 重定位两套栅格。完成后可按下一节启动导航。
 
 - 无显示器时用 `bash mapping.sh --no-rviz`。
 - 三维点云的高度上限默认是 15 米。高厂房等场地需设得略高于最高扫描结构，例如 `bash mapping.sh --z-max 20`，以免裁掉重定位所需的高处特征。
@@ -124,7 +139,7 @@ bash mapping.sh
 
 #### 从 Skynet 巡检地图建图
 
-首次部署需要更新 Skynet（含 Nginx）、机器人任务代理 `bw_task_agent` 和本工作空间。以下示例使用 Ubuntu 22.04 的用户服务，工作空间为 `~/bw_nav`，ROS 域为 0。自定义部署时同步调整服务的 `WorkingDirectory`、`ExecStart` 和代理的 `BW_MAP_SOURCE_DIR`，服务的 ROS 域应与雷达一致。不要同时运行导航。宿主程序不监听 TCP，不需要 SSH 密钥。
+首次部署需要更新 Skynet（含 Nginx）、机器人任务代理 `bw_task_agent` 和本工作空间。以下示例使用 Ubuntu 22.04 的用户服务，工作空间为 `~/bw_nav`，本机建图域为 42。自定义部署时同步调整服务的 `WorkingDirectory`、`ExecStart` 和代理的 `BW_MAP_SOURCE_DIR`，服务的 ROS 域应与雷达一致。不要同时运行导航。宿主程序不监听 TCP，不需要 SSH 密钥。
 
 ```bash
 cd ~/bw_nav
@@ -188,7 +203,7 @@ if ($LASTEXITCODE -eq 0) { Start-Process .\map_preview.png }
 cd ~/bw_nav
 source install/setup.zsh
 
-ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
+ROS_DOMAIN_ID=42 python3 -m bw_utils.dds_scope ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
   rviz:=true
 ```
 
@@ -207,7 +222,7 @@ ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
 cd ~/bw_nav
 source install/setup.zsh
 
-ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
+ROS_DOMAIN_ID=42 python3 -m bw_utils.dds_scope ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
 ```
 
 确认返回 `success: true` 后，回到终端 1 按 `Ctrl+C` 停止建图。
@@ -218,7 +233,7 @@ ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}'
 cd ~/bw_nav
 source install/setup.zsh
 
-ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
+ROS_DOMAIN_ID=42 python3 -m bw_utils.dds_scope ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
   --scans-directory maps/pgo_session/Scans \
   --poses maps/pgo_session/optimized_poses_batch.txt \
   --output maps/pgo_session/map_consistent.pcd \
@@ -237,7 +252,7 @@ ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
 cd ~/bw_nav
 mkdir -p maps/nav2
 source install/setup.zsh
-ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
+ROS_DOMAIN_ID=42 python3 -m bw_utils.dds_scope ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
 ```
 
 </details>
@@ -249,12 +264,9 @@ ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py
 ```bash
 cd ~/bw_nav
 source install/setup.zsh
-
-# 按网络规划选择，避免与其它 ROS 2 节点重复（范围 0–232）
-export ROS_DOMAIN_ID=42
 ```
 
-> `ROS_DOMAIN_ID` 用于隔离同一网络中的 DDS 通信。如果与其它 ROS 2 节点（仿真环境、其他机器人、调试工具等）使用相同 ID，彼此的节点发现和话题流量会互相干扰，可能导致启动变慢、定位异常或导航性能下降。RViz、`./points` 等所有相关终端都需要设置相同的 `ROS_DOMAIN_ID`。
+> Skynet 管理的导航默认使用 42。独立手工启动默认 `nav_domain_id:=auto`，需要固定域时显式传入 `nav_domain_id:=42`。导航启动后，在本机新终端加载工作空间并执行 `source ~/.ros/bw_nav/nav_env.sh`，再启动 RViz 或使用 `ros2 node list --no-daemon`。该文件包含实际域号、RMW 和回环设置，只在导航运行期间有效。控制端请使用独立终端。
 
 单底盘：
 
@@ -294,7 +306,7 @@ ros2 launch bw_fastlio_nav2 mid360_nav2_localization.launch.py \
 
 ### 3. 点位记录与导航
 
-导航程序启动后，在设置了相同 `ROS_DOMAIN_ID` 的终端、工作空间根目录执行：
+导航程序启动后，在本机工作空间根目录执行以下命令。`./points` 自动加载当前导航环境。
 
 ```bash
 ./points          # 记录当前位姿，按提示确认并输入点位名称

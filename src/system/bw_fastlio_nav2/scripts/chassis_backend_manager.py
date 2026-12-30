@@ -120,7 +120,7 @@ def main(config):
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, shutdown)
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
-    node = rclpy.create_node('chassis_backend_manager')
+    node = rclpy.create_node('chassis_backend_manager', namespace=f'/{sn}')
     log = node.get_logger()
     frames = Frames()
     from rclpy.qos import qos_profile_sensor_data

@@ -494,6 +494,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     ensure_ros_environment()
     try:
+        from bw_utils.dds_scope import apply_local
+        apply_local()
         if args.name is None:
             return record_mode()
         name = validate_name(args.name)

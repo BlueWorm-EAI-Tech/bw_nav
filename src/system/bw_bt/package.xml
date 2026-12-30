@@ -16,7 +16,7 @@
   <depend>nlohmann_json</depend>
   <exec_depend>bw_planning_zones</exec_depend>
   <exec_depend>rclpy</exec_depend>
-  <exec_depend>bw_utils</exec_depend>
+  <depend>bw_utils</depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-pil</exec_depend>
   <depend>rclcpp</depend>

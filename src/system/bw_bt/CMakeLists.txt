@@ -5,6 +5,7 @@ find_package(ament_cmake REQUIRED)
 find_package(action_msgs REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(behaviortree_cpp_v3 REQUIRED)
+find_package(bw_utils REQUIRED)
 find_package(nav2_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
@@ -22,7 +23,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(bw_bt_node PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 ament_target_dependencies(bw_bt_node
-  action_msgs ament_index_cpp behaviortree_cpp_v3 nav2_msgs nav_msgs diagnostic_msgs
+  action_msgs ament_index_cpp behaviortree_cpp_v3 bw_utils nav2_msgs nav_msgs diagnostic_msgs
   rclcpp rclcpp_action std_msgs tf2 tf2_ros yaml_cpp_vendor)
 target_link_libraries(bw_bt_node nlohmann_json::nlohmann_json)
 

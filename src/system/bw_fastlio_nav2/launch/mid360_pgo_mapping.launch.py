@@ -5,8 +5,10 @@ import sys
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
+from bw_utils.dds_scope import launch_scope
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, TimerAction
+from launch.actions import SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -175,6 +177,8 @@ def generate_launch_description():
                 description="FAST-LIO configuration file.",
             ),
             OpaqueFunction(function=_lock_mapping),
+            SetEnvironmentVariable('ROS_DOMAIN_ID', os.environ.get('ROS_DOMAIN_ID') or '42'),
+            *launch_scope(),
             livox_driver,
             TimerAction(period=3.0, actions=[fast_lio]),
             TimerAction(period=4.0, actions=[live_ground_grid]),

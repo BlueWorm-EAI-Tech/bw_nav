@@ -85,6 +85,9 @@ else
     # colcon 的环境脚本可能引用未设置的变量。
     source install/setup.bash
     command -v ros2 >/dev/null || fail "未找到 ros2，请检查 ROS 2 Humble 环境"
+    # 启动、节点检查、PGO 服务调用及重建必须在同一台机器的回环接口上进行。
+    export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}
+    local_ros=(python3 -m bw_utils.dds_scope ros2)
     mkdir -p maps/runs maps/nav2 "$HOME/.ros/bw_nav"
     # 与独立导航域共享互斥锁，直到地图切换或回滚完成。仅刷新预览无需加锁。
     exec 8>>"$HOME/.ros/bw_nav/navigation.lock"
@@ -98,7 +101,7 @@ flock -n 9 || fail "当前工作空间已有建图脚本在运行"
 # 只在宿主服务模式检查同域冲突，不自动停止导航或接管底盘。
 check_idle() {
     local stage=$1 domain=${ROS_DOMAIN_ID:-0} nodes node sn conflicts=''
-    nodes=$(timeout 12 ros2 node list --no-daemon --spin-time 2) ||
+    nodes=$(timeout 12 "${local_ros[@]}" node list --no-daemon --spin-time 2) ||
         fail "${stage}无法确认 ROS 节点状态（ROS_DOMAIN_ID=$domain）"
     if ! sn=$(python3 -c 'from bw_utils import get_robot_sn; print(get_robot_sn())') ||
         [[ ! $sn =~ ^BW_[A-Z0-9]{8}$ ]]; then
@@ -193,7 +196,7 @@ echo "[1/4] 保持机器人静止，等待第一帧。ROS_DOMAIN_ID=${ROS_DOMAIN
 echo "建图日志：$run/mapping.log"
 # 仅启动后台任务时启用作业控制，使它有独立的进程组并接收 SIGINT。
 set -m
-ros2 launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
+"${local_ros[@]}" launch bw_fastlio_nav2 mid360_pgo_mapping.launch.py \
     save_directory:="$session" rviz:="$rviz" </dev/null >"$run/mapping.log" 2>&1 9>&- &
 mapper_pid=$!
 set +m
@@ -220,7 +223,7 @@ done
 echo "[2/4] 正在执行全局 PGO，请保持静止。"
 while true; do
     # Humble 的 CLI 即使收到 success=False 也可能返回退出码 0。
-    if ! timeout --foreground 600 ros2 service call /pgo_batch_optimize std_srvs/srv/Trigger '{}' \
+    if ! timeout --foreground 600 "${local_ros[@]}" service call /pgo_batch_optimize std_srvs/srv/Trigger '{}' \
         2>&1 | tee "$run/pgo.log"; then
         echo "PGO 服务调用失败或超时。" >&2
     elif ! grep -Eq '(^[[:space:]]*success:[[:space:]]*(true|True)[[:space:]]*$|Trigger_Response\(success=True,)' "$run/pgo.log"; then
@@ -238,14 +241,14 @@ done
 stop_mapper
 
 echo "[3/4] 正在重建三维地图，高度上限 $z_max 米。"
-ros2 run bw_fastlio_nav2 rebuild_pgo_consistent_map \
+"${local_ros[@]}" run bw_fastlio_nav2 rebuild_pgo_consistent_map \
     --scans-directory "$session/Scans" --poses "$poses" --output "$cloud" \
     --voxel-size 0.05 --min-observations 2 --max-range 60 \
     --z-min -0.60 --z-max "$z_max"
 [[ -s $cloud ]] || fail "未生成 $cloud"
 
 echo "[4/4] 正在生成 Nav2 导航栅格和 BBS 重定位栅格。"
-ros2 launch bw_fastlio_nav2 generate_nav2_maps.launch.py \
+"${local_ros[@]}" launch bw_fastlio_nav2 generate_nav2_maps.launch.py \
     pcd_map:="$cloud" poses:="$poses" output_dir:="$grids"
 for file in "$grids"/mid360_pgo_{csf,bbs}.{pgm,yaml}; do
     [[ -s $file ]] || fail "栅格文件缺失或为空：$file"

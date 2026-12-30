@@ -179,6 +179,9 @@ class AutostartTests(unittest.TestCase):
         self.assertEqual([c.kwargs['env']['ROS_DOMAIN_ID'] for c in self.commands.call_args_list], ['5', '44'])
         for call in self.commands.call_args_list:
             self.assertIn('ros2 node list --no-daemon', call.args[2])
+        control, navigation = self.commands.call_args_list
+        self.assertIn('bw_utils.dds_scope --control ros2', control.args[2])
+        self.assertIn('bw_utils.dds_scope ros2', navigation.args[2])
 
     def test_pending_switch_warns_without_changing_journal(self):
         journal = self.home / 'maps/switch.json'
@@ -192,7 +195,9 @@ class AutostartTests(unittest.TestCase):
     def test_service_defaults(self):
         self.assertIn(b'Restart=always', FILES[nav.HOST])
         self.assertIn(b'patrol_v2.launch.py', FILES[nav.HOST])
-        for flag in (b'BW_ENABLE_MOTION=false', b'start_bw_bt:=false', b'patrol_guard:=true'):
+        self.assertNotIn(b'dds_scope', FILES[nav.HOST])
+        for flag in (b'BW_ENABLE_MOTION=false', b'start_bw_bt:=false', b'patrol_guard:=true',
+                     b'python3 -m bw_utils.dds_scope ros2 launch'):
             self.assertIn(flag, FILES[nav.NAV])
 
 
