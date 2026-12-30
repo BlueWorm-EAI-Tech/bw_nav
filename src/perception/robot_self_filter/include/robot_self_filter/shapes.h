@@ -162,6 +162,7 @@ namespace shapes
       triangleCount = 0;
       triangles     = nullptr;
       normals       = nullptr;
+      hullPadding   = 0.0;
     }
 
     Mesh(unsigned int vCount, unsigned int tCount) : Shape()
@@ -172,6 +173,7 @@ namespace shapes
       triangleCount = tCount;
       triangles     = new unsigned int[tCount * 3];
       normals       = new double[tCount * 3];
+      hullPadding   = 0.0;
     }
 
     virtual ~Mesh()
@@ -201,6 +203,9 @@ namespace shapes
     /** \brief the normal to each triangle unit vector represented
         as (x,y,z)  */
     double*       normals;
+
+    /** \brief conservative margin added to the computed convex hull */
+    double        hullPadding;
   };
 
   /** \brief Definition of a plane with equation ax + by + cz + d = 0 */

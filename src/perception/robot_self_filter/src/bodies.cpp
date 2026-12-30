@@ -520,8 +520,10 @@ void ConvexMesh::useDimensions(const shapes::Shape *shape)
     if (vy < minY) minY = vy;
     if (vz < minZ) minZ = vz;
   }
+  const double hull_padding = mesh->hullPadding;
   shapes::Box *box_shape = new shapes::Box(maxX-minX, maxY-minY, maxZ-minZ);
   m_boundingBox.setDimensions(box_shape);
+  m_boundingBox.setPadding(hull_padding, hull_padding, hull_padding);
   delete box_shape;
 
   m_boxOffset.setValue((minX+maxX)/2.0, (minY+maxY)/2.0, (minZ+maxZ)/2.0);
@@ -559,7 +561,7 @@ void ConvexMesh::useDimensions(const shapes::Shape *shape)
       double dist = v.distance2(m_meshCenter);
       if (dist > m_meshRadiusB) m_meshRadiusB = dist;
     }
-    m_meshRadiusB = std::sqrt(m_meshRadiusB);
+    m_meshRadiusB = std::sqrt(m_meshRadiusB) + hull_padding;
 
     m_triangles.reserve(hr.m_Indices.size());
     for (unsigned int j=0; j<hr.mNumFaces; j++)
@@ -584,13 +586,15 @@ void ConvexMesh::useDimensions(const shapes::Shape *shape)
         planeNormal.normalize();
         Eigen::Vector4d planeEq;
         planeEq << planeNormal.x(), planeNormal.y(), planeNormal.z(), -planeNormal.dot(p1);
-        unsigned int behindPlane = countVerticesBehindPlane(planeEq);
-        if (behindPlane > 0)
-        {
-          Eigen::Vector4d planeEq2 = -planeEq;
-          unsigned int behindPlane2 = countVerticesBehindPlane(planeEq2);
-          if (behindPlane2 < behindPlane) planeEq = planeEq2;
-        }
+        // Orient using the interior centroid instead of scanning every vertex
+        // per face (which was O(faces * vertices) for dense CAD meshes).
+        const double center_side = planeEq(0) * m_meshCenter.x() +
+          planeEq(1) * m_meshCenter.y() + planeEq(2) * m_meshCenter.z() + planeEq(3);
+        if (center_side > 0.0)
+          planeEq = -planeEq;
+        // Expand outward by the voxel sampling bound so the hull still
+        // contains every original mesh vertex conservatively.
+        planeEq(3) -= hull_padding;
         m_planes.push_back(planeEq);
         m_triangles.push_back(i0);
         m_triangles.push_back(i1);
@@ -631,16 +635,6 @@ bool ConvexMesh::isPointInsidePlanes(const tf2::Vector3 &point) const
     if (dist > 0.0) return false;
   }
   return true;
-}
-unsigned int ConvexMesh::countVerticesBehindPlane(const Eigen::Vector4d &planeNormal) const
-{
-  unsigned int result = 0;
-  for (auto &v : m_vertices)
-  {
-    double dist = planeNormal(0)*v.x() + planeNormal(1)*v.y() + planeNormal(2)*v.z() + planeNormal(3);
-    if (dist > 1e-6) result++;
-  }
-  return result;
 }
 
 } // namespace bodies

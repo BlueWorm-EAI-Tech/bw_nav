@@ -258,7 +258,6 @@ protected:
   void updateInternalData() override;
 
   bool isPointInsidePlanes(const tf2::Vector3 &point) const;
-  unsigned int countVerticesBehindPlane(const Eigen::Vector4d &planeNormal) const;
 
   std::vector<Eigen::Vector4d> m_planes;
   std::vector<tf2::Vector3>    m_vertices;

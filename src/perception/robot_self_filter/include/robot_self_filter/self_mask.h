@@ -253,7 +253,8 @@ public:
 
         tf2::Transform tf2_transform(q, t);
         sl.body->setPose(tf2_transform * sl.constTransf);
-        sl.unscaledBody->setPose(tf2_transform * sl.constTransf);
+        if (sl.unscaledBody != sl.body)
+          sl.unscaledBody->setPose(tf2_transform * sl.constTransf);
       }
       catch(const tf2::TransformException &error)
       {
@@ -305,9 +306,11 @@ public:
 
   int getMaskContainment(const tf2::Vector3 &pt) const
   {
-    for (auto &sl : bodies_)
+    for (size_t i = 0; i < bodies_.size(); ++i)
     {
-      if (sl.body->containsPoint(pt))
+      const auto &sl = bodies_[i];
+      if ((pt - bspheres_[i].center).length2() <= bspheresRadius2_[i] &&
+          sl.body->containsPoint(pt))
         return INSIDE;
     }
     return OUTSIDE;
@@ -316,9 +319,13 @@ public:
   int getMaskIntersection(const tf2::Vector3 &pt,
                           const std::function<void(const tf2::Vector3&)> &intersectionCallback = nullptr) const
   {
-    for (auto &sl : bodies_)
-      if (sl.unscaledBody->containsPoint(pt))
+    for (size_t i = 0; i < bodies_.size(); ++i)
+    {
+      const auto &sl = bodies_[i];
+      if ((pt - unscaledBspheres_[i].center).length2() <= unscaledBspheresRadius2_[i] &&
+          sl.unscaledBody->containsPoint(pt))
         return INSIDE;
+    }
 
     tf2::Vector3 dir = sensor_pos_ - pt;
     double lng = dir.length();
@@ -375,8 +382,8 @@ protected:
   {
     for (auto &sl : bodies_)
     {
+      if (sl.unscaledBody && sl.unscaledBody != sl.body) delete sl.unscaledBody;
       if (sl.body)         delete sl.body;
-      if (sl.unscaledBody) delete sl.unscaledBody;
     }
     bodies_.clear();
   }
@@ -504,7 +511,9 @@ protected:
 
           // compute volume
           sl.volume        = sl.body->computeVolume();
-          sl.unscaledBody  = bodies::createBodyFromShape(shape);
+          // Mesh bodies apply no scale/padding, so both bodies are identical.
+          sl.unscaledBody  = sl.body->getType() == shapes::MESH ?
+            sl.body : bodies::createBodyFromShape(shape);
 
           bodies_.push_back(sl);
         }

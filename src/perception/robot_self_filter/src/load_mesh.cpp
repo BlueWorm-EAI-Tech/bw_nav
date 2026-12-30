@@ -469,6 +469,11 @@ shapes::Mesh* createMeshFromBinaryStlData(const char* data, unsigned int size)
 {
   constexpr unsigned int header_size = 84U;
   constexpr std::uint64_t triangle_record_size = 50U;
+  // 3 mm voxel sampling keeps the convex hull within ~2.6 mm of the original
+  // surface while reducing million-triangle CAD meshes to a few thousand points.
+  constexpr double voxel_size = 0.003;
+  constexpr std::int64_t voxel_bias = 1LL << 20;
+  constexpr std::uint64_t voxel_mask = (1ULL << 21) - 1ULL;
   if (data == nullptr || size < header_size)
     return nullptr;
 
@@ -480,41 +485,58 @@ shapes::Mesh* createMeshFromBinaryStlData(const char* data, unsigned int size)
 
   const std::uint64_t required_size = static_cast<std::uint64_t>(header_size) +
     triangle_record_size * static_cast<std::uint64_t>(numTriangles);
-  if (required_size <= static_cast<std::uint64_t>(size))
+  if (required_size > static_cast<std::uint64_t>(size))
+    return nullptr;
+
+  std::vector<std::uint64_t> voxels;
+  voxels.reserve(static_cast<size_t>(numTriangles) * 3U);
+  auto append = [&](double x, double y, double z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+      return;
+    const std::int64_t ix = static_cast<std::int64_t>(std::floor(x / voxel_size)) + voxel_bias;
+    const std::int64_t iy = static_cast<std::int64_t>(std::floor(y / voxel_size)) + voxel_bias;
+    const std::int64_t iz = static_cast<std::int64_t>(std::floor(z / voxel_size)) + voxel_bias;
+    if (ix < 0 || ix > static_cast<std::int64_t>(voxel_mask) ||
+        iy < 0 || iy > static_cast<std::int64_t>(voxel_mask) ||
+        iz < 0 || iz > static_cast<std::int64_t>(voxel_mask))
+      return;
+    voxels.push_back((static_cast<std::uint64_t>(ix) << 42) |
+                     (static_cast<std::uint64_t>(iy) << 21) |
+                     static_cast<std::uint64_t>(iz));
+  };
+
+  for (std::uint32_t currentTriangle = 0; currentTriangle < numTriangles; ++currentTriangle)
   {
-    std::vector<tf2::Vector3> vertices;
-    vertices.reserve(static_cast<size_t>(numTriangles) * 3U);
-
-    for (std::uint32_t currentTriangle = 0; currentTriangle < numTriangles; ++currentTriangle)
-    {
-      // skip the normal
-      pos += 12;
-
-      // read vertices
-      tf2::Vector3 v1, v2, v3;
-      float floats[9];
-      std::memcpy(floats, pos, sizeof(floats));
-      v1.setX(floats[0]);
-      v1.setY(floats[1]);
-      v1.setZ(floats[2]);
-      v2.setX(floats[3]);
-      v2.setY(floats[4]);
-      v2.setZ(floats[5]);
-      v3.setX(floats[6]);
-      v3.setY(floats[7]);
-      v3.setZ(floats[8]);
-
-      pos += 36; // 3 vertices * 3 floats each * 4 bytes
-      // skip attribute
-      pos += 2;
-
-      vertices.push_back(v1);
-      vertices.push_back(v2);
-      vertices.push_back(v3);
-    }
-    return createMeshFromVertices(vertices);
+    pos += 12;  // skip the normal
+    float values[9];
+    std::memcpy(values, pos, sizeof(values));
+    pos += 36;  // three vertices
+    append(values[0], values[1], values[2]);
+    append(values[3], values[4], values[5]);
+    append(values[6], values[7], values[8]);
+    pos += 2;  // skip attribute
   }
-  return nullptr;
+
+  std::sort(voxels.begin(), voxels.end());
+  voxels.erase(std::unique(voxels.begin(), voxels.end()), voxels.end());
+  if (voxels.empty())
+    return nullptr;
+
+  shapes::Mesh* mesh = new shapes::Mesh();
+  mesh->vertexCount = static_cast<unsigned int>(voxels.size());
+  mesh->vertices = new double[static_cast<size_t>(mesh->vertexCount) * 3U];
+  for (size_t i = 0; i < voxels.size(); ++i)
+  {
+    const std::uint64_t key = voxels[i];
+    const double ix = static_cast<double>((key >> 42) & voxel_mask) - voxel_bias;
+    const double iy = static_cast<double>((key >> 21) & voxel_mask) - voxel_bias;
+    const double iz = static_cast<double>(key & voxel_mask) - voxel_bias;
+    mesh->vertices[3U * i] = (ix + 0.5) * voxel_size;
+    mesh->vertices[3U * i + 1U] = (iy + 0.5) * voxel_size;
+    mesh->vertices[3U * i + 2U] = (iz + 0.5) * voxel_size;
+  }
+  mesh->hullPadding = 0.5 * std::sqrt(3.0) * voxel_size;
+  return mesh;
 }
 
 shapes::Mesh* createMeshFromBinaryDAE(const char* filename)

@@ -56,6 +56,7 @@ shapes::Shape* shapes::cloneShape(const shapes::Shape *shape)
 	{
 	    const Mesh *src = static_cast<const Mesh*>(shape);
 	    Mesh *dest = new Mesh(src->vertexCount, src->triangleCount);
+	    dest->hullPadding = src->hullPadding;
 	    unsigned int n = 3 * src->vertexCount;
 	    for (unsigned int i = 0 ; i < n ; ++i)
 		dest->vertices[i] = src->vertices[i];
