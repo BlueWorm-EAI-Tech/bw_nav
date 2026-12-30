@@ -41,6 +41,37 @@ cd ~/bw_nav
 
 完整安装会将实际安装用户加入 `dialout` 组，授予该组管理的串口访问权限。通过 sudo 启动时使用原调用用户，直接以 root 启动则跳过。新加入后请重新登录。仅检查、演练、单独编译或仅配置 DDS 不会修改用户组。
 
+### Skynet 导航管理开机自启
+
+在 Ubuntu 宿主机上，以运行机器人的普通用户配置一次。先确认旧的巡检、建图和导航都已停止，核对地图目录中是否存在未完成的 `switch.json`。宿主启动时会优先恢复未完成的切图，可能重启原导航服务，不要手动删除事务文件。容器内的任务代理也使用宿主机的导航管理服务。
+
+首次安装完成后，直接执行 `make menu` 选择 **10**。已有部署更新源码后，执行以下命令。
+
+```bash
+cd ~/bw_nav
+./install.sh --build-only
+make menu
+```
+
+第 10 项等同于 `make autostart-enable`。它检查安装文件和 ROS 域，注册两个用户服务，只给 `bw-patrol-host.service` 添加开机自启。需要时会通过 sudo 启用当前用户的 Linger，保证无人登录也能启动。请勿使用 `sudo make`。配置成功后下次开机生效，当前进程保持原状。若现场已确认安全且希望本次开机立即生效，可执行 `systemctl --user start bw-patrol-host.service`。
+
+- `bw-patrol-host.service` 常驻，接收地图和巡检命令。进程退出后 systemd 等待 5 秒重新启动，手动停止仍然有效。请勿再单独运行 `patrol_v2.launch.py`。
+- `bw-patrol-navigation.service` 按需启动雷达、定位和 Nav2。正常空闲时不会随开机启动。通过 Skynet 下发地图或选择「启动 / 重新定位」时仍会进行安全检查。模板默认关闭运动许可。
+- `bw-map-build.service` 按下文单独配置。菜单不会修改建图自启或遥操作服务。
+
+| 菜单 | 命令 | 用途 |
+| --- | --- | --- |
+| 1 | `make nav-check` | 检查工作空间、域配置和服务模板 |
+| 2 | `make autostart-status` | 查看 Linger、服务文件、运行状态和重启次数 |
+| 3 | `make nav-nodes` | 分别查看控制域和导航域的节点 |
+| 4 | `make nav-logs` | 查看本次开机最近 100 条导航服务日志 |
+| 10 | `make autostart-enable` | 启用导航管理开机自启 |
+| 11 | `make autostart-disable` | 移除开机自启，保留用户服务、当前进程和 Linger，任务代理仍可按需启动 |
+
+**重启后验收**。第 2 项应显示 `Linger=yes` 和管理服务 `ActiveState=active`。第 3 项按 `install/bw_bt/share/bw_bt/config/bw_bt_v2.yaml` 检查两个域。以 `BW_H5CH88T2` 为例，默认控制域 0 应看到 `/BW_H5CH88T2/bw_patrol_bridge`，导航域 42 应看到 `/bw_patrol_host`。单独执行 `ros2 node list` 只能看到当前域。若节点缺失或重启次数持续增加，用第 4 项检查 Wi-Fi 网卡、设备 SN、ROS 环境和宿主重复启动情况，并核对任务代理所在控制域。
+
+标准目录为 `~/bw_nav`。已由代理注册的模板链接可直接复用。遇到同名自定义服务、旧版副本或已单独自启的实际导航时，工具会拒绝覆盖。用 `systemctl --user cat bw-patrol-host.service bw-patrol-navigation.service` 核对，备份旧文件后将现场参数迁移到 `~/.config/bw-patrol-navigation.env`，确认使用当前模板后再启用。自定义路径和驱动参数见[多点巡检宿主接入和恢复](src/system/bw_bt/PATROL_V2.md)。
+
 ### 从已有工作空间迁移
 
 先停巡检、导航和建图，停止旧的建图用户服务。保留旧工作空间以便回退。在装好 ROS 和依赖的机器上，打开未加载旧工作空间的终端，在旧工作空间根目录执行以下命令。

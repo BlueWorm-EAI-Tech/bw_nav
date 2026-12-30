@@ -2,12 +2,12 @@
 
 ## 先决条件
 
-原有 bw_bt.launch.py 保留双点协议。多点模式先停止旧宿主和导航，再由代理按需启动独立的 patrol_v2.launch.py 和受管导航服务。宿主使用真实时钟，限制每台机器只有一个 bw_bt、一个 Nav2 和一个底盘指令转发器。不要在两台机器人之间共享导航域中的绝对话题。控制域可共用，命名空间必须是各自的 SN。机器人时钟需与服务器同步。控制域和导航域均须隔离非授权 DDS 写入。消息中的 UUID 用于关联，不提供 DDS 鉴权。
+原有 bw_bt.launch.py 保留双点协议。多点模式先停止旧宿主和导航，配置独立的 patrol_v2.launch.py 开机常驻，实际导航由宿主按需启动。宿主使用真实时钟，限制每台机器只有一个 bw_bt、一个 Nav2 和一个底盘指令转发器。不要在两台机器人之间共享导航域中的绝对话题。控制域可共用，命名空间必须是各自的 SN。机器人时钟需与服务器同步。控制域和导航域均须隔离非授权 DDS 写入。消息中的 UUID 用于关联，不提供 DDS 鉴权。
 
 1. 在机器人 Ubuntu 环境构建 bw_bt、bw_fastlio_nav2、bw_planning_zones 及依赖。核对 Python 的 rclpy、tf2_ros、Pillow、PyYAML、Shapely 和 Nav2 消息。核实控制域和导航域中实际的话题及 QoS，确保机器人使用 /nav2_odom、/cloud_self_filtered、/local_costmap/costmap、/map、/alignment_status、/planning_zones/mask、/plan 和 /navigate_to_pose。
 2. 建图保留人工遥控采集，按 FAST-LIO、回环、PGO、CSF/BBS 流程出图。原生编辑器中用“＋ 区域”选点，“闭合”保存多边形或“生成虚拟墙”把开放折线按墙宽转成禁行多边形。确认边界、禁区、地图和定位点云一致后导出。只读快照不可原地编辑，修改后需发布新地图。
 3. 配置同一用户的持久目录。默认根目录为 ~/.local/state/bw-task-agent/maps。代理负责下载，宿主需要读 downloads/releases，写 snapshots、navigation 软链接及状态文件。不要给无关用户写权限。代理容器只读挂载宿主快照目录，绑定和下载目录保留代理所需写权限。
-4. 标准原生部署在 ~/bw_nav 更新源码并用 ./install.sh --build-only 构建，确认 install/bw_bt/share/bw_bt/config 下有 bw-patrol-host.service 和 bw-patrol-navigation.service。用户级 systemd 须可用。代理在无宿主订阅时只补建缺少的用户服务链接，并启动独立宿主。已有服务文件不会被覆盖，升级时须合并模板变更，尤其是导航 launch 中的 publish_start_pose:=false。容器或自定义安装需事先在宿主侧注册服务并启动独立宿主。
+4. 在 Ubuntu 宿主机的 `~/bw_nav` 更新源码并执行 `./install.sh --build-only`，确认没有待恢复事务后按[开机自启说明](../../../README.md#skynet-导航管理开机自启)用 `make menu` 第 10 项配置。下次开机后用第 2、3 项检查用户服务和两个域的节点。需要提前启动时，先核实现场安全，再执行 `systemctl --user start bw-patrol-host.service`。原生任务代理仍可在无订阅时补建缺少的链接并按需启动独立宿主。代理在容器内时必须由宿主机管理服务。自定义安装须自行注册和维护两个用户服务，升级时合并模板变更，尤其是导航 launch 中的 publish_start_pose:=false。
 5. 在 Skynet 地图总览选择设备和版本，确认无人工控制和巡检，点击「地图操作 → 下发地图」。首次下发自动创建导航入口。冷启动要求代理观测到整机持续待机、没有控制输入、导航服务已停且无冲突发布者。已有导航时要求连续静止的里程计。成功后自动绑定定位，无需在终端初始化地图。
 
 ## 服务与控制权

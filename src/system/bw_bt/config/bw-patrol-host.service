@@ -11,7 +11,8 @@ ExecStart=/bin/bash -ec 'source "$BW_NAV_SETUP" && exec ros2 launch bw_bt patrol
 KillSignal=SIGINT
 KillMode=control-group
 TimeoutStopSec=25
-Restart=on-failure
+# ros2 launch 在子节点退出后也可能正常返回。显式 systemctl stop 仍会停止服务。
+Restart=always
 RestartSec=5
 
 [Install]

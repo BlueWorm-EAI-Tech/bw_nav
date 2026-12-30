@@ -852,6 +852,7 @@ run_build() {
 
   if (( rc == 0 )); then
     ok "编译完成"
+    info "在 ~/bw_nav 执行 make menu，选择 10 可设置导航管理服务开机自启"
     BUILD_RESULT="成功（${#pkgs[@]} 个包）"
   else
     err "编译失败（colcon 退出码 ${rc}）"
