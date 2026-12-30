@@ -10,6 +10,8 @@ import signal
 ROOT = Path(__file__).resolve().parent
 MAPS = ROOT / 'maps'
 MAX_IMAGE = 6 * 1024 * 1024
+# 代理每 5 秒独立轮询，本机进程失联才回收建图，不等待云端 HTTP。
+LOCAL_HEARTBEAT_TIMEOUT = 90
 
 
 async def send(writer, phase, **fields):
@@ -18,8 +20,8 @@ async def send(writer, phase, **fields):
     await asyncio.wait_for(writer.drain(), 15)
 
 
-async def command(reader):
-    data = await asyncio.wait_for(reader.readline(), 30)
+async def command(reader, timeout=30):
+    data = await asyncio.wait_for(reader.readline(), timeout)
     if not data:
         raise ConnectionError('代理断开')
     return data.rstrip(b'\n')
@@ -83,7 +85,7 @@ class Host:
                 await send(writer, phase, **({'png': png} if png else {}))
                 if phase == 'saved':
                     return
-                action = await command(reader)
+                action = await command(reader, LOCAL_HEARTBEAT_TIMEOUT)
                 if action == b'cancel' and phase != 'saving':
                     await shutdown(process)
                     await send(writer, 'cancelled')
