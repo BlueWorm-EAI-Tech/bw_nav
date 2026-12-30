@@ -16,8 +16,8 @@ MENU = {
     '2': ('autostart-status', '查看运行和开机自启状态'),
     '3': ('nav-nodes', '查看控制域和导航域节点'),
     '4': ('nav-logs', '查看本次开机的服务日志'),
-    '10': ('autostart-enable', '添加导航管理服务开机自启（不立即启动）'),
-    '11': ('autostart-disable', '移除导航管理服务开机自启（不停止运行）'),
+    '10': ('autostart-enable', '添加导航管理服务开机自启'),
+    '11': ('autostart-disable', '移除导航管理服务开机自启'),
 }
 
 
