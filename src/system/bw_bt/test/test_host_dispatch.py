@@ -194,6 +194,34 @@ def test_cold_host_requires_standby_and_no_existing_navigation():
         assert not h.can_start_cold(dict(standby=True))
 
 
+def test_menu_is_bound_to_current_host_and_snapshot(tmp_path):
+    mod = load_host()
+    h = object.__new__(mod.Host)
+    h.boot = str(uuid4())
+    h.active = dict(map_uid=str(uuid4()), version_uid=str(uuid4()), version=3,
+                    sha256='a' * 64, snapshot_id='b' * 64)
+    h.maps = NS(journal=tmp_path / 'switch.json')
+    h.menu_status, h.map_result, h.pool = Mock(), Mock(), Mock()
+    h.map_job = h.last_reply = h.route = h.interrupted = None
+    h.paused = True
+    h.report_navigation()
+    status = json.loads(h.menu_status.publish.call_args.args[0].data)
+    assert status['issue'] == '导航已停止' and not status['busy'] and not status['motion_ready']
+    request = dict(h.active, protocol=1, command_uid=str(uuid4()), identity_uid=str(uuid4()),
+                   menu_boot_id=status['boot_id'], menu_snapshot_id=status['snapshot_id'],
+                   queue_id='local-menu', action='map.restart', expires_unix=time.time()+60)
+    for change in [dict(menu_boot_id=str(uuid4())), dict(menu_snapshot_id='c'*64), dict(version=2)]:
+        h.activate(NS(data=json.dumps(dict(request, **change))))
+        assert json.loads(h.map_result.publish.call_args.args[0].data)['state'] == 'failed'
+    h.pool.submit.assert_not_called()
+    h.stopped = lambda: False
+    h.can_start_cold = lambda req: True
+    h.activate(NS(data=json.dumps(request)))
+    h.pool.submit.assert_called_once()
+    h.report_navigation()
+    assert json.loads(h.menu_status.publish.call_args.args[0].data)['busy']
+
+
 def test_costmap_proves_each_forbidden_cell_is_blocked():
     mod=load_host()
     mask=bytes([0,100,100,0,100])

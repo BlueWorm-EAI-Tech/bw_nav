@@ -88,6 +88,8 @@ class Host:
         self.status = server.create_publisher(String, 'patrol/v2/status', 1)
         self.position = server.create_publisher(String, 'navigation/state', 1)
         self.map_result = server.create_publisher(String, 'maps/navigation/result', 10)
+        self.menu_status = server.create_publisher(String, 'maps/navigation/status', 1)
+        server.create_timer(.2, self.report_navigation)
         server.create_subscription(String, 'patrol/v2/command', self.command, 10)
         server.create_subscription(String, 'maps/navigation/command', self.activate, 10)
         nav.create_subscription(String, '/planning_zones/snapshot', self.on_loaded, 1)
@@ -229,6 +231,23 @@ class Host:
             return False
         return not self.route and not self.goal and not self.pending
 
+    def report_navigation(self):
+        """管理菜单单独报告静止定位与运动防护，避免把巡检心跳当作导航健康。"""
+        if not self.menu_status.get_subscription_count():
+            return
+        if self.map_job or self.maps.journal.exists():
+            issue = '正在切换或恢复地图'
+        elif not self.active:
+            issue = '请先通过 Skynet 下发地图'
+        elif self.paused:
+            issue = '导航已停止'
+        else:
+            issue = activation_issue(self, self.manifest, time.monotonic())
+        send(self.menu_status, boot_id=self.boot, sent_at=time.time(), issue=issue,
+             busy=bool(self.map_job or self.route or self.interrupted or self.maps.journal.exists()),
+             motion_ready=not issue and self.healthy(self.manifest),
+             snapshot_id=self.active['snapshot_id'] if self.active else None)
+
     def activate(self, msg):
         try:
             req = json.loads(msg.data)
@@ -245,11 +264,18 @@ class Host:
                     self.map_seen = time.monotonic()
                     self.canceled |= bool(req.get('cancel'))
                     self.reply_progress()
+                elif 'menu_boot_id' in req:
+                    send(self.map_result, **dict(req, state='failed', error='已有地图操作正在进行'))
                 return
             if req.get('cancel'):
                 return
             if self.route or self.interrupted or self.maps.journal.exists():
                 send(self.map_result, **dict(req, state='failed', error='存在巡检或地图尚未恢复'))
+                return
+            same = self.active and all(self.active[k] == req[k] for k in ('version_uid','sha256','map_uid','version'))
+            if 'menu_boot_id' in req and (self.boot != req['menu_boot_id'] or not same
+                                          or self.active['snapshot_id'] != req.get('menu_snapshot_id')):
+                send(self.map_result, **dict(req, state='failed', error='宿主或当前地图已变更，请重新检查'))
                 return
             warm = bool(self.active and self.stopped())
             if not warm and not self.can_start_cold(req):
@@ -261,7 +287,6 @@ class Host:
                 else:
                     send(self.map_result, **dict(req, state='failed', error='未确认停稳，请检查底盘、里程计和导航服务'))
                 return
-            same = self.active and all(self.active[k] == req[k] for k in ('version_uid','sha256','map_uid','version'))
             if req['action'] == 'map.stop' and not same:
                 send(self.map_result, **dict(req, state='failed', error='请选择机器人实际启用的地图版本后再停止导航'))
                 return

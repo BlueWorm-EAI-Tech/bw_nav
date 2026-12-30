@@ -1,17 +1,21 @@
 """离线测试，所有服务命令均被替换，不访问系统总线或 ROS。"""
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'installer'))
 import nav_services as nav
+import nav_client as client
 
 
 CONFIG = nav.ROOT / 'src/system/bw_bt/config'
@@ -59,6 +63,7 @@ class AutostartTests(unittest.TestCase):
         self.commands = self.enter(patch.object(nav, 'run', side_effect=self.command))
         self.linger = 'yes'
         self.load_state = 'loaded'
+        self.states = {name: 'inactive' for name in nav.UNITS}
 
     def command(self, *args, **kwargs):
         if args[0] == 'loginctl':
@@ -77,17 +82,94 @@ class AutostartTests(unittest.TestCase):
             return ' '.join(name for name in nav.UNITS if (self.wants / name).exists())
         if args[2] == 'show' and 'LoadState' in args:
             return self.load_state
+        if args[2] == 'show' and 'ActiveState' in args:
+            return self.states[args[3]]
+        if args[2] in ('start', 'stop', 'restart'):
+            self.assertEqual(args[3], nav.HOST)
+            self.states[nav.HOST] = 'inactive' if args[2] == 'stop' else 'active'
+            return
         self.fail(f'管理自启时不应调用 {args}')
 
     def enable(self):
         nav.enable(self.root, self.units)
 
     def test_menu(self):
-        for choice, action in [('10', 'autostart-enable'), ('11', 'autostart-disable')]:
+        for choice, action in [('10', 'autostart-enable'), ('11', 'autostart-disable'),
+                               ('5', 'host-start'), ('6', 'host-stop'), ('7', 'host-restart'),
+                               ('12', 'nav-migrate'), ('20', 'nav-start'), ('21', 'nav-stop'),
+                               ('22', 'nav-restart'), ('23', 'nav-health')]:
             with patch.object(sys, 'argv', ['nav_services.py', 'menu']), \
                     patch('builtins.input', return_value=choice), patch.object(nav, 'dispatch') as dispatch:
                 nav.main()
                 dispatch.assert_called_once_with(action)
+
+    def test_manual_host_preserves_boot_policy_and_requires_idle_navigation(self):
+        self.linger = 'no'
+        nav.manage_host(self.root, self.units, 'start')
+        self.assertEqual(self.states[nav.HOST], 'active')
+        self.assertFalse(self.wants.exists())
+        for name in nav.UNITS:
+            self.assertEqual((self.units / name).readlink(), self.config / name)
+        self.states[nav.NAV] = 'activating'
+        for operation in ('stop', 'restart'):
+            with self.assertRaisesRegex(ValueError, '尚未停止'):
+                nav.manage_host(self.root, self.units, operation)
+        self.states[nav.NAV] = 'inactive'
+        self.linger = 'yes'
+        self.enable()
+        nav.manage_host(self.root, self.units, 'restart')
+        nav.manage_host(self.root, self.units, 'stop')
+        self.assertEqual(self.states[nav.HOST], 'inactive')
+        self.assertTrue((self.wants / nav.HOST).exists())
+
+    def test_migration_protects_custom_and_running_units_and_rolls_back(self):
+        self.units.mkdir(parents=True)
+        unit = self.units / nav.NAV
+        original = FILES[nav.NAV].replace(b'\r\n', b'\n')
+        old = original.replace(b'Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp\n', b'')
+        old = old.replace(b'python3 -m bw_utils.dds_scope ', b'').replace(b'publish_start_pose:=false ', b'')
+        unit.write_bytes(old + b'# custom')
+        with self.assertRaisesRegex(ValueError, '手动合并'):
+            nav.migrate(self.root, self.units)
+        self.assertEqual(unit.read_bytes(), old + b'# custom')
+        unit.write_bytes(old)
+        with self.assertRaisesRegex(ValueError, '选择 12'):
+            self.enable()
+        self.states[nav.NAV] = 'active'
+        with self.assertRaisesRegex(ValueError, '尚未停止'):
+            nav.migrate(self.root, self.units)
+        self.states[nav.NAV] = 'inactive'
+        self.load_state = 'error'
+        with self.assertRaisesRegex(ValueError, '加载失败'):
+            nav.migrate(self.root, self.units)
+        self.assertEqual(unit.read_bytes(), old)
+        self.load_state = 'loaded'
+        nav.migrate(self.root, self.units)
+        self.assertEqual(unit.readlink(), self.config / nav.NAV)
+        backup, = self.units.glob('*.bak-*')
+        self.assertEqual(backup.read_bytes(), old)
+        self.assertFalse(self.wants.exists())
+        self.enable()
+
+    def test_nav_uses_control_domain_and_never_starts_service_directly(self):
+        with self.assertRaisesRegex(ValueError, '宿主未运行'):
+            nav.manage_navigation(self.root, self.units, 'nav-start')
+        nav.manage_host(self.root, self.units, 'start')
+        self.states[nav.NAV] = 'active'
+        for action in nav.NAV_ACTIONS:
+            nav.manage_navigation(self.root, self.units, action)
+            call = self.commands.call_args
+            self.assertEqual(call.args[-1], action)
+            self.assertIn('bw_utils.dds_scope --control', call.args[2])
+            self.assertEqual(call.kwargs['env']['ROS_DOMAIN_ID'], '0')
+        journal = self.home / 'maps/switch.json'
+        journal.parent.mkdir()
+        journal.touch()
+        with self.assertRaisesRegex(ValueError, '切图'):
+            nav.manage_navigation(self.root, self.units, 'nav-restart')
+        self.states[nav.NAV] = 'inactive'
+        with self.assertRaisesRegex(ValueError, '切图'):
+            nav.manage_host(self.root, self.units, 'restart')
 
     def test_first_install_then_repeat_and_remove(self):
         with patch.object(nav, 'linger', side_effect=['no', 'yes']):
@@ -199,6 +281,68 @@ class AutostartTests(unittest.TestCase):
         for flag in (b'BW_ENABLE_MOTION=false', b'start_bw_bt:=false', b'patrol_guard:=true',
                      b'python3 -m bw_utils.dds_scope ros2 launch'):
             self.assertIn(flag, FILES[nav.NAV])
+
+
+class MenuClientTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.record = dict(version_uid=str(uuid4()), map_uid=str(uuid4()), version=1,
+                           snapshot_id='a' * 64, sha256='b' * 64)
+        (self.root / 'navigation.json').write_text(json.dumps(self.record))
+        self.status = dict(busy=False, snapshot_id=self.record['snapshot_id'], boot_id=str(uuid4()),
+                           sent_at=client.time.time())
+
+    def test_current_snapshot_and_reply_identity(self):
+        for action, wire in [('nav-start', 'map.activate'), ('nav-restart', 'map.restart'),
+                             ('nav-stop', 'map.stop')]:
+            request = client.request_for(action, self.root, self.status)
+            self.assertEqual(request['action'], wire)
+            self.assertFalse(client.check_reply(request, dict(request, state='working')))
+            reply = dict(request, state='stopped' if action == 'nav-stop' else 'active',
+                         snapshot_id=self.record['snapshot_id'])
+            self.assertTrue(client.check_reply(request, reply))
+            for key in ('command_uid', 'version_uid', 'snapshot_id', 'menu_boot_id', 'state'):
+                with self.assertRaises(ValueError):
+                    client.check_reply(request, dict(reply, **{key: 'wrong'}))
+        for change in (dict(busy=True), dict(snapshot_id='c' * 64)):
+            with self.assertRaises(ValueError):
+                client.request_for('nav-start', self.root, dict(self.status, **change))
+        (self.root / 'navigation.json').unlink()
+        with self.assertRaisesRegex(ValueError, '下发地图'):
+            client.request_for('nav-start', self.root, self.status)
+
+    def test_cold_start_requires_continuous_idle_and_control(self):
+        msg = NS(missing_devices=[], missing_nodes=[], system_state=1, control_source=0, motion_states=[0])
+        with patch.object(client.time, 'monotonic', side_effect=[0, 4, 4.25, 4.5, 5.1, 5.2]):
+            guard = client.Interlock()
+            guard.input_mode(NS(data='none'))
+            guard.system(msg)
+            guard.system(msg)
+            self.assertFalse(guard.standby(4.25))
+            guard.system(msg)
+            self.assertTrue(guard.standby(4.5))
+            self.assertFalse(guard.standby(5.1))
+            guard.system(msg)
+            self.assertFalse(guard.standby(5.1))
+            guard.vr(None)
+            self.assertFalse(guard.allowed(5.2))
+
+    def test_cancel_when_control_is_lost(self):
+        cli = object.__new__(client.Client)
+        cli.status = self.status
+        cli.request = client.request_for('nav-start', self.root, self.status)
+        cli.guard = Mock()
+        cli.guard.allowed.side_effect = [True, False]
+        cli.guard.standby.return_value = False
+        cli.result = None
+        cli.publisher = Mock()
+        cli.publisher.get_subscription_count.return_value = 1
+        cli.publish = Mock()
+        with self.assertRaisesRegex(ValueError, '控制权'):
+            cli.transact(lambda: None)
+        self.assertEqual([c.kwargs for c in cli.publish.call_args_list], [dict(standby=False), dict(cancel=True)])
 
 
 if __name__ == '__main__':

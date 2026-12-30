@@ -68,7 +68,7 @@ def fake_ros():
     modules['launch'].LaunchDescription = list
     for name, fields in {
         'launch.actions': 'DeclareLaunchArgument GroupAction IncludeLaunchDescription OpaqueFunction '
-                          'RegisterEventHandler SetEnvironmentVariable TimerAction LogInfo',
+                          'RegisterEventHandler SetEnvironmentVariable UnsetEnvironmentVariable TimerAction LogInfo',
         'launch_ros.actions': 'Node SetRemap',
         'launch.substitutions': 'LaunchConfiguration',
         'nav2_common.launch': 'RewrittenYaml',
@@ -79,6 +79,7 @@ def fake_ros():
     modules['ament_index_python.packages'].get_package_share_directory = share
     modules['ament_index_python.packages'].PackageNotFoundError = LookupError
     modules['bw_utils'].get_robot_sn = lambda: 'BW_TEST'
+    modules['bw_utils.dds_scope'] = module(ROOT / 'src/communication/bw_utils/bw_utils/dds_scope.py')
     profile = modules['bw_utils.robot_profile']
     profile.load_robot_profile = lambda _: NS(robot_version='2.0')
     profile.robot_profile_to_pelvis_params = lambda _: {}
@@ -119,7 +120,14 @@ class MappingPreflight(unittest.TestCase):
             (root / 'install/setup.bash').write_bytes(b'''
 flock() { return 0; }
 timeout() { shift; "$@"; }
-python3() { [[ -n "$TEST_SN" ]] && echo "$TEST_SN"; }
+python3() {
+    if [[ "$1" == "-m" && "$2" == bw_utils.dds_scope && "$3" == ros2 ]]; then
+        shift 3
+        ros2 "$@"
+    else
+        [[ "$1" == "-c" && -n "$TEST_SN" ]] && echo "$TEST_SN"
+    fi
+}
 mktemp() { return 87; }  # Stop immediately after a successful preflight.
 ros2() {
     [[ "$*" == "node list --no-daemon --spin-time 2" ]] || exit 99
@@ -190,6 +198,7 @@ class Integration(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(sys.modules, fake_ros()))
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.stack.enter_context(patch.dict(os.environ, {
             'BW_URDF_FOOTPRINT_CACHE': str(self.root / 'cache'), 'ROS_DOMAIN_ID': '42'}))
