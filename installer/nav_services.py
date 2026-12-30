@@ -23,10 +23,6 @@ MENU = {
     '7': ('service-restart', '重启服务'),
     '10': ('autostart-enable', '添加自启'),
     '11': ('autostart-disable', '移除自启'),
-    '20': ('nav-start', '启动导航（当前地图）'),
-    '21': ('nav-stop', '停止导航'),
-    '22': ('nav-restart', '重启导航（当前地图）'),
-    '23': ('nav-health', '导航健康检查'),
 }
 
 
@@ -228,7 +224,7 @@ def require_idle(config):
     if (Path(config['map_root']).expanduser() / 'switch.json').exists():
         raise ValueError('存在未完成的切图事务，请先按恢复流程处理')
     if state(NAV) not in ('inactive', 'failed'):
-        raise ValueError('实际导航尚未停止，请先结束巡检并选择 21 停止导航')
+        raise ValueError('实际导航尚未停止，请先在 Skynet 结束巡检并停止导航')
 
 
 def manage_host(root, units, operation):
@@ -326,7 +322,7 @@ def dispatch(action):
 
 def main():
     parser = argparse.ArgumentParser(description='BW 导航管理')
-    parser.add_argument('action', choices=['menu', *(key for key, _ in MENU.values())])
+    parser.add_argument('action', choices=['menu', *(key for key, _ in MENU.values()), *NAV_ACTIONS])
     action = parser.parse_args().action
     if action == 'menu':
         print('========== BW 导航管理 ==========')

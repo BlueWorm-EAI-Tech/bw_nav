@@ -70,12 +70,10 @@ make menu
 | 7 | `make service-restart` | 实际导航停止后，重启导航管理服务 |
 | 10 | `make autostart-enable` | 启用导航管理开机自启 |
 | 11 | `make autostart-disable` | 移除开机自启，保留用户服务、当前进程和 Linger，任务代理仍可按需启动 |
-| 20 | `make nav-start` | 启用当前地图，已健康时直接确认 |
-| 21 | `make nav-stop` | 停止实际导航，保留地图与管理服务 |
-| 22 | `make nav-restart` | 强制重新加载当前地图并定位 |
-| 23 | `make nav-health` | 查看定位、禁行区、规划服务和运动防护状态 |
 
-**现场操作**。第 5～7 项管理 `bw-patrol-host.service` 的 `bw_patrol_host` 和 `bw_patrol_bridge` 节点。先用第 5 项启动服务，再用第 20 项启动雷达、定位和 Nav2。首次使用须通过 Skynet 下发地图。第 20～22 项通过控制域向本机 SN 对应的管理服务发送请求，仅操作 `navigation.json` 记录的当前地图。菜单等待管理服务回执，最长 240 秒。操作前结束巡检和建图，保持整机静止并退出遥操作。冷启动需要持续的整机待机反馈。启动和重启沿用建图互斥、地图校验与失败回滚流程。第 23 项单独报告运动防护状态，定位成功不代表允许运动。
+第 5～7 项管理 `bw-patrol-host.service` 的 `bw_patrol_host` 和 `bw_patrol_bridge` 节点。用第 5 项启动服务后，通过 Skynet 下发地图或选择「启动 / 重新定位」启动雷达、定位和 Nav2。停止或重启管理服务前，先在 Skynet 结束巡检并停止导航。
+
+现场调试可直接执行 `make nav-start`、`make nav-stop`、`make nav-restart` 操作当前地图，或用 `make nav-health` 查询导航健康和运动防护状态。启停前结束巡检和建图，保持整机静止并退出遥操作。命令等待管理服务回执，最长 240 秒。
 
 **重启后验收**。第 2 项应显示 `Linger=yes` 和管理服务 `ActiveState=active`。第 3 项按 `install/bw_bt/share/bw_bt/config/bw_bt_v2.yaml` 检查两个域。若节点缺失或重启次数持续增加，用第 4 项检查 Wi-Fi 网卡、设备 SN、ROS 环境和管理服务重复启动情况，并核对任务代理所在控制域。
 

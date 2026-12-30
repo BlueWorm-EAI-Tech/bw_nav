@@ -95,12 +95,22 @@ class AutostartTests(unittest.TestCase):
 
     def test_menu(self):
         for choice, action in [('10', 'autostart-enable'), ('11', 'autostart-disable'),
-                               ('5', 'service-start'), ('6', 'service-stop'), ('7', 'service-restart'),
-                               ('20', 'nav-start'), ('21', 'nav-stop'),
-                               ('22', 'nav-restart'), ('23', 'nav-health')]:
+                               ('5', 'service-start'), ('6', 'service-stop'), ('7', 'service-restart')]:
             with patch.object(sys, 'argv', ['nav_services.py', 'menu']), \
                     patch('builtins.input', return_value=choice), patch.object(nav, 'dispatch') as dispatch:
                 nav.main()
+                dispatch.assert_called_once_with(action)
+
+    def test_navigation_commands_are_cli_only(self):
+        for choice, action in [('20', 'nav-start'), ('21', 'nav-stop'),
+                               ('22', 'nav-restart'), ('23', 'nav-health')]:
+            with patch.object(nav, 'dispatch') as dispatch:
+                with patch.object(sys, 'argv', ['nav_services.py', 'menu']), \
+                        patch('builtins.input', return_value=choice), self.assertRaisesRegex(ValueError, '无效菜单项'):
+                    nav.main()
+                dispatch.assert_not_called()
+                with patch.object(sys, 'argv', ['nav_services.py', action]):
+                    nav.main()
                 dispatch.assert_called_once_with(action)
 
     def test_service_labels_and_navigation_config_protection(self):
