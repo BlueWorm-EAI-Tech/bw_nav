@@ -1,7 +1,7 @@
 PYTHON ?= python3
 
 NAV_COMMANDS := menu autostart-enable autostart-disable autostart-status nav-check nav-nodes nav-logs \
-                host-start host-stop host-restart nav-migrate nav-start nav-stop nav-restart nav-health
+                service-start service-stop service-restart nav-start nav-stop nav-restart nav-health
 .PHONY: help $(NAV_COMMANDS)
 
 help:
@@ -12,8 +12,7 @@ help:
 	@echo 'make nav-check         检查安装'
 	@echo 'make nav-nodes         双域节点'
 	@echo 'make nav-logs          服务日志'
-	@echo 'make host-start / host-stop / host-restart  启动、停止、重启巡检宿主'
-	@echo 'make nav-migrate       备份并迁移已知旧版导航服务'
+	@echo 'make service-start / service-stop / service-restart  启动、停止、重启导航管理服务'
 	@echo 'make nav-start / nav-stop / nav-restart     启动、停止、重启当前地图导航'
 	@echo 'make nav-health        导航健康检查'
 

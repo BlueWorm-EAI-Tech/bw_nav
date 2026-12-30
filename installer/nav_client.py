@@ -1,4 +1,4 @@
-"""在控制域调用巡检宿主的地图事务。菜单只能操作本机已选地图。"""
+"""在控制域调用导航管理服务的地图事务。菜单只能操作本机已选地图。"""
 import json
 from pathlib import Path
 import re
@@ -22,7 +22,7 @@ def request_for(action, root, status):
         raise ValueError('尚未选择地图，请先通过 Skynet 下发地图')
     record = json.loads(path.read_text(encoding='utf-8'))
     if (root / 'switch.json').exists() or record['snapshot_id'] != status['snapshot_id']:
-        raise ValueError('当前地图与宿主不一致，请先核查切图状态')
+        raise ValueError('当前地图与管理服务不一致，请先核查切图状态')
     if not all(re.fullmatch('[0-9a-f]{64}', record[k]) for k in ('snapshot_id', 'sha256')):
         raise ValueError('地图快照或归档摘要无效')
     for key in ('map_uid', 'version_uid'):
@@ -74,7 +74,7 @@ class Interlock:
 
 def check_reply(request, result):
     if any(request[k] != result.get(k) for k in IDENTITY):
-        raise ValueError('宿主回执身份或地图版本不一致')
+        raise ValueError('管理服务回执身份或地图版本不一致')
     if result['state'] == 'failed':
         raise ValueError(result.get('error') or '导航操作失败')
     if result['state'] == 'working':
@@ -125,7 +125,7 @@ class Client:
             if not self.status or abs(time.time() - self.status['sent_at']) >= 1:
                 continue
             if self.node.count_publishers('maps/navigation/status') != 1:
-                raise ValueError('未找到唯一巡检宿主，请检查设备 SN')
+                raise ValueError('未找到唯一导航管理服务，请检查设备 SN')
             if action == 'nav-health':
                 if self.status['issue']:
                     raise ValueError(self.status['issue'])
@@ -136,8 +136,8 @@ class Client:
                 self.request = request_for(action, root, self.status)
                 return self.transact(spin)
         if not self.status:
-            raise ValueError('未收到宿主状态，请检查设备 SN、控制域及宿主版本，更新后需重启宿主')
-        raise ValueError('无法确认唯一宿主或整机控制权，请检查系统状态、输入模式和遥操作')
+            raise ValueError('未收到管理服务状态，请检查设备 SN、控制域及服务版本，更新后需重启服务')
+        raise ValueError('无法确认管理服务是否唯一或整机控制权是否可用，请检查系统状态、输入模式和遥操作')
 
     def transact(self, spin):
         deadline = time.monotonic() + 240
@@ -161,7 +161,7 @@ class Client:
                 if (self.status['boot_id'] != self.request['menu_boot_id']
                         or abs(time.time() - self.status['sent_at']) > 3
                         or self.publisher.get_subscription_count() != 1):
-                    raise ValueError('宿主已变更或断开，未确认操作结果')
+                    raise ValueError('管理服务已变更或断开，未确认操作结果')
                 if now >= next_send:
                     self.publish(standby=self.guard.standby(now))
                     next_send = now + 1

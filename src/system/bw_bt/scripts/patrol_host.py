@@ -275,7 +275,7 @@ class Host:
             same = self.active and all(self.active[k] == req[k] for k in ('version_uid','sha256','map_uid','version'))
             if 'menu_boot_id' in req and (self.boot != req['menu_boot_id'] or not same
                                           or self.active['snapshot_id'] != req.get('menu_snapshot_id')):
-                send(self.map_result, **dict(req, state='failed', error='宿主或当前地图已变更，请重新检查'))
+                send(self.map_result, **dict(req, state='failed', error='管理服务或当前地图已变更，请重新检查'))
                 return
             warm = bool(self.active and self.stopped())
             if not warm and not self.can_start_cold(req):
@@ -501,7 +501,7 @@ class Host:
             if self.interrupted and self.stopped():
                 send(self.status, protocol=2, phase='stopped', stage='failed', boot_id=self.boot,
                      sequence=self.seq, observed_at=datetime.now(timezone.utc).isoformat(), stale=False,
-                     error='宿主重启，已中止原轮次', version_uid=self.active['version_uid'],
+                     error='管理服务重启，已中止原轮次', version_uid=self.active['version_uid'],
                      queue_id=self.last['queue_id'], run_uid=self.last['run_uid'], generation=self.last['generation'])
                 return
             send(self.status, protocol=2, phase='stopped', boot_id=self.boot, sequence=self.seq,

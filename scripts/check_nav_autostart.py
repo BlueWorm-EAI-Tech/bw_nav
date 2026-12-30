@@ -95,13 +95,24 @@ class AutostartTests(unittest.TestCase):
 
     def test_menu(self):
         for choice, action in [('10', 'autostart-enable'), ('11', 'autostart-disable'),
-                               ('5', 'host-start'), ('6', 'host-stop'), ('7', 'host-restart'),
-                               ('12', 'nav-migrate'), ('20', 'nav-start'), ('21', 'nav-stop'),
+                               ('5', 'service-start'), ('6', 'service-stop'), ('7', 'service-restart'),
+                               ('20', 'nav-start'), ('21', 'nav-stop'),
                                ('22', 'nav-restart'), ('23', 'nav-health')]:
             with patch.object(sys, 'argv', ['nav_services.py', 'menu']), \
                     patch('builtins.input', return_value=choice), patch.object(nav, 'dispatch') as dispatch:
                 nav.main()
                 dispatch.assert_called_once_with(action)
+
+    def test_service_labels_and_navigation_config_protection(self):
+        self.assertEqual([nav.MENU[k][1] for k in ('5', '6', '7')], ['启动服务', '停止服务', '重启服务'])
+        self.assertNotIn('12', nav.MENU)
+        self.units.mkdir(parents=True)
+        unit = self.units / nav.NAV
+        unit.write_text('custom')
+        with self.assertRaisesRegex(ValueError, '合并配置'):
+            nav.manage_host(self.root, self.units, 'start')
+        self.assertEqual(unit.read_text(), 'custom')
+        self.assertFalse((self.units / nav.HOST).exists())
 
     def test_manual_host_preserves_boot_policy_and_requires_idle_navigation(self):
         self.linger = 'no'
@@ -122,37 +133,8 @@ class AutostartTests(unittest.TestCase):
         self.assertEqual(self.states[nav.HOST], 'inactive')
         self.assertTrue((self.wants / nav.HOST).exists())
 
-    def test_migration_protects_custom_and_running_units_and_rolls_back(self):
-        self.units.mkdir(parents=True)
-        unit = self.units / nav.NAV
-        original = FILES[nav.NAV].replace(b'\r\n', b'\n')
-        old = original.replace(b'Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp\n', b'')
-        old = old.replace(b'python3 -m bw_utils.dds_scope ', b'').replace(b'publish_start_pose:=false ', b'')
-        unit.write_bytes(old + b'# custom')
-        with self.assertRaisesRegex(ValueError, '手动合并'):
-            nav.migrate(self.root, self.units)
-        self.assertEqual(unit.read_bytes(), old + b'# custom')
-        unit.write_bytes(old)
-        with self.assertRaisesRegex(ValueError, '选择 12'):
-            self.enable()
-        self.states[nav.NAV] = 'active'
-        with self.assertRaisesRegex(ValueError, '尚未停止'):
-            nav.migrate(self.root, self.units)
-        self.states[nav.NAV] = 'inactive'
-        self.load_state = 'error'
-        with self.assertRaisesRegex(ValueError, '加载失败'):
-            nav.migrate(self.root, self.units)
-        self.assertEqual(unit.read_bytes(), old)
-        self.load_state = 'loaded'
-        nav.migrate(self.root, self.units)
-        self.assertEqual(unit.readlink(), self.config / nav.NAV)
-        backup, = self.units.glob('*.bak-*')
-        self.assertEqual(backup.read_bytes(), old)
-        self.assertFalse(self.wants.exists())
-        self.enable()
-
     def test_nav_uses_control_domain_and_never_starts_service_directly(self):
-        with self.assertRaisesRegex(ValueError, '宿主未运行'):
+        with self.assertRaisesRegex(ValueError, '管理服务未运行'):
             nav.manage_navigation(self.root, self.units, 'nav-start')
         nav.manage_host(self.root, self.units, 'start')
         self.states[nav.NAV] = 'active'
